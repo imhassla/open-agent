@@ -11,14 +11,19 @@ import (
 	"sync"
 )
 
-// rpcConn is a minimal JSON-RPC 2.0 client over a subprocess's stdio with
-// Content-Length framing — the shared transport for the LSP bridge and the MCP
-// client. After dialRPC, set onNotify (optional), then call serve() to start the
-// read loop (split so a notification can't arrive before its handler is wired).
+// rpcConn is a minimal JSON-RPC 2.0 client over a subprocess's stdio — the
+// shared transport for the LSP bridge and the MCP client. The two protocols
+// frame differently: LSP uses Content-Length headers, the MCP stdio transport
+// is newline-delimited JSON (one message per line). The WRITER follows the
+// connection's declared framing (ndjson); the READER auto-detects per message,
+// so a server that answers in either style is understood. After dialRPC, set
+// onNotify (optional), then call serve() to start the read loop (split so a
+// notification can't arrive before its handler is wired).
 type rpcConn struct {
 	cmd      *exec.Cmd
 	stdin    io.WriteCloser
 	stdout   io.Reader
+	ndjson   bool       // write newline-delimited JSON (MCP) instead of Content-Length frames (LSP)
 	wmu      sync.Mutex // serializes writes to stdin
 	mu       sync.Mutex // protects nextID + pending
 	nextID   int
@@ -107,7 +112,30 @@ func (c *rpcConn) readLoop(rd *bufio.Reader) {
 	}
 }
 
+// readRPCMessage reads one message in either framing. A message that starts
+// with a JSON object/array byte is newline-delimited (the MCP stdio transport —
+// a spec-compliant server such as pdfcraft-cli never emits headers, and the
+// old header-only reader would have waited forever); anything else is parsed
+// as Content-Length headers (LSP).
 func readRPCMessage(rd *bufio.Reader) ([]byte, error) {
+	for {
+		b, err := rd.Peek(1)
+		if err != nil {
+			return nil, err
+		}
+		if b[0] == '\n' || b[0] == '\r' || b[0] == ' ' || b[0] == '\t' {
+			_, _ = rd.ReadByte() // skip blank/whitespace between messages
+			continue
+		}
+		if b[0] == '{' || b[0] == '[' {
+			line, err := rd.ReadBytes('\n')
+			if err != nil && len(line) == 0 {
+				return nil, err
+			}
+			return []byte(strings.TrimRight(string(line), "\r\n")), nil
+		}
+		break
+	}
 	length := 0
 	for {
 		line, err := rd.ReadString('\n')
@@ -139,6 +167,10 @@ func (c *rpcConn) write(v any) error {
 	}
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
+	if c.ndjson {
+		_, err = fmt.Fprintf(c.stdin, "%s\n", data)
+		return err
+	}
 	_, err = fmt.Fprintf(c.stdin, "Content-Length: %d\r\n\r\n%s", len(data), data)
 	return err
 }

@@ -47,6 +47,11 @@ func StartMCP(ctx context.Context, srv MCPServer) (*MCPClient, error) {
 		cancel()
 		return nil, err
 	}
+	// The MCP stdio transport is newline-delimited JSON. Sending LSP-style
+	// Content-Length frames here made spec-compliant servers (pdfcraft-cli)
+	// silent until the 20s handshake timeout — only header-tolerant servers
+	// ever worked.
+	rc.ndjson = true
 	rc.serve()
 	c := &MCPClient{Name: srv.Name, rpc: rc, cancel: cancel}
 	// Bound the handshake so a live-but-silent server can't hang the whole CLI at

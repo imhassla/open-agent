@@ -69,6 +69,12 @@ func RegistryFor(role Role, d *Deps, bud *budget.Budget) *agent.Registry {
 			agent.RegisterMemory(reg, d.Mem)
 			agent.RegisterSemanticRecall(reg, d.Client, d.Mem, llm.ModelEmbed)
 		}
+		// --mcp is an explicit user opt-in of external tools; an ask turn that
+		// asks about a PDF/ticket/DB served by an MCP server must see them
+		// (previously only the code/research path registered them).
+		if len(d.MCP) > 0 {
+			agent.RegisterMCP(reg, d.MCP)
+		}
 		return reg
 	}
 	reg := agent.CoreTools()
