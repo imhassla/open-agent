@@ -48,25 +48,43 @@ git push -u origin public:main      # publish this clean branch as main
 
 ## Development workflow (dev → public)
 
-`main` is the dev branch (full history, all features). `public` is the clean,
-squashed branch you actually publish. They share an identical TREE — only history
-differs — so feeding changes into public is friction-free:
+`main` is the dev branch (full history, all features). `public` is the clean
+branch you actually publish. **They have NO common git ancestor** — only their
+trees align — which has two hard consequences:
 
-- **Selective** (recommended — "feed only what's needed"): cherry-pick specific
-  commits.
-  ```sh
-  git checkout public
-  git cherry-pick <sha> [<sha> …]     # applies cleanly: trees are aligned
-  git checkout main
-  ```
-- **Wholesale** (publish the current state as one commit):
+- `git push origin main` from dev is ALWAYS a non-fast-forward reject. Never
+  force it.
+- `git rebase origin/main` from dev tries to replay the ENTIRE dev history from
+  the root and explodes in add/add conflicts. If you ever see that, abort — you
+  are on the wrong path, nothing is broken.
+
+**The one correct path** (encoded with audits in the script — use it):
+
+```sh
+./scripts/publish-feature.sh <dev-sha>
+```
+
+It fast-forwards `public` to `origin/main`, cherry-picks the dev commit,
+re-authors it with the public identity (`imhassla`), strips private trailers,
+audits (identity, trailers, fast-forward), and pushes `public:main`. A
+`[release]`/`[release:minor]`/`[release:major]` marker on its own line in the
+dev commit message is carried over — the marker must reach the PUBLIC commit,
+because release CI reads the public branch.
+
+- **Wholesale fallback** (publish the current state as one commit):
   ```sh
   ./scripts/sync-to-public.sh "what changed"
+  git push origin public:main
   ```
+  Beware: the bare `git commit` inside inherits your dev identity — re-author
+  before pushing (publish-feature.sh does this for you on the selective path).
 
-Then push the clean branch as the remote's main:
+After a release-marked push, verify the chain end-to-end:
 ```sh
-git push origin public:main
+gh run watch $(gh run list --repo imhassla/open-agent --branch main --limit 1 \
+  --json databaseId --jq '.[0].databaseId') --repo imhassla/open-agent
+gh release view --repo imhassla/open-agent     # the new vX.Y.Z
+# brew tap formula should show the same version within the same run
 ```
 
 ## Pre-publication regression ritual
