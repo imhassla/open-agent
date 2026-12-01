@@ -88,12 +88,23 @@ func (c *rpcConn) readLoop(rd *bufio.Reader) {
 		_ = json.Unmarshal(msg, &m)
 		switch {
 		case m.ID != nil && m.Method != "":
-			// server -> client request: reply null so the server doesn't stall.
-			// Write from a separate goroutine so the read loop never blocks on
-			// stdin backpressure (a chatty server could otherwise deadlock both pipes).
+			// server -> client request. LSP: reply null — the correct answer for
+			// client/registerCapability and window/workDoneProgress/create. MCP:
+			// we advertise no client capabilities, so only "ping" is answerable
+			// ({}); everything else gets -32601 so the server learns the method is
+			// unsupported instead of reading a bogus null result. Write from a
+			// separate goroutine so the read loop never blocks on stdin
+			// backpressure (a chatty server could otherwise deadlock both pipes).
 			var id any
 			_ = json.Unmarshal(*m.ID, &id)
-			go c.write(map[string]any{"jsonrpc": "2.0", "id": id, "result": nil})
+			if !c.ndjson {
+				go c.write(map[string]any{"jsonrpc": "2.0", "id": id, "result": nil})
+			} else if m.Method == "ping" {
+				go c.write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}})
+			} else {
+				go c.write(map[string]any{"jsonrpc": "2.0", "id": id,
+					"error": map[string]any{"code": -32601, "message": "method not found"}})
+			}
 		case m.ID != nil:
 			var idn int
 			_ = json.Unmarshal(*m.ID, &idn)
@@ -201,6 +212,7 @@ func (c *rpcConn) call(ctx context.Context, method string, params any) (json.Raw
 	select {
 	case <-ctx.Done():
 		c.dropPending(id)
+		c.cancelRequest(id, method, ctx.Err())
 		return nil, ctx.Err()
 	case <-c.closed:
 		c.dropPending(id)
@@ -209,15 +221,39 @@ func (c *rpcConn) call(ctx context.Context, method string, params any) (json.Raw
 		var r struct {
 			Result json.RawMessage `json:"result"`
 			Error  *struct {
+				Code    int    `json:"code"`
 				Message string `json:"message"`
 			} `json:"error"`
 		}
 		_ = json.Unmarshal(msg, &r)
 		if r.Error != nil {
-			return nil, fmt.Errorf("rpc error: %s", r.Error.Message)
+			return nil, &rpcError{Code: r.Error.Code, Message: r.Error.Message}
 		}
 		return r.Result, nil
 	}
+}
+
+// rpcError is a JSON-RPC error response; callers can inspect Code (e.g. -32601).
+type rpcError struct {
+	Code    int
+	Message string
+}
+
+func (e *rpcError) Error() string { return "rpc error: " + e.Message }
+
+// cancelRequest tells an MCP server a call was abandoned (ctx cancelled or timed
+// out) so it can stop work. MCP only (LSP has its own $/cancelRequest), and never
+// for initialize, which the spec forbids cancelling. Sent from a goroutine so a
+// wedged server's full stdin pipe can't block the caller.
+func (c *rpcConn) cancelRequest(id int, method string, cause error) {
+	if !c.ndjson || method == "initialize" {
+		return
+	}
+	reason := "request cancelled"
+	if cause != nil {
+		reason = cause.Error()
+	}
+	go c.notify("notifications/cancelled", map[string]any{"requestId": id, "reason": reason})
 }
 
 func (c *rpcConn) notify(method string, params any) {

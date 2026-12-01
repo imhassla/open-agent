@@ -1,10 +1,15 @@
 package tools
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -59,6 +64,10 @@ type MCPClient struct {
 	mu       sync.Mutex
 	readOnly map[string]bool
 	cache    map[string]string
+
+	// protocolVersion is what the server answered initialize with (it picks, per
+	// spec); empty when the server was reached via server/discover.
+	protocolVersion string
 }
 
 // NewMCPClientForTest builds a client with a fixed catalog and NO transport —
@@ -106,6 +115,53 @@ func FilterMCPServers(servers []MCPServer, names []string) ([]MCPServer, []strin
 	return out, missing
 }
 
+// mcpProtocolVersion is the revision we offer; older servers answer with theirs.
+const (
+	mcpProtocolVersion = "2025-06-18"
+	mcpLegacyVersion   = "2024-11-05"
+)
+
+func initParams(version string) map[string]any {
+	return map[string]any{
+		"protocolVersion": version,
+		"capabilities":    map[string]any{},
+		"clientInfo":      map[string]any{"name": "open-agent", "version": "1"},
+	}
+}
+
+// handshake negotiates the session. We offer 2025-06-18 and accept whatever
+// version the server answers with (the server picks). Fallbacks:
+//   - method-not-found on initialize → a 2026-07-28-style stateless server with
+//     no handshake; retry once via server/discover and carry on (tolerant parsing
+//     only — resultType is ignored, multi-round-trip requests are unsupported).
+//   - any other error response (e.g. unsupported-version) → retry once offering
+//     the legacy 2024-11-05.
+//
+// Transport errors (timeout, closed pipe) are not retried.
+func (c *MCPClient) handshake(ctx context.Context) error {
+	res, err := c.rpc.call(ctx, "initialize", initParams(mcpProtocolVersion))
+	var re *rpcError
+	if errors.As(err, &re) {
+		if re.Code == -32601 {
+			if _, derr := c.rpc.call(ctx, "server/discover", map[string]any{}); derr != nil {
+				return fmt.Errorf("%w (server/discover: %v)", err, derr)
+			}
+			return nil // stateless: no initialized notification
+		}
+		res, err = c.rpc.call(ctx, "initialize", initParams(mcpLegacyVersion))
+	}
+	if err != nil {
+		return err
+	}
+	var ir struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	_ = json.Unmarshal(res, &ir)
+	c.protocolVersion = ir.ProtocolVersion
+	c.rpc.notify("notifications/initialized", map[string]any{})
+	return nil
+}
+
 // StartMCP spawns the server, runs the MCP initialize handshake, and lists its
 // tools. The connection stays open until Close. The process is scoped to ctx.
 func StartMCP(ctx context.Context, srv MCPServer) (*MCPClient, error) {
@@ -130,15 +186,10 @@ func StartMCP(ctx context.Context, srv MCPServer) (*MCPClient, error) {
 	// startup. The connection itself stays scoped to cctx (the run lifetime).
 	hctx, hcancel := context.WithTimeout(cctx, 20*time.Second)
 	defer hcancel()
-	if _, err := rc.call(hctx, "initialize", map[string]any{
-		"protocolVersion": "2024-11-05",
-		"capabilities":    map[string]any{},
-		"clientInfo":      map[string]any{"name": "open-agent", "version": "1"},
-	}); err != nil {
+	if err := c.handshake(hctx); err != nil {
 		c.Close()
 		return nil, fmt.Errorf("mcp %s initialize: %w", srv.Name, err)
 	}
-	rc.notify("notifications/initialized", map[string]any{})
 	ts, err := c.listTools(hctx)
 	if err != nil {
 		c.Close()
@@ -176,9 +227,11 @@ func parseMCPTools(res json.RawMessage) ([]MCPTool, error) {
 	return r.Tools, nil
 }
 
-// CallTool invokes an MCP tool and returns its text content joined. Read-only
-// tools (per the server's annotations) are served from the client's cache when
-// called again with the same arguments before any mutating call.
+// CallTool invokes an MCP tool and returns its content rendered as text. Images,
+// audio and blob resources are saved under .open-agent/mcp-media/ and referenced
+// by path (see renderMCPResult). Read-only tools (per the server's annotations)
+// are served from the client's cache when called again with the same arguments
+// before any mutating call.
 func (c *MCPClient) CallTool(ctx context.Context, name string, args map[string]any) (string, error) {
 	return c.cachedCall(name, args, func() (string, error) {
 		res, err := c.rpc.call(ctx, "tools/call", map[string]any{"name": name, "arguments": args})
@@ -238,24 +291,80 @@ func canonicalArgs(args map[string]any) string {
 }
 
 func parseMCPToolResult(res json.RawMessage) (string, error) {
+	return renderMCPResult("mcp", "tool", res)
+}
+
+// mcpMediaDir is where binary MCP content lands, relative to the working dir.
+const (
+	mcpMediaDir      = ".open-agent/mcp-media"
+	maxMCPMediaBytes = 32 << 20 // decoded; larger blobs are reported, not saved
+)
+
+// renderMCPResult flattens a tools/call result into text for the model:
+//   - text parts verbatim; embedded text resources contribute their text;
+//   - image/audio parts and blob resources are written to mcpMediaDir and
+//     replaced by "[image saved: <path>, <mime>, <bytes>]";
+//   - resource_link parts render as "[resource: <name> <uri>]";
+//   - with no text part at all, structuredContent is rendered as compact JSON
+//     (capped like other tool output);
+//   - isError surfaces as a tool error. Extra fields (resultType from
+//     2026-07-28 servers, _meta) are ignored.
+func renderMCPResult(server, tool string, res json.RawMessage) (string, error) {
 	var r struct {
 		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
+			Type     string `json:"type"`
+			Text     string `json:"text"`
+			Data     string `json:"data"`
+			MimeType string `json:"mimeType"`
+			URI      string `json:"uri"`
+			Name     string `json:"name"`
+			Resource *struct {
+				URI      string `json:"uri"`
+				MimeType string `json:"mimeType"`
+				Text     string `json:"text"`
+				Blob     string `json:"blob"`
+			} `json:"resource"`
 		} `json:"content"`
-		IsError bool `json:"isError"`
+		Structured json.RawMessage `json:"structuredContent"`
+		IsError    bool            `json:"isError"`
 	}
 	if err := json.Unmarshal(res, &r); err != nil {
 		return "", err
 	}
-	var b strings.Builder
+	var lines []string
+	hasText := false
 	for _, part := range r.Content {
-		if part.Text != "" {
-			b.WriteString(part.Text)
-			b.WriteByte('\n')
+		switch part.Type {
+		case "image", "audio":
+			kind := part.Type
+			lines = append(lines, saveMCPMedia(server, tool, kind, part.MimeType, part.Data))
+		case "resource":
+			if part.Resource == nil {
+				continue
+			}
+			if part.Resource.Text != "" {
+				hasText = true
+				lines = append(lines, part.Resource.Text)
+			} else if part.Resource.Blob != "" {
+				lines = append(lines, saveMCPMedia(server, tool, "resource", part.Resource.MimeType, part.Resource.Blob))
+			}
+		case "resource_link":
+			l := "[resource: " + part.Name + " " + part.URI + "]"
+			lines = append(lines, strings.Join(strings.Fields(l), " "))
+		default:
+			if part.Text != "" {
+				hasText = true
+				lines = append(lines, part.Text)
+			}
 		}
 	}
-	out := capMCPOutput(strings.TrimRight(b.String(), "\n"))
+	if !hasText && len(r.Structured) > 0 && string(r.Structured) != "null" {
+		var buf bytes.Buffer
+		if json.Compact(&buf, r.Structured) == nil {
+			lines = append(lines, buf.String())
+		}
+	}
+	out := capMCPOutput(strings.TrimRight(strings.Join(lines, "\n"), "\n"))
 	if r.IsError {
 		return "", fmt.Errorf("mcp tool error: %s", out)
 	}
@@ -279,6 +388,84 @@ func capMCPOutput(s string) string {
 	head, tail := maxMCPBytes*5/6, maxMCPBytes/6
 	return fmt.Sprintf("%s\n…[%d bytes capped — ask the tool for a specific item instead of the whole listing]…\n%s",
 		s[:head], len(s)-head-tail, s[len(s)-tail:])
+}
+
+var reMediaUnsafe = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
+
+// saveMCPMedia decodes base64 data into a fresh file under mcpMediaDir (write
+// confined like every other mutating tool) and returns the line shown to the
+// model. Failures are reported inline rather than failing the whole call — the
+// text parts of the result are still useful.
+func saveMCPMedia(server, tool, kind, mime, b64 string) string {
+	if b64 == "" {
+		return fmt.Sprintf("[%s omitted: empty data, %s]", kind, mime)
+	}
+	if base64.StdEncoding.DecodedLen(len(b64)) > maxMCPMediaBytes {
+		return fmt.Sprintf("[%s not saved: larger than %d bytes, %s]", kind, maxMCPMediaBytes, mime)
+	}
+	data, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		if data, err = base64.RawStdEncoding.DecodeString(strings.TrimRight(b64, "=")); err != nil {
+			return fmt.Sprintf("[%s not saved: invalid base64, %s]", kind, mime)
+		}
+	}
+	base := strings.Trim(reMediaUnsafe.ReplaceAllString(server+"-"+tool, "_"), "_")
+	ext := mcpMediaExt(mime)
+	for n := 1; n < 10000; n++ {
+		path := filepath.Join(mcpMediaDir, fmt.Sprintf("%s-%d.%s", base, n, ext))
+		if err := ConfineWrite(path); err != nil {
+			return fmt.Sprintf("[%s not saved: %v]", kind, err)
+		}
+		if err := os.MkdirAll(mcpMediaDir, 0o755); err != nil {
+			return fmt.Sprintf("[%s not saved: %v]", kind, err)
+		}
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if errors.Is(err, os.ErrExist) {
+			continue // keep earlier results; take the next free index
+		}
+		if err != nil {
+			return fmt.Sprintf("[%s not saved: %v]", kind, err)
+		}
+		_, werr := f.Write(data)
+		if cerr := f.Close(); werr == nil {
+			werr = cerr
+		}
+		if werr != nil {
+			return fmt.Sprintf("[%s not saved: %v]", kind, werr)
+		}
+		return fmt.Sprintf("[%s saved: %s, %s, %d bytes]", kind, path, mime, len(data))
+	}
+	return fmt.Sprintf("[%s not saved: too many files in %s]", kind, mcpMediaDir)
+}
+
+func mcpMediaExt(mime string) string {
+	m := strings.ToLower(strings.TrimSpace(strings.SplitN(mime, ";", 2)[0]))
+	switch m {
+	case "image/png":
+		return "png"
+	case "image/jpeg", "image/jpg":
+		return "jpg"
+	case "image/gif":
+		return "gif"
+	case "image/webp":
+		return "webp"
+	case "image/svg+xml":
+		return "svg"
+	case "audio/mpeg", "audio/mp3":
+		return "mp3"
+	case "audio/wav", "audio/x-wav", "audio/wave":
+		return "wav"
+	case "audio/ogg":
+		return "ogg"
+	case "application/pdf":
+		return "pdf"
+	}
+	if i := strings.LastIndex(m, "/"); i >= 0 {
+		if sub := reMediaUnsafe.ReplaceAllString(m[i+1:], ""); sub != "" && len(sub) <= 8 {
+			return sub
+		}
+	}
+	return "bin"
 }
 
 // LoadMCPServers reads an .mcp.json config ({"mcpServers": {name: {command,args}}})
