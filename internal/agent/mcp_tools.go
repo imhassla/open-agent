@@ -253,7 +253,17 @@ func lazyToolsListing(srv string, catalog []tools.MCPTool, byName map[string]too
 	}
 	if filter != "" {
 		if shown == 0 {
-			return "", fmt.Errorf("%s: no tool matches filter %q (%d tools; list without filter)", srv, filter, len(catalog))
+			// An empty match is not worth a retry step: the worker's next move
+			// is always "list without filter", so answer with that listing now.
+			// (Observed: a wordcraft worker filtering for "bullet"/"replace" —
+			// those are commands inside `execute`, not tools — three times.)
+			full, err := lazyToolsListing(srv, catalog, byName, "", "")
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("No tool name or description matches %q; the server's %d tools are listed below. "+
+				"What you want may be a sub-command of one of them (look for list_commands/execute/run_command/batch).\n%s",
+				filter, len(catalog), full), nil
 		}
 		b.WriteString(fmt.Sprintf("(%d of %d tools match %q)\n", shown, len(catalog), filter))
 	}

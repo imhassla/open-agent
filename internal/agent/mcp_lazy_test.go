@@ -84,8 +84,11 @@ func TestLazyToolsFilter(t *testing.T) {
 	if err != nil || !strings.Contains(out, "export(path?)") || strings.Contains(out, "draw_shape") || !strings.Contains(out, "1 of 2 tools match") {
 		t.Fatalf("filter = %q, %v", out, err)
 	}
-	if _, err := lister.Handler(context.Background(), map[string]any{"filter": "zzz"}); err == nil || !strings.Contains(err.Error(), "no tool matches") {
-		t.Fatalf("empty filter result should be a readable error: %v", err)
+	// An empty match answers with the full listing instead of an error (saves
+	// the worker's inevitable "list without filter" step).
+	out, err = lister.Handler(context.Background(), map[string]any{"filter": "zzz"})
+	if err != nil || !strings.Contains(out, `matches "zzz"`) || !strings.Contains(out, "draw_shape(shape?)") || !strings.Contains(out, "export(path?)") {
+		t.Fatalf("empty filter should return the full listing: %q, %v", out, err)
 	}
 }
 

@@ -189,6 +189,27 @@ Verified with deepseek-v4-flash, each run starting only its server (`--mcp-serve
 memo.docx 7 steps / $0.0023 (22 steps without the skill), 3-slide deck with a chart 17 steps
 / $0.0035, A4 poster + PNG 9 steps / $0.0024.
 
+### Editing documents that already exist
+
+The realistic case is not authoring from scratch but "here is a file, change this". Verified
+with deepseek-v4-flash, no skill, each server lazy and started alone, the worker told to edit
+in place and keep everything else:
+
+- `budget.xlsx` — add a VAT column and a gross column with formulas, extend the totals row:
+  13 steps, $0.011, zero errors; every original cell and formula intact (`open_workbook` →
+  `read_range formulas:true` → `write_range` → `save_workbook`).
+- `memo.docx` — rename the heading, replace a phrase inside a paragraph, append a bullet to
+  the existing list: 23 steps, $0.030; styles (Heading1, ListParagraph numbering) preserved.
+  Cost went into seven `__tools` lookups — wordcraft's verbs ("bullet", "replace") are
+  commands inside `execute`, not tools, so three filtered listings came back empty.
+- `results.pptx` — change one chart value and its title, edit a bullet on another slide:
+  21 steps, $0.020; slide count and the rest unchanged. Three "no such shape" errors from
+  guessed shape ids before the worker re-ran `inspect_slide`.
+
+All three files were byte-checked (unzipped XML) before and after. Bridge change from this
+round: an empty `__tools filter` now answers with the full listing plus a hint about
+sub-commands instead of an error, since the worker's next step was always that listing.
+
 ## 5. What this exercise fixed in open-agent
 
 Wiring a spec-compliant server exposed real bugs that now have tests:
