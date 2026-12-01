@@ -87,11 +87,39 @@ pdfcraft is one of storytold's **Craft Apps** — a suite of pure-Rust clean-roo
 (photocraft, wordcraft, gridcraft, deckcraft, vectorcraft, designcraft, cadcraft, …) and
 every one ships an `apps/<name>-cli` with an `mcp` subcommand and the same read/write-root
 confinement. [`examples/craft-tools/`](examples/craft-tools/) builds **pdfcraft + vectorcraft
-into one image** (`Dockerfile`, verified: 272 MB, ~6 min) and wires both as MCP servers
-(`mcp.json` — vectorcraft runs `mcp --headless`, 32 tools ≈ 7.6k tokens, no compact mode
-needed). `Dockerfile.multi` generalizes that to any list of apps via `--build-arg
-CRAFT_APPS=…` (the office trio wordcraft/gridcraft/deckcraft is the obvious next addition;
-not yet built here).
+into one image** (`Dockerfile`, verified: 272 MB, ~6 min), and `Dockerfile.multi` builds any
+list of apps — verified with six:
+
+```sh
+docker build -t craft-tools:local -f Dockerfile.multi \
+  --build-arg CRAFT_APPS="pdfcraft vectorcraft wordcraft gridcraft deckcraft designcraft" .
+# ~10 min total, 450 MB
+```
+
+`mcp.json` wires all six from that image. What each server costs a worker per request
+(tool definitions ride every call) and how it confines files:
+
+| server | flags | tools | ≈ tokens | confinement |
+|---|---|---|---|---|
+| pdfcraft | `mcp --compact --root /work` | 17 (+170 via `tool_call`) | 3.6k | `--root` |
+| vectorcraft | `mcp --headless --automation-read-root /work --automation-write-root /work` | 32 | 7.6k | roots |
+| wordcraft | `mcp --automation-read-root … --automation-write-root …` | 16 | 1.6k | roots |
+| gridcraft | `mcp` | 21 | 4.3k | **none** — only the Docker mount bounds it |
+| deckcraft | `mcp --automation-read-root … --automation-write-root …` | 25 | 4.2k | roots |
+| designcraft | `mcp --automation-read-root … --automation-write-root …` | 25 | 4.4k | roots |
+
+All six at once is ~26k tokens of tool definitions on every request. deepseek-v4-flash
+coped (it is cheap per token), but for a pricier worker or a long run wire only the servers
+the task needs — the `.mcp.json` is per project, so keep one per workflow.
+
+Verified through open-agent with all six wired, deepseek-v4-flash:
+- wordcraft: new document → heading + paragraph → `save_document summary.docx` → reopen and
+  `get_text` — 10 steps, $0.006 (one wrong command id, recovered via `list_commands`);
+- gridcraft: new workbook → `write_range` → formulas via `set_cell` → `evaluate_formula` →
+  `save_workbook revenue.xlsx` → reopen `read_range` — 8 steps, $0.002;
+- the vectorcraft → pdfcraft chart report above: 18 steps, $0.011 once the skill carried the
+  real `create_graph` shape (`series` = names, `rows` = one row per category) and
+  `set_paint` for colour — a guessed shape had rendered a single black bar.
 
 The combined flow is exercised by [`examples/craft-tools/skills/craft-report/SKILL.md`](examples/craft-tools/skills/craft-report/SKILL.md):
 vectorcraft draws a column chart (`run_command file.new` → `draw_shape` → `create_graph` →

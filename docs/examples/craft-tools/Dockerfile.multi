@@ -10,8 +10,8 @@
 # (e.g. --build-arg CRAFT_REF_pdfcraft=v0.8.0); default is each repo's main branch.
 # Expect roughly 2-4 minutes per app on an Apple-silicon host.
 #
-# UNVERIFIED beyond pdfcraft+vectorcraft: the office apps (wordcraft/gridcraft/deckcraft)
-# were not built at the time of writing — expect the same shape, verify before relying.
+# Verified 2026-10-15 with CRAFT_APPS="pdfcraft vectorcraft wordcraft gridcraft deckcraft
+# designcraft": ~10 min, 450 MB; every server handshakes and was driven end to end.
 
 ARG RUST_IMAGE=rust:1.95-slim
 

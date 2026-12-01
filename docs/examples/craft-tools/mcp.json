@@ -2,22 +2,33 @@
   "mcpServers": {
     "pdfcraft": {
       "command": "docker",
-      "args": [
-        "run", "-i", "--rm",
-        "-v", "/ABSOLUTE/PATH/TO/YOUR/PROJECT:/work",
-        "craft-tools:local",
-        "pdfcraft-cli", "mcp", "--compact", "--root", "/work"
-      ]
+      "args": ["run", "-i", "--rm", "-v", "/ABSOLUTE/PATH/TO/YOUR/PROJECT:/work", "craft-tools:local",
+               "pdfcraft-cli", "mcp", "--compact", "--root", "/work"]
     },
     "vectorcraft": {
       "command": "docker",
-      "args": [
-        "run", "-i", "--rm",
-        "-v", "/ABSOLUTE/PATH/TO/YOUR/PROJECT:/work",
-        "craft-tools:local",
-        "vectorcraft-cli", "mcp", "--headless",
-        "--automation-read-root", "/work", "--automation-write-root", "/work"
-      ]
+      "args": ["run", "-i", "--rm", "-v", "/ABSOLUTE/PATH/TO/YOUR/PROJECT:/work", "craft-tools:local",
+               "vectorcraft-cli", "mcp", "--headless", "--automation-read-root", "/work", "--automation-write-root", "/work"]
+    },
+    "wordcraft": {
+      "command": "docker",
+      "args": ["run", "-i", "--rm", "-v", "/ABSOLUTE/PATH/TO/YOUR/PROJECT:/work", "craft-tools:local",
+               "wordcraft-cli", "mcp", "--automation-read-root", "/work", "--automation-write-root", "/work"]
+    },
+    "gridcraft": {
+      "command": "docker",
+      "args": ["run", "-i", "--rm", "-v", "/ABSOLUTE/PATH/TO/YOUR/PROJECT:/work", "craft-tools:local",
+               "gridcraft-cli", "mcp"]
+    },
+    "deckcraft": {
+      "command": "docker",
+      "args": ["run", "-i", "--rm", "-v", "/ABSOLUTE/PATH/TO/YOUR/PROJECT:/work", "craft-tools:local",
+               "deckcraft-cli", "mcp", "--automation-read-root", "/work", "--automation-write-root", "/work"]
+    },
+    "designcraft": {
+      "command": "docker",
+      "args": ["run", "-i", "--rm", "-v", "/ABSOLUTE/PATH/TO/YOUR/PROJECT:/work", "craft-tools:local",
+               "designcraft-cli", "mcp", "--automation-read-root", "/work", "--automation-write-root", "/work"]
     }
   }
 }
