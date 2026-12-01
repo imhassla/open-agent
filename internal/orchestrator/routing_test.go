@@ -512,6 +512,7 @@ func TestEstimatePlanCost(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		d.Rating.Update("code/codegen", llm.MiniMaxCoder, false, 0)  // bench a cheap rung (fine bucket)
 		d.Rating.Update("code/codegen", llm.DeepSeekCoder, false, 0) // ...and the new cheapest rung (v4-flash, post-2026-09 ladder refresh)
+		d.Rating.Update("code/codegen", llm.OpenAILuna, false, 0)    // ...and gpt-6-luna, cheapest since the 2026-12 price drop
 		d.Rating.Update("code/codegen", llm.ModelCoder, true, 0.02)  // reliable at $0.02/task
 		d.Rating.Update("code", llm.ModelCoder, true, 0.02)          // warm coarse too (AvgCost source)
 	}

@@ -79,7 +79,9 @@ const (
 	// via supported_parameters) — adaptiveForModel must send nothing.
 	// (ByteDance Seed was trialed 2026-09-04 and REJECTED by our own bench:
 	// 7/7 correct but $0.31/matrix — 5-13× every other family — and slow.)
-	OpenAILuna = "openai/gpt-5.6-luna"
+	// 2026-12-01: gpt-6-luna replaces gpt-5.6-luna — half the price, bench 7/7
+	// at $0.0105/matrix vs $0.0221, same no-sampling parameter surface.
+	OpenAILuna = "openai/gpt-6-luna"
 )
 
 // pricing holds [input, output] USD per token for cost estimation.
@@ -120,7 +122,7 @@ var pricing = map[string][2]float64{
 	MistralFlagship: {0.0000005, 0.0000015},
 	MistralCheap:    {0.000000075, 0.0000002},
 
-	OpenAILuna: {0.0000002, 0.0000012},
+	OpenAILuna: {0.0000001, 0.0000005}, // gpt-6-luna, 2026-12
 }
 
 var pricingMu sync.RWMutex

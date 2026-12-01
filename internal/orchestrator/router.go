@@ -89,7 +89,7 @@ var adaptiveOff = os.Getenv("OPEN_AGENT_ADAPTIVE") == "0"
 //   - xAI grok-code guide: reasoning model — send NO sampling overrides.
 //   - Google: Gemini 2.5 function-calling favors low temp for deterministic
 //     args (code only); Gemini 3 docs FORBID overriding sampling — no entry.
-//   - OpenAI gpt-5.6-luna: accepts NO temperature/top_p (supported_parameters
+//   - OpenAI gpt-6-luna (as 5.6 before it): accepts NO temperature/top_p (supported_parameters
 //     lists only reasoning knobs) — deliberately no case, the default sends nothing.
 func adaptiveForModel(model string, role Role) (addendum string, p sampling) {
 	if adaptiveOff {
