@@ -31,8 +31,8 @@ doc_export_images …). Every OTHER tool is invoked through the meta tool:
 5. Save (direct): pdfcraft__doc_save {"doc": <id>, "path": "brief.pdf", "full": true}
 
 6. ALWAYS export a preview when the task asks for one — it is a deliverable, not optional,
-   and text_extract does not replace it (direct call):
-   pdfcraft__doc_export_images {"doc": <id>, "dir": "preview", "format": "png", "dpi": 72}
+   and text_extract does not replace it. It is NOT a compact-mode direct tool, call it via:
+   pdfcraft__tool_call name "doc_export_images", arguments {"doc": <id>, "dir": "preview", "format": "png", "dpi": 72}
    If a call rejects a key, the error lists the accepted keys — fix only that key, do not
    retry with different values.
 

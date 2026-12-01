@@ -1,0 +1,41 @@
+# N Craft apps in one image, selected at build time. Every storytold Craft app ships an
+# `apps/<name>-cli` with an `mcp` subcommand, so this generalizes the two-app Dockerfile:
+#
+#   docker build -t craft-tools:local -f Dockerfile.multi \
+#     --build-arg CRAFT_APPS="pdfcraft vectorcraft wordcraft gridcraft deckcraft" .
+#
+# Each app is cloned and built in sequence inside ONE stage (CARGO_BUILD_JOBS=4 keeps
+# BuildKit under the 8 GB Docker Desktop default; the target dir is wiped between apps so
+# the layer stays small). Pin a revision per app with CRAFT_REF_<APP>=<tag-or-sha>
+# (e.g. --build-arg CRAFT_REF_pdfcraft=v0.8.0); default is each repo's main branch.
+# Expect roughly 2-4 minutes per app on an Apple-silicon host.
+#
+# UNVERIFIED beyond pdfcraft+vectorcraft: the office apps (wordcraft/gridcraft/deckcraft)
+# were not built at the time of writing — expect the same shape, verify before relying.
+
+ARG RUST_IMAGE=rust:1.95-slim
+
+FROM ${RUST_IMAGE} AS build
+ARG CRAFT_APPS="pdfcraft vectorcraft"
+ARG CRAFT_REF_pdfcraft=main
+ARG CRAFT_REF_vectorcraft=main
+ARG CRAFT_REF_wordcraft=main
+ARG CRAFT_REF_gridcraft=main
+ARG CRAFT_REF_deckcraft=main
+ARG CRAFT_REF_photocraft=main
+ARG CRAFT_REF_designcraft=main
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
+ENV CARGO_BUILD_JOBS=4
+WORKDIR /src
+RUN mkdir -p /out && set -eu; for app in ${CRAFT_APPS}; do \
+      ref_var="CRAFT_REF_${app}"; ref="$(eval "printf '%s' \"\${${ref_var}:-main}\"")"; \
+      echo "== building ${app}-cli @ ${ref} =="; \
+      rm -rf "/src/${app}" && git clone --depth 1 --branch "${ref}" "https://github.com/storytold/${app}" "/src/${app}"; \
+      (cd "/src/${app}" && cargo build --release -p "${app}-cli" && cp "target/release/${app}-cli" /out/); \
+      rm -rf "/src/${app}"; \
+    done; ls -la /out
+
+FROM debian:trixie-slim
+COPY --from=build /out/ /usr/local/bin/
+WORKDIR /work
+CMD ["sh", "-c", "ls /usr/local/bin/*-cli"]

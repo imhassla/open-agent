@@ -81,7 +81,26 @@ mechanical MCP work and keep the frontier coders for hard code; the skill is wor
 cost on every model. Larger documents need more steps — budget 3–4 calls per page and raise
 `--steps` accordingly (the per-worker default is 50).
 
-## 4. What this exercise fixed in open-agent
+## 4. More than one Craft app in one image
+
+pdfcraft is one of storytold's **Craft Apps** — a suite of pure-Rust clean-room editors
+(photocraft, wordcraft, gridcraft, deckcraft, vectorcraft, designcraft, cadcraft, …) and
+every one ships an `apps/<name>-cli` with an `mcp` subcommand and the same read/write-root
+confinement. [`examples/craft-tools/`](examples/craft-tools/) builds **pdfcraft + vectorcraft
+into one image** (`Dockerfile`, verified: 272 MB, ~6 min) and wires both as MCP servers
+(`mcp.json` — vectorcraft runs `mcp --headless`, 32 tools ≈ 7.6k tokens, no compact mode
+needed). `Dockerfile.multi` generalizes that to any list of apps via `--build-arg
+CRAFT_APPS=…` (the office trio wordcraft/gridcraft/deckcraft is the obvious next addition;
+not yet built here).
+
+The combined flow is exercised by [`examples/craft-tools/skills/craft-report/SKILL.md`](examples/craft-tools/skills/craft-report/SKILL.md):
+vectorcraft draws a column chart (`run_command file.new` → `draw_shape` → `create_graph` →
+`add_text` → `export png`), then pdfcraft lays out the page (`doc_create` → `page_add_text` →
+`page_add_image` of that PNG → `doc_header_footer` → `doc_save` → preview). Verified with
+deepseek-v4-flash: 20 steps, $0.05 — two servers' tool definitions (~11k tokens) ride every
+request, which is where the cost goes; keep the step budget at the default 50.
+
+## 5. What this exercise fixed in open-agent
 
 Wiring a spec-compliant server exposed real bugs that now have tests:
 
