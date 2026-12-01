@@ -45,5 +45,5 @@ bash or write_file — the MCP tools write every file. Coordinates are points, o
     pdfcraft__tool_call name "doc_export_images", arguments {"doc": <id>, "folder": "preview", "format": "png", "dpi": 72}
 13. Verify with pdfcraft__text_extract {"doc": <id>} that the text blocks are present, then call final_answer.
 
-If a call rejects a key, the error names the accepted keys — fix only that key; do not retry
+Both servers reject any argument name that is not in the tool's schema (-32602). If a call rejects a key, the error names the accepted keys — fix only that key; do not retry
 with different values. Budget: Part A ≈ 5 calls, Part B ≈ 7 calls.

@@ -64,7 +64,9 @@ func RegisterMCPWithMemory(r *Registry, clients []*tools.MCPClient, mem *memory.
 				// server into "writing the change to disk" with edit_file.
 				Applies: !mt.ReadOnly(),
 				Handler: func(ctx context.Context, a map[string]any) (string, error) {
-					return cl.CallTool(ctx, mt.Name, coerceStringifiedArgs(a, params))
+					args, dropped := repairArgs(a, params)
+					out, err := cl.CallTool(ctx, mt.Name, args)
+					return noteDropped(out, err, dropped)
 				},
 			})
 		}
@@ -159,12 +161,12 @@ func registerLazyMCP(r *Registry, cl *tools.MCPClient, mem *memory.Store) {
 			if args == nil {
 				args = map[string]any{}
 			}
-			args = coerceStringifiedArgs(args, mt.InputSchema)
+			args, dropped := repairArgs(args, mt.InputSchema)
 			out, err := cl.CallTool(ctx, name, args)
 			if err == nil {
 				examples.remember(name, args, mt.InputSchema)
 			}
-			return out, err
+			return noteDropped(out, err, dropped)
 		},
 	})
 }
@@ -319,6 +321,62 @@ func firstName(names []string) string {
 		return "tool"
 	}
 	return names[0]
+}
+
+// repairArgs is the forwarding pipeline for one MCP call: unknown top-level keys
+// are dropped first (strict servers), then the stringified/empty-value repair runs.
+func repairArgs(a map[string]any, schema map[string]any) (map[string]any, []string) {
+	a, dropped := dropUnknownArgs(a, schema)
+	return coerceStringifiedArgs(a, schema), dropped
+}
+
+// dropUnknownArgs removes top-level argument keys the tool's schema does not
+// declare, but only when the schema is closed (additionalProperties:false) and
+// lists properties. The Craft servers answer such keys with -32602 and a weak
+// worker then loops on the same call; dropping the stray key (usually a
+// misspelt or invented option) lets the call through, and the dropped names are
+// returned so the caller can tell the model. Open schemas pass untouched.
+func dropUnknownArgs(a map[string]any, schema map[string]any) (map[string]any, []string) {
+	if len(a) == 0 {
+		return a, nil
+	}
+	if ap, ok := schema["additionalProperties"].(bool); !ok || ap {
+		return a, nil
+	}
+	propsAny, ok := schema["properties"].(map[string]any)
+	if !ok || len(propsAny) == 0 {
+		return a, nil
+	}
+	var dropped []string
+	for k := range a {
+		if _, known := propsAny[k]; !known {
+			dropped = append(dropped, k)
+		}
+	}
+	if len(dropped) == 0 {
+		return a, nil
+	}
+	sort.Strings(dropped)
+	out := make(map[string]any, len(a))
+	for k, v := range a {
+		if _, known := propsAny[k]; known {
+			out[k] = v
+		}
+	}
+	return out, dropped
+}
+
+// noteDropped tells the model which argument names were removed before the call,
+// on success and on failure alike, so it stops sending them.
+func noteDropped(out string, err error, dropped []string) (string, error) {
+	if len(dropped) == 0 {
+		return out, err
+	}
+	note := "note: ignored unknown argument(s) " + strings.Join(dropped, ", ") + " (not in the tool's schema; do not send them)"
+	if err != nil {
+		return out, fmt.Errorf("%w (%s)", err, note)
+	}
+	return out + "\n" + note, nil
 }
 
 // coerceStringifiedArgs repairs the cheapest-model habit of sending a nested

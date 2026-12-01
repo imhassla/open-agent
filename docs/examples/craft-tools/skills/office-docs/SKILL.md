@@ -29,6 +29,11 @@ whole document in ONE or TWO batches:
    `insert.footer` {"text": "..."}, `insert.pageNumber` {"position": "bottom", "align": "center"},
    `insert.picture` {"path": "chart.png", "width": 400}. Keep the list style on until the last
    bullet's paragraph, then turn it off with {"off": true}.
+   A table with its data is simpler as its own tool call, at the caret (between batches):
+   wordcraft__call {"name": "insert_table", "arguments": {"values": [["Item","Qty"],["Pen",10],["Bag",1]], "header": true}}
+   (`values` = rows of cells, all rows the same length; `header` repeats the first row on each page.)
+   Every wordcraft tool takes an optional `doc` id (the `id` that new_document returns); leave it
+   out while only one document is open.
 3. Save (format follows the extension): wordcraft__call {"name": "save_document", "arguments": {"path": "memo.docx"}}
    (`.pdf`, `.md`, `.html` work the same way.)
 4. Verify: wordcraft__call {"name": "get_text", "arguments": {}} — the body text — or
@@ -57,7 +62,10 @@ whole document in ONE or TWO batches:
    (each body line is a bullet; layouts: title, titleAndContent, sectionHeader, twoContent, comparison, titleOnly, blank)
 4. Free text box on the current slide: deckcraft__call {"name": "add_text_box", "arguments": {"x": 60, "y": 400, "w": 600, "text": "Source: finance", "size": 12, "color": "#808080"}}
 5. Chart slide: add_slide {"layout": "titleOnly", "title": "Revenue"} then
-   deckcraft__call {"name": "insert_chart", "arguments": {"type": "column", "title": "Revenue, $M", "categories": ["Q1","Q2","Q3","Q4"], "series": [{"name": "Revenue", "values": [12, 15, 18, 22]}]}}
+   deckcraft__call {"name": "insert_chart", "arguments": {"type": "column", "title": "Revenue, $M", "categories": ["Q1","Q2","Q3","Q4"], "series": [{"name": "Revenue", "values": [12, 15, 18, 22]}], "x": 60, "y": 140, "w": 560, "h": 320}}
+   (`x`,`y`,`w`,`h` place the chart box — always give them. A table the same way: insert_table
+   {"rows": 3, "cols": 2, "data": [["Item","Qty"],["Pen","10"],["Bag","1"]], "x": 60, "y": 140, "w": 560, "h": 150};
+   `data` cells are strings.)
 6. Picture: deckcraft__call {"name": "insert_picture", "arguments": {"path": "chart.png", "x": 80, "y": 120, "w": 560}}
 7. Save: deckcraft__call {"name": "save_presentation", "arguments": {"path": "deck.pptx"}}
    PDF or images: deckcraft__call {"name": "export", "arguments": {"path": "deck.pdf"}} / {"path": "slide.png", "slide": 1}
@@ -88,5 +96,5 @@ whole document in ONE or TWO batches:
 5. Verify: designcraft__call {"name": "inspect_document", "arguments": {}} (pages, items) or
    `get_story` {} for the text; `render_page` {"page": 0} returns the page image.
 
-If a call rejects a key, the error names the accepted keys — fix only that key and go on;
+The servers reject any argument name that is not in the tool's schema (-32602). If a call rejects a key, the error names the accepted keys — fix only that key and go on;
 do not retry with different values. Budget: a document ≈ 4–6 calls, a 3-slide deck ≈ 6.

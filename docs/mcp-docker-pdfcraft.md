@@ -6,18 +6,22 @@ a pure-Rust PDF engine whose `pdfcraft-cli mcp` exposes 170 tools (read, search,
 combine, author text/images, headers/footers, forms, export). Workers can then **read PDFs
 and create styled PDFs** without any PDF code in this repo.
 
-Everything below was run end to end on 2026-10-15; the numbers are real.
+Everything below was run end to end on 2026-10-15; the numbers are real. The images were
+rebuilt on 2026-12-01 against the pinned release tags (pdfcraft v0.23.1, vectorcraft v0.25.1,
+wordcraft v0.19.1, gridcraft v0.20.0, deckcraft v0.20.0, designcraft v0.22.0) and the two
+skill scenarios re-run; see "2026-12 refresh" at the end of section 4. Since the 2026-10
+releases the servers **reject unknown argument names** with -32602.
 
 ## 1. Build the image
 
 ```sh
-git clone --depth 1 https://github.com/storytold/pdfcraft
-cd pdfcraft
-docker build -t pdfcraft-cli:local -f /path/to/open-agent/docs/examples/pdfcraft/Dockerfile .
+docker build -t pdfcraft-cli:v0.23.1 -f docs/examples/pdfcraft/Dockerfile docs/examples/pdfcraft
+docker tag pdfcraft-cli:v0.23.1 pdfcraft-cli:local   # what mcp.json references
 ```
 
-[`examples/pdfcraft/Dockerfile`](examples/pdfcraft/Dockerfile) — ~2 min, 189 MB. Its two
-comments (`CARGO_BUILD_JOBS=4`, trixie runtime) each cost a failed build to learn.
+[`examples/pdfcraft/Dockerfile`](examples/pdfcraft/Dockerfile) clones the repo itself, pinned
+to `PDFCRAFT_REF` (default `v0.23.1`; `--build-arg PDFCRAFT_REF=main` to track upstream) —
+~5 min, 228 MB. Its two comments (`CARGO_BUILD_JOBS=4`, trixie runtime) each cost a failed build to learn.
 
 Sanity check without any agent:
 
@@ -108,13 +112,15 @@ pdfcraft is one of storytold's **Craft Apps** — a suite of pure-Rust clean-roo
 (photocraft, wordcraft, gridcraft, deckcraft, vectorcraft, designcraft, cadcraft, …) and
 every one ships an `apps/<name>-cli` with an `mcp` subcommand and the same read/write-root
 confinement. [`examples/craft-tools/`](examples/craft-tools/) builds **pdfcraft + vectorcraft
-into one image** (`Dockerfile`, verified: 272 MB, ~6 min), and `Dockerfile.multi` builds any
-list of apps — verified with six:
+into one image** (`Dockerfile`; refs default to pdfcraft v0.23.1 / vectorcraft v0.25.1), and
+`Dockerfile.multi` builds any list of apps at their release tags (`CRAFT_REF_<app>` build args
+override) — verified with six:
 
 ```sh
-docker build -t craft-tools:local -f Dockerfile.multi \
+docker build -t craft-tools:2026-12 -f Dockerfile.multi \
   --build-arg CRAFT_APPS="pdfcraft vectorcraft wordcraft gridcraft deckcraft designcraft" .
-# ~10 min total, 450 MB
+docker tag craft-tools:2026-12 craft-tools:local   # what mcp.json references
+# 2026-12-01: ~25 min on a 10-CPU / 8 GB Docker Desktop VM, 680 MB (2026-10 main build: ~10 min, 450 MB)
 ```
 
 `mcp.json` wires all six from that image. What each server costs a worker per request
@@ -123,11 +129,11 @@ docker build -t craft-tools:local -f Dockerfile.multi \
 | server | flags | tools | ≈ tokens | confinement |
 |---|---|---|---|---|
 | pdfcraft | `mcp --compact --root /work` | 17 (+170 via `tool_call`) | 3.6k | `--root` |
-| vectorcraft | `mcp --headless --automation-read-root /work --automation-write-root /work` | 32 | 7.6k | roots |
-| wordcraft | `mcp --automation-read-root … --automation-write-root …` | 16 | 1.6k | roots |
-| gridcraft | `mcp` | 21 | 4.3k | **none** — only the Docker mount bounds it |
-| deckcraft | `mcp --automation-read-root … --automation-write-root …` | 25 | 4.2k | roots |
-| designcraft | `mcp --automation-read-root … --automation-write-root …` | 25 | 4.4k | roots |
+| vectorcraft | `mcp --headless --automation-read-root /work --automation-write-root /work` | 33 | 11.5k | roots |
+| wordcraft | `mcp --automation-read-root … --automation-write-root …` | 18 | 2.7k | roots |
+| gridcraft | `mcp` | 22 | 5.6k | **none** — only the Docker mount bounds it |
+| deckcraft | `mcp --automation-read-root … --automation-write-root …` | 25 | 4.3k | roots |
+| designcraft | `mcp --automation-read-root … --automation-write-root …` | 26 | 5.7k | roots |
 
 All six at once is ~26k tokens of tool definitions on every request — a trivial `ask` cost
 25.4k tokens / $0.007 / 6.8 s before the model said a word. Two switches cut that:
@@ -188,6 +194,27 @@ text at the caret (`frame.create caret:true` → `type.char` → `text.insert` �
 Verified with deepseek-v4-flash, each run starting only its server (`--mcp-servers`):
 memo.docx 7 steps / $0.0023 (22 steps without the skill), 3-slide deck with a chart 17 steps
 / $0.0035, A4 poster + PNG 9 steps / $0.0024.
+
+### 2026-12 refresh (release tags, strict arguments)
+
+Rebuilt from the release tags and re-driven with `-f openai` (gpt-6-luna), `--max-cost 0.10`,
+a temp git repo per scenario, the skills copied to `.agents/skills`:
+
+| scenario | steps | cost | result |
+|---|---|---|---|
+| `/pdf-author` brief (title, subtitle, body, footer, PNG preview) | 12 | $0.0028 | ✅ PDF + preview correct, zero tool errors |
+| `/office-docs` memo.docx (heading, paragraph, 3x3 table) + 2-slide deck.pptx with a positioned chart + slide2.png | 14 | $0.0043 | ✅ table and chart present, chart inside the slide |
+
+What changed upstream that the skills now reflect: every server rejects argument names it does
+not declare (the error lists the accepted ones); deckcraft `insert_chart` / `insert_table`
+take `x`/`y`/`w`/`h` (without them the box lands at a default spot); wordcraft has an
+`insert_table {values, header}` tool and a `doc` id on its tools; designcraft `render_page`
+may write to `path`. The bridge side: for a tool whose input schema is closed
+(`additionalProperties: false`) open-agent drops top-level argument names the schema does not
+list before forwarding, and appends `note: ignored unknown argument(s) …` to the result (or
+the error) so the model stops sending them. pdfcraft's `--compact` mode hides the inner tools
+behind `tool_call {name, arguments}`, whose schema cannot be checked client-side — the
+server's own -32602 answer does that job there.
 
 ### Editing documents that already exist
 

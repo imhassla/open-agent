@@ -2,10 +2,11 @@
 # PDF engine and vector-art tool). Self-contained — it clones both repos itself, so
 # the build context is irrelevant:
 #
-#   docker build -t craft-tools:local -f Dockerfile .
+#   docker build -t craft-tools:2026-12 -f Dockerfile .
 #
 # Pin the sources with --build-arg PDFCRAFT_REF=<tag-or-sha> VECTORCRAFT_REF=<…>
-# for a reproducible image (default: each repo's main branch).
+# to override the defaults, which are the 2026-12 release tags (pdfcraft v0.23.1,
+# vectorcraft v0.25.1; both servers reject unknown argument keys with -32602).
 #
 # Lessons from the pdfcraft build, applied to both:
 #   * CARGO_BUILD_JOBS=4 — a full release build OOM-kills BuildKit at default
@@ -15,8 +16,8 @@
 #   * No ENTRYPOINT: each MCP server is its own `docker run … <binary> mcp …`.
 
 ARG RUST_IMAGE=rust:1.95-slim
-ARG PDFCRAFT_REF=main
-ARG VECTORCRAFT_REF=main
+ARG PDFCRAFT_REF=v0.23.1
+ARG VECTORCRAFT_REF=v0.25.1
 
 FROM ${RUST_IMAGE} AS build-pdfcraft
 ARG PDFCRAFT_REF

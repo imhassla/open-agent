@@ -1,29 +1,31 @@
 # N Craft apps in one image, selected at build time. Every storytold Craft app ships an
 # `apps/<name>-cli` with an `mcp` subcommand, so this generalizes the two-app Dockerfile:
 #
-#   docker build -t craft-tools:local -f Dockerfile.multi \
+#   docker build -t craft-tools:2026-12 -f Dockerfile.multi \
 #     --build-arg CRAFT_APPS="pdfcraft vectorcraft wordcraft gridcraft deckcraft" .
 #
 # Each app is cloned and built in sequence inside ONE stage (CARGO_BUILD_JOBS=4 keeps
 # BuildKit under the 8 GB Docker Desktop default; the target dir is wiped between apps so
 # the layer stays small). Pin a revision per app with CRAFT_REF_<APP>=<tag-or-sha>
-# (e.g. --build-arg CRAFT_REF_pdfcraft=v0.8.0); default is each repo's main branch.
+# (e.g. --build-arg CRAFT_REF_pdfcraft=v0.8.0); defaults are the 2026-12 release
+# tags (pdfcraft v0.23.1, vectorcraft v0.25.1, wordcraft v0.19.1, gridcraft v0.20.0,
+# deckcraft v0.20.0, designcraft v0.22.0); photocraft and unknown apps fall back to main.
 # Expect roughly 2-4 minutes per app on an Apple-silicon host.
 #
-# Verified 2026-10-15 with CRAFT_APPS="pdfcraft vectorcraft wordcraft gridcraft deckcraft
+# Previously verified 2026-10-15 (main) with CRAFT_APPS="pdfcraft vectorcraft wordcraft gridcraft deckcraft
 # designcraft": ~10 min, 450 MB; every server handshakes and was driven end to end.
 
 ARG RUST_IMAGE=rust:1.95-slim
 
 FROM ${RUST_IMAGE} AS build
 ARG CRAFT_APPS="pdfcraft vectorcraft"
-ARG CRAFT_REF_pdfcraft=main
-ARG CRAFT_REF_vectorcraft=main
-ARG CRAFT_REF_wordcraft=main
-ARG CRAFT_REF_gridcraft=main
-ARG CRAFT_REF_deckcraft=main
+ARG CRAFT_REF_pdfcraft=v0.23.1
+ARG CRAFT_REF_vectorcraft=v0.25.1
+ARG CRAFT_REF_wordcraft=v0.19.1
+ARG CRAFT_REF_gridcraft=v0.20.0
+ARG CRAFT_REF_deckcraft=v0.20.0
 ARG CRAFT_REF_photocraft=main
-ARG CRAFT_REF_designcraft=main
+ARG CRAFT_REF_designcraft=v0.22.0
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
 ENV CARGO_BUILD_JOBS=4
 WORKDIR /src
