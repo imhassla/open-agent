@@ -238,7 +238,7 @@ func (c *MCPClient) CallTool(ctx context.Context, name string, args map[string]a
 		if err != nil {
 			return "", err
 		}
-		return parseMCPToolResult(res)
+		return renderMCPResult(c.Name, name, res)
 	})
 }
 
