@@ -3,7 +3,10 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"regexp"
+	"strconv"
+	"strings"
 
 	"github.com/imhassla/open-agent/internal/llm"
 	"github.com/imhassla/open-agent/internal/tools"
@@ -28,6 +31,10 @@ func sanitizeToolName(s string) string {
 // builtins. Each handler forwards the call over the live MCP connection.
 func RegisterMCP(r *Registry, clients []*tools.MCPClient) {
 	for _, cl := range clients {
+		if cl.Lazy {
+			registerLazyMCP(r, cl)
+			continue
+		}
 		for _, mt := range cl.Tools() {
 			cl, mt := cl, mt
 			params := mt.InputSchema
@@ -46,6 +53,80 @@ func RegisterMCP(r *Registry, clients []*tools.MCPClient) {
 			})
 		}
 	}
+}
+
+// registerLazyMCP exposes one server through two meta tools instead of its whole
+// catalog: <srv>__tools lists names + one-line descriptions (or one tool's full
+// input schema when `name` is given) and <srv>__call invokes a tool by name with
+// an arguments object, repaired against that tool's schema exactly like a
+// directly-registered tool. The model pays ~300 tokens per server per request
+// instead of the catalog (7.6k for vectorcraft, ~22k for six Craft servers) and
+// one extra call the first time it needs a schema it doesn't already know.
+func registerLazyMCP(r *Registry, cl *tools.MCPClient) {
+	catalog := cl.Tools()
+	byName := make(map[string]tools.MCPTool, len(catalog))
+	names := make([]string, 0, len(catalog))
+	for _, mt := range catalog {
+		byName[mt.Name] = mt
+		names = append(names, mt.Name)
+	}
+	srv := cl.Name
+	r.Register(Tool{
+		Def: llm.Tool{Type: "function", Function: llm.ToolFunction{
+			Name: sanitizeToolName(srv + "__tools"),
+			Description: "List the " + strconv.Itoa(len(catalog)) + " tools of the " + srv + " MCP server (name + one-line description), " +
+				"or pass name to get ONE tool's full input schema. Then invoke with " + sanitizeToolName(srv+"__call") + ".",
+			Parameters: obj(props{"name": str("Tool name to describe in full (optional)")}),
+		}},
+		Handler: func(_ context.Context, a map[string]any) (string, error) {
+			return lazyToolsListing(srv, catalog, byName, argStr(a, "name"))
+		},
+	})
+	r.Register(Tool{
+		Def: llm.Tool{Type: "function", Function: llm.ToolFunction{
+			Name: sanitizeToolName(srv + "__call"),
+			Description: "Invoke a tool of the " + srv + " MCP server by name with an arguments OBJECT matching its schema " +
+				"(see " + sanitizeToolName(srv+"__tools") + "). Tools: " + truncate(strings.Join(names, ", "), 400),
+			Parameters: obj(props{
+				"name":      str("Exact tool name"),
+				"arguments": map[string]any{"type": "object", "description": "The tool's arguments (a JSON object, never a string)"},
+			}, "name"),
+		}},
+		Handler: func(ctx context.Context, a map[string]any) (string, error) {
+			name := argStr(a, "name")
+			mt, ok := byName[name]
+			if !ok {
+				return "", fmt.Errorf("%s has no tool %q; call %s to list them", srv, name, sanitizeToolName(srv+"__tools"))
+			}
+			args, _ := a["arguments"].(map[string]any)
+			if s, isStr := a["arguments"].(string); isStr && args == nil {
+				_ = json.Unmarshal([]byte(s), &args) // stringified object → object
+			}
+			if args == nil {
+				args = map[string]any{}
+			}
+			return cl.CallTool(ctx, name, coerceStringifiedArgs(args, mt.InputSchema))
+		},
+	})
+}
+
+// lazyToolsListing renders the catalog (name — description) or one tool's full
+// schema, compactly: the point of lazy mode is to spend tokens only on demand.
+func lazyToolsListing(srv string, catalog []tools.MCPTool, byName map[string]tools.MCPTool, name string) (string, error) {
+	if name != "" {
+		mt, ok := byName[name]
+		if !ok {
+			return "", fmt.Errorf("%s has no tool %q", srv, name)
+		}
+		schema, _ := json.Marshal(mt.InputSchema)
+		return name + ": " + mt.Description + "\ninput_schema: " + string(schema), nil
+	}
+	var b strings.Builder
+	for _, mt := range catalog {
+		d := strings.SplitN(mt.Description, "\n", 2)[0]
+		b.WriteString(mt.Name + " — " + truncate(d, 120) + "\n")
+	}
+	return strings.TrimRight(b.String(), "\n"), nil
 }
 
 // coerceStringifiedArgs repairs the cheapest-model habit of sending a nested

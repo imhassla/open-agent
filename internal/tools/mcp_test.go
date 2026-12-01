@@ -35,13 +35,27 @@ func TestParseMCPToolResult(t *testing.T) {
 	if _, err := parseMCPToolResult(json.RawMessage(`{"content":[{"type":"text","text":"boom"}],"isError":true}`)); err == nil {
 		t.Error("isError result should be an error")
 	}
+	// Oversized results are capped head-biased with a marker so a reference dump
+	// can't ride along in every later request.
+	big := strings.Repeat("a", 100<<10) + "TAIL"
+	raw, _ := json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": big}}})
+	out, err := parseMCPToolResult(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) > maxMCPBytes+200 || !strings.Contains(out, "bytes capped") || !strings.HasSuffix(out, "TAIL") || !strings.HasPrefix(out, "aaaa") {
+		t.Fatalf("cap wrong: len=%d head=%q tail=%q", len(out), out[:8], out[len(out)-8:])
+	}
+	if small, _ := parseMCPToolResult(json.RawMessage(`{"content":[{"type":"text","text":"tiny"}]}`)); small != "tiny" {
+		t.Fatalf("small output must pass through: %q", small)
+	}
 }
 
 func TestLoadMCPServers(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir) // guardrails confine writes to cwd
 	p := filepath.Join(dir, ".mcp.json")
-	writeFile(t, p, `{"mcpServers":{"fs":{"command":"mcp-fs","args":["--root","/tmp"]},"web":{"command":"mcp-web"}}}`)
+	writeFile(t, p, `{"mcpServers":{"fs":{"command":"mcp-fs","args":["--root","/tmp"]},"web":{"command":"mcp-web","lazy":true}}}`)
 	servers, err := LoadMCPServers(p)
 	if err != nil {
 		t.Fatal(err)
@@ -51,6 +65,9 @@ func TestLoadMCPServers(t *testing.T) {
 	}
 	if servers[0].Command != "mcp-fs" || len(servers[0].Args) != 2 {
 		t.Errorf("fs server parsed wrong: %+v", servers[0])
+	}
+	if servers[0].Lazy || !servers[1].Lazy {
+		t.Errorf("lazy flag parsed wrong: fs=%v web=%v", servers[0].Lazy, servers[1].Lazy)
 	}
 	// Missing file → (nil, nil).
 	if s, err := LoadMCPServers(filepath.Join(dir, "nope.json")); err != nil || s != nil {

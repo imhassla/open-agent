@@ -186,14 +186,28 @@ func main() {
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "mcp config:", err)
 		}
+		if opts.mcpServers != "" {
+			var missing []string
+			servers, missing = tools.FilterMCPServers(servers, strings.Split(opts.mcpServers, ","))
+			if len(missing) > 0 {
+				fmt.Fprintf(os.Stderr, "mcp: --mcp-servers names not in %s: %s\n", opts.mcp, strings.Join(missing, ", "))
+			}
+		}
 		for _, s := range servers {
+			if opts.mcpLazy {
+				s.Lazy = true
+			}
 			cl, err := tools.StartMCP(context.Background(), s)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "mcp %s: %v\n", s.Name, err)
 				continue
 			}
 			deps.MCP = append(deps.MCP, cl)
-			fmt.Fprintf(os.Stderr, "mcp: %s (%d tools)\n", s.Name, len(cl.Tools()))
+			mode := ""
+			if cl.Lazy {
+				mode = ", lazy: exposed via " + s.Name + "__tools/__call"
+			}
+			fmt.Fprintf(os.Stderr, "mcp: %s (%d tools%s)\n", s.Name, len(cl.Tools()), mode)
 		}
 		// Reap the MCP servers on normal exit (Close cancels + waits). os.Exit paths
 		// rely on the OS closing stdin → the server sees EOF and exits.
@@ -465,6 +479,8 @@ type options struct {
 	family       string
 	families     string
 	mcp          string
+	mcpServers   string // comma-separated subset of the config's servers to start
+	mcpLazy      bool   // expose every MCP server through <name>__tools/__call meta tools
 	resume       string
 	sandbox      bool
 	sandboxImage string
@@ -525,6 +541,10 @@ func parseArgs(args []string) (options, []string, error) {
 			o.families, err = next(&i, args[i])
 		case "--mcp":
 			o.mcp, err = next(&i, args[i])
+		case "--mcp-servers":
+			o.mcpServers, err = next(&i, args[i])
+		case "--mcp-lazy":
+			o.mcpLazy = true
 		case "--resume":
 			o.resume, err = next(&i, args[i])
 		case "--sandbox":
@@ -654,7 +674,9 @@ func oneShotBudget(o options) *budget.Budget {
 	}
 	steps := o.maxSteps
 	if steps <= 0 {
-		steps = 12
+		// Same default as the budget-less path: a capped run (the documented
+		// contract always passes --max-cost) used to silently get 12 steps.
+		steps = agent.DefaultMaxSteps
 	}
 	return budget.New(steps, o.maxTokens, o.maxCostUSD, o.deadline)
 }
@@ -738,6 +760,12 @@ Flags:
       --families a,b   Families for the bench matrix (default: active family)
       --mcp <path>     Load MCP stdio servers from a config (e.g. .mcp.json) and
                        expose their tools to workers
+      --mcp-servers a,b  Start only these servers from the --mcp config (per-task
+                       selection; unknown names are reported, not ignored)
+      --mcp-lazy       Expose EVERY MCP server through two meta tools
+                       (<name>__tools lists/describes, <name>__call invokes) instead
+                       of its whole catalog — ~300 tokens/server per request instead
+                       of thousands. Per server: "lazy": true in the config.
       --plan-model <slug>  Pin the ORCHESTRATOR (planner) model for do without
                        changing worker selection — a cheap reasoning model plans,
                        the cost ladder still picks the best worker per task.

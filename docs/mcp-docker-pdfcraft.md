@@ -108,9 +108,33 @@ docker build -t craft-tools:local -f Dockerfile.multi \
 | deckcraft | `mcp --automation-read-root … --automation-write-root …` | 25 | 4.2k | roots |
 | designcraft | `mcp --automation-read-root … --automation-write-root …` | 25 | 4.4k | roots |
 
-All six at once is ~26k tokens of tool definitions on every request. deepseek-v4-flash
-coped (it is cheap per token), but for a pricier worker or a long run wire only the servers
-the task needs — the `.mcp.json` is per project, so keep one per workflow.
+All six at once is ~26k tokens of tool definitions on every request — a trivial `ask` cost
+25.4k tokens / $0.007 / 6.8 s before the model said a word. Two switches cut that:
+
+- **Lazy servers.** `"lazy": true` on a server in `.mcp.json` (or `--mcp-lazy` for all of
+  them) exposes it through two meta tools instead of its catalog: `<name>__tools` lists
+  names with one-line descriptions, or one tool's full input schema when given `name`;
+  `<name>__call` invokes a tool by name with an arguments object (repaired against the
+  schema like a directly-registered tool). ~300 tokens per server per request instead of
+  thousands. The same trivial `ask` with all six lazy: **3.1k tokens, $0.0004, 2.4 s**.
+  The price is one discovery call per unfamiliar tool, so keep the server a task centres
+  on eager (pdfcraft `--compact` here) and make the rest lazy — the shipped
+  [`mcp.json`](examples/craft-tools/mcp.json) does exactly that. A skill recipe that
+  carries the schemas removes even the discovery call.
+- **Per-task selection.** `--mcp-servers pdfcraft,gridcraft` starts only those servers
+  from the config; unknown names are reported on stderr, not ignored.
+
+Measured on the wordcraft memo flow (heading + paragraph + bullets, saved and verified),
+all six servers lazy: deepseek-v4-flash 36 steps / $0.007, glm-5.3-flash 31 steps /
+$0.038 — same money as the eager run, more steps because wordcraft's API is one
+`execute` command per text operation and the worker had to look two schemas up first.
+
+Two bridge limits this measurement exposed and fixed: a capped run (`--max-cost` without
+`--steps`) silently got a 12-step budget instead of the documented 50, and MCP results
+had no size cap — wordcraft's `list_commands` returns its whole 154 KB reference, which
+then rode along in every later request (one 10-step docx run went from $0.006 to $0.054).
+Results are now capped at 24 KB, head-biased, with a marker telling the worker to ask for
+a specific item.
 
 Verified through open-agent with all six wired, deepseek-v4-flash:
 - wordcraft: new document → heading + paragraph → `save_document summary.docx` → reopen and
@@ -138,4 +162,6 @@ Wiring a spec-compliant server exposed real bugs that now have tests:
 - stringified nested arguments (`"arguments": "{\"doc\":1}"`) are coerced to the object the
   tool's schema declares; empty optional values are dropped;
 - a worker repeating the *same* error with *different* arguments now gets an explicit
-  "re-read the error literally" nudge from the third time.
+  "re-read the error literally" nudge from the third time;
+- lazy servers (`"lazy": true` / `--mcp-lazy`) and `--mcp-servers` for per-task selection;
+  MCP results capped at 24 KB; the 12-step budget that capped runs still got is gone.

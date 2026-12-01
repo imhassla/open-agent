@@ -1,0 +1,100 @@
+package agent
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/imhassla/open-agent/internal/tools"
+)
+
+func lazyFixture() *tools.MCPClient {
+	return tools.NewMCPClientForTest("vectorcraft", true, []tools.MCPTool{
+		{Name: "draw_shape", Description: "Create a live shape.\nLong second line.", InputSchema: map[string]any{
+			"type": "object", "properties": map[string]any{"shape": map[string]any{"type": "string"}}}},
+		{Name: "export", Description: "Export the active document", InputSchema: map[string]any{
+			"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}}}},
+	})
+}
+
+// A lazy server registers exactly two meta tools, never its catalog.
+func TestRegisterMCPLazyExposesMetaToolsOnly(t *testing.T) {
+	r := NewRegistry()
+	RegisterMCP(r, []*tools.MCPClient{lazyFixture()})
+	names := r.Names()
+	if len(names) != 2 {
+		t.Fatalf("lazy server registered %v, want exactly __tools and __call", names)
+	}
+	if _, ok := r.Get("vectorcraft__tools"); !ok {
+		t.Fatal("missing vectorcraft__tools")
+	}
+	call, ok := r.Get("vectorcraft__call")
+	if !ok {
+		t.Fatal("missing vectorcraft__call")
+	}
+	if _, ok := r.Get("vectorcraft__draw_shape"); ok {
+		t.Fatal("catalog tool leaked into a lazy registration")
+	}
+	// The __call description names the catalog so the model can pick without a listing.
+	if !strings.Contains(call.Def.Function.Description, "draw_shape") {
+		t.Fatalf("__call description should list tool names: %q", call.Def.Function.Description)
+	}
+	// Unknown tool name → readable error pointing at __tools (no transport needed).
+	if _, err := call.Handler(context.Background(), map[string]any{"name": "nope"}); err == nil || !strings.Contains(err.Error(), "vectorcraft__tools") {
+		t.Fatalf("unknown tool should point at the listing: %v", err)
+	}
+}
+
+// __tools lists compactly (first description line, truncated) and returns one
+// tool's full schema on request.
+func TestLazyToolsListing(t *testing.T) {
+	r := NewRegistry()
+	RegisterMCP(r, []*tools.MCPClient{lazyFixture()})
+	lister, _ := r.Get("vectorcraft__tools")
+	out, err := lister.Handler(context.Background(), map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "draw_shape — Create a live shape.") || strings.Contains(out, "Long second line") {
+		t.Fatalf("listing should use the first description line only: %q", out)
+	}
+	if !strings.Contains(out, "export — Export the active document") {
+		t.Fatalf("listing missing export: %q", out)
+	}
+	out, err = lister.Handler(context.Background(), map[string]any{"name": "draw_shape"})
+	if err != nil || !strings.Contains(out, `"shape"`) || !strings.Contains(out, "input_schema:") {
+		t.Fatalf("schema lookup = %q, %v", out, err)
+	}
+	if _, err := lister.Handler(context.Background(), map[string]any{"name": "nope"}); err == nil {
+		t.Fatal("unknown name should error")
+	}
+}
+
+// A non-lazy client still registers its full catalog (regression guard).
+func TestRegisterMCPEagerUnchanged(t *testing.T) {
+	r := NewRegistry()
+	cl := tools.NewMCPClientForTest("pdfcraft", false, lazyFixture().Tools())
+	RegisterMCP(r, []*tools.MCPClient{cl})
+	for _, want := range []string{"pdfcraft__draw_shape", "pdfcraft__export"} {
+		if _, ok := r.Get(want); !ok {
+			t.Fatalf("eager registration missing %s: %v", want, r.Names())
+		}
+	}
+	if _, ok := r.Get("pdfcraft__call"); ok {
+		t.Fatal("eager client must not get meta tools")
+	}
+}
+
+func TestFilterMCPServers(t *testing.T) {
+	servers := []tools.MCPServer{{Name: "pdfcraft"}, {Name: "vectorcraft"}, {Name: "gridcraft"}}
+	kept, missing := tools.FilterMCPServers(servers, []string{"gridcraft", " pdfcraft ", "nope"})
+	if len(kept) != 2 || kept[0].Name != "pdfcraft" || kept[1].Name != "gridcraft" {
+		t.Fatalf("kept = %+v", kept)
+	}
+	if len(missing) != 1 || missing[0] != "nope" {
+		t.Fatalf("missing = %v", missing)
+	}
+	if all, m := tools.FilterMCPServers(servers, nil); len(all) != 3 || m != nil {
+		t.Fatalf("empty filter must keep all: %+v %v", all, m)
+	}
+}

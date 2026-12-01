@@ -35,7 +35,7 @@ type Agent struct {
 	Streaming    bool           // stream assistant text live
 	StreamOut    io.Writer      // where streamed text goes (nil = os.Stderr)
 	Emit         event.Emitter  // optional structured-event sink (nil = discard)
-	Budget       *budget.Budget // optional shared run budget (nil = derive from MaxSteps)
+	Budget       *budget.Budget // optional shared run budget (nil = derive from MaxSteps, DefaultMaxSteps when 0)
 	JSONObject   bool           // force response_format=json_object (provider-enforced valid JSON; used by tool-free finalizers)
 
 	// RequireApply makes the loop refuse to "complete" a task that GENERATED code
@@ -77,6 +77,14 @@ type Agent struct {
 // maxApplyNudges bounds the apply reminder so a genuine no-change code task is
 // never trapped: after this many nudges the loop completes normally.
 const maxApplyNudges = 1
+
+// DefaultMaxSteps bounds a single-role run when neither --steps nor a shared
+// budget sets a step cap. Was 12: a real document/MCP workflow needs ~3-4 tool
+// calls per page (--max-cost still bounds spend). Every path that derives a
+// step budget must use this constant — main.go's capped-run path once kept its
+// own 12 and silently truncated MCP workflows under the documented --max-cost
+// contract.
+const DefaultMaxSteps = 50
 
 // LoadHistory seeds the conversation from a prior transcript before the first Send,
 // re-establishing the invariant Send/compact rely on: msgs[0] is the system prompt, an
@@ -217,7 +225,7 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 	if bud == nil {
 		ms := a.MaxSteps
 		if ms == 0 {
-			ms = 50 // was 12: a real document/MCP workflow needs ~3-4 tool calls per page; --max-cost still bounds spend
+			ms = DefaultMaxSteps
 		}
 		bud = budget.New(ms, 0, 0, 0)
 	}

@@ -1,6 +1,11 @@
 ---
 description: Build an illustrated PDF report — draw a chart or figure with the vectorcraft MCP tools, export it as PNG, then lay out the PDF with the pdfcraft MCP tools (schemas included, no discovery)
 ---
+If the vectorcraft server is wired LAZY (the shipped mcp.json does this — you see only
+`vectorcraft__tools` and `vectorcraft__call`), every `vectorcraft__<tool> {...}` line below
+means `vectorcraft__call {"name": "<tool>", "arguments": {...}}`; the arguments are
+complete here, do not call `vectorcraft__tools` first.
+
 Two MCP servers are available: `vectorcraft__*` (vector drawing, ~25 direct tools) and
 `pdfcraft__*` (PDF, compact mode: core tools direct, everything else through
 `pdfcraft__tool_call {"name": "<tool>", "arguments": {...}}` — `arguments` must be a JSON

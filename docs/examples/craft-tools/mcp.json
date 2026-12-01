@@ -6,26 +6,31 @@
                "pdfcraft-cli", "mcp", "--compact", "--root", "/work"]
     },
     "vectorcraft": {
+      "lazy": true,
       "command": "docker",
       "args": ["run", "-i", "--rm", "-v", "/ABSOLUTE/PATH/TO/YOUR/PROJECT:/work", "craft-tools:local",
                "vectorcraft-cli", "mcp", "--headless", "--automation-read-root", "/work", "--automation-write-root", "/work"]
     },
     "wordcraft": {
+      "lazy": true,
       "command": "docker",
       "args": ["run", "-i", "--rm", "-v", "/ABSOLUTE/PATH/TO/YOUR/PROJECT:/work", "craft-tools:local",
                "wordcraft-cli", "mcp", "--automation-read-root", "/work", "--automation-write-root", "/work"]
     },
     "gridcraft": {
+      "lazy": true,
       "command": "docker",
       "args": ["run", "-i", "--rm", "-v", "/ABSOLUTE/PATH/TO/YOUR/PROJECT:/work", "craft-tools:local",
                "gridcraft-cli", "mcp"]
     },
     "deckcraft": {
+      "lazy": true,
       "command": "docker",
       "args": ["run", "-i", "--rm", "-v", "/ABSOLUTE/PATH/TO/YOUR/PROJECT:/work", "craft-tools:local",
                "deckcraft-cli", "mcp", "--automation-read-root", "/work", "--automation-write-root", "/work"]
     },
     "designcraft": {
+      "lazy": true,
       "command": "docker",
       "args": ["run", "-i", "--rm", "-v", "/ABSOLUTE/PATH/TO/YOUR/PROJECT:/work", "craft-tools:local",
                "designcraft-cli", "mcp", "--automation-read-root", "/work", "--automation-write-root", "/work"]

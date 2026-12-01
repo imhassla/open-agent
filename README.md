@@ -132,7 +132,11 @@ candidate subprocess starts its **own** instances of the configured servers, so 
 candidates cost N × the servers' startup and memory. A complete, verified example of an
 MCP server running in Docker — pdfcraft-cli, which lets workers read and author styled
 PDFs — with its Dockerfile, `.mcp.json` and a skill recipe, lives in
-[`docs/mcp-docker-pdfcraft.md`](docs/mcp-docker-pdfcraft.md).
+[`docs/mcp-docker-pdfcraft.md`](docs/mcp-docker-pdfcraft.md). Tool definitions ride
+every request, so for a server you use occasionally set `"lazy": true` in the config (or
+pass `--mcp-lazy` for all): the worker then sees two meta tools, `<name>__tools` to list or
+describe and `<name>__call` to invoke, at ~300 tokens per server instead of its whole
+catalog. `--mcp-servers a,b` starts only those servers from the config for one task.
 
 For scripted/agent callers (e.g. a supervising LLM delegating subtasks), see
 [`AGENTS.md`](AGENTS.md) — the machine contract (`--json` envelope, cost caps, tier
