@@ -2,9 +2,11 @@ package agent
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/imhassla/open-agent/internal/memory"
 	"github.com/imhassla/open-agent/internal/tools"
 )
 
@@ -71,6 +73,65 @@ func TestLazyToolsListing(t *testing.T) {
 	}
 	if _, err := lister.Handler(context.Background(), map[string]any{"name": "nope"}); err == nil {
 		t.Fatal("unknown name should error")
+	}
+}
+
+func TestLazyToolsFilter(t *testing.T) {
+	r := NewRegistry()
+	RegisterMCP(r, []*tools.MCPClient{lazyFixture()})
+	lister, _ := r.Get("vectorcraft__tools")
+	out, err := lister.Handler(context.Background(), map[string]any{"filter": "EXPORT"})
+	if err != nil || !strings.Contains(out, "export(path?)") || strings.Contains(out, "draw_shape") || !strings.Contains(out, "1 of 2 tools match") {
+		t.Fatalf("filter = %q, %v", out, err)
+	}
+	if _, err := lister.Handler(context.Background(), map[string]any{"filter": "zzz"}); err == nil || !strings.Contains(err.Error(), "no tool matches") {
+		t.Fatalf("empty filter result should be a readable error: %v", err)
+	}
+}
+
+// Successful __call arguments are remembered per tool and shown in the listing
+// of later runs; nothing is remembered without a store.
+func TestLazyExamplesMemory(t *testing.T) {
+	mem, err := memory.Open(filepath.Join(t.TempDir(), "memory.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ex := &lazyExamples{srv: "vectorcraft", mem: mem}
+	if ex.render("") != "" {
+		t.Fatal("fresh store should render nothing")
+	}
+	ex.remember("draw_shape", map[string]any{"shape": "rectangle", "x": 0}, nil)
+	ex.remember("draw_shape", map[string]any{"shape": "ellipse"}, nil) // latest wins
+	ex.remember("export", map[string]any{"path": "a.png"}, nil)
+	ex.remember("huge", map[string]any{"blob": strings.Repeat("x", 300)}, nil) // too long to show
+	// A degenerate success (required property missing) is not an example.
+	ex.remember("batch", map[string]any{}, map[string]any{"required": []any{"commands"}})
+	out := ex.render("")
+	if !strings.Contains(out, `draw_shape {"shape":"ellipse"}`) || strings.Contains(out, "rectangle") ||
+		!strings.Contains(out, `export {"path":"a.png"}`) || strings.Contains(out, "huge") || strings.Contains(out, "batch") {
+		t.Fatalf("render = %q", out)
+	}
+	if one := ex.render("export"); !strings.Contains(one, "export") || strings.Contains(one, "draw_shape") {
+		t.Fatalf("per-tool render = %q", one)
+	}
+	// Entries are namespaced per server.
+	other := &lazyExamples{srv: "pdfcraft", mem: mem}
+	if other.render("") != "" {
+		t.Fatal("another server must not see vectorcraft's examples")
+	}
+	// Nil store: silent no-op.
+	none := &lazyExamples{srv: "x"}
+	none.remember("t", map[string]any{}, nil)
+	if none.render("") != "" {
+		t.Fatal("nil store renders nothing")
+	}
+	// Wired through the registry: the listing shows the examples.
+	r := NewRegistry()
+	RegisterMCPWithMemory(r, []*tools.MCPClient{lazyFixture()}, mem)
+	lister, _ := r.Get("vectorcraft__tools")
+	listing, _ := lister.Handler(context.Background(), map[string]any{})
+	if !strings.Contains(listing, "Calls that worked in earlier runs") || !strings.Contains(listing, `export {"path":"a.png"}`) {
+		t.Fatalf("listing lacks examples: %q", listing)
 	}
 }
 

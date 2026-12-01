@@ -73,7 +73,7 @@ func RegistryFor(role Role, d *Deps, bud *budget.Budget) *agent.Registry {
 		// asks about a PDF/ticket/DB served by an MCP server must see them
 		// (previously only the code/research path registered them).
 		if len(d.MCP) > 0 {
-			agent.RegisterMCP(reg, d.MCP)
+			agent.RegisterMCPWithMemory(reg, d.MCP, d.Mem)
 		}
 		return reg
 	}
@@ -92,7 +92,7 @@ func RegistryFor(role Role, d *Deps, bud *budget.Budget) *agent.Registry {
 		agent.RegisterSemanticRecall(reg, d.Client, d.Mem, llm.ModelEmbed)
 	}
 	if len(d.MCP) > 0 {
-		agent.RegisterMCP(reg, d.MCP)
+		agent.RegisterMCPWithMemory(reg, d.MCP, d.Mem)
 	}
 	if role == RoleCode {
 		judgeModel := d.crossFamilyJudgeModel()

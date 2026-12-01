@@ -51,6 +51,44 @@ func TestParseMCPToolResult(t *testing.T) {
 	}
 }
 
+// Read-only tools (server annotation) are cached per args until a mutating call
+// on the same server; a repeated large result comes back as a preview + pointer.
+func TestMCPReadOnlyCache(t *testing.T) {
+	c := NewMCPClientForTest("w", true, []MCPTool{
+		{Name: "list", Annotations: map[string]any{"readOnlyHint": true}},
+		{Name: "inspect", Annotations: map[string]any{"readOnlyHint": true}},
+		{Name: "edit"},
+	})
+	calls := 0
+	big := strings.Repeat("x", 10<<10)
+	do := func(out string) func() (string, error) {
+		return func() (string, error) { calls++; return out, nil }
+	}
+	if out, _ := c.cachedCall("list", map[string]any{"q": "a"}, do(big)); out != big {
+		t.Fatal("first call must return the full result")
+	}
+	out, _ := c.cachedCall("list", map[string]any{"q": "a"}, do(big))
+	if calls != 1 || len(out) >= len(big) || !strings.Contains(out, "identical to your earlier list call") {
+		t.Fatalf("repeat should be served from cache as a preview: calls=%d out=%q", calls, out[:60])
+	}
+	if out, _ := c.cachedCall("list", map[string]any{"q": "b"}, do("small")); out != "small" || calls != 2 {
+		t.Fatalf("different args must miss: %q calls=%d", out, calls)
+	}
+	if out, _ := c.cachedCall("list", map[string]any{"q": "b"}, do("small")); out != "small" || calls != 2 {
+		t.Fatalf("small hit is repeated verbatim: %q calls=%d", out, calls)
+	}
+	// A mutating call invalidates everything.
+	c.cachedCall("edit", map[string]any{}, do("ok"))
+	if _, _ = c.cachedCall("list", map[string]any{"q": "a"}, do(big)); calls != 4 {
+		t.Fatalf("cache must be dropped after a mutating call, calls=%d", calls)
+	}
+	// Errors are not cached.
+	c.cachedCall("inspect", nil, func() (string, error) { calls++; return "", fmt.Errorf("boom") })
+	if _, _ = c.cachedCall("inspect", nil, do("fine")); calls != 6 {
+		t.Fatalf("error must not be cached, calls=%d", calls)
+	}
+}
+
 func TestLoadMCPServers(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir) // guardrails confine writes to cwd

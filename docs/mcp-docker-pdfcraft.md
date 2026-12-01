@@ -171,4 +171,12 @@ Wiring a spec-compliant server exposed real bugs that now have tests:
 - a worker repeating the *same* error with *different* arguments now gets an explicit
   "re-read the error literally" nudge from the third time;
 - lazy servers (`"lazy": true` / `--mcp-lazy`) and `--mcp-servers` for per-task selection;
-  MCP results capped at 24 KB; the 12-step budget that capped runs still got is gone.
+  MCP results capped at 24 KB; the 12-step budget that capped runs still got is gone;
+- a lazy server's `__tools` takes `filter` (substring over name/description — for catalogs
+  the size of pdfcraft's 170) and appends the calls that worked in earlier runs: every
+  successful `__call` with its required arguments present is remembered in the shared
+  memory store as `mcp:<server>:<tool>`, so a repeat task drives a known tool with no
+  discovery step at all;
+- results of tools the server annotates `readOnlyHint` are cached per arguments until the
+  next mutating call on that server; a repeated large lookup comes back as a short preview
+  plus a pointer to the earlier result instead of re-entering the context in full.

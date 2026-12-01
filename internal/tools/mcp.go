@@ -7,6 +7,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -30,6 +31,16 @@ type MCPTool struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"inputSchema"`
+	Annotations map[string]any `json:"annotations,omitempty"`
+}
+
+// ReadOnly reports the server's own readOnlyHint annotation: the tool does not
+// modify its environment. It does NOT mean "pure" — inspect_document is
+// read-only yet answers differently after an edit — so it only licenses a cache
+// that is dropped on the next mutating call to the same server.
+func (t MCPTool) ReadOnly() bool {
+	v, _ := t.Annotations["readOnlyHint"].(bool)
+	return v
 }
 
 // MCPClient is a live connection to one MCP stdio server over the shared JSON-RPC
@@ -40,12 +51,32 @@ type MCPClient struct {
 	rpc    *rpcConn
 	cancel context.CancelFunc
 	tools  []MCPTool
+
+	// Read-only result cache, keyed by tool + canonical args, valid until the
+	// next non-read-only call on this server. Cheap workers re-issue the same
+	// lookup (wordcraft list_commands, 154 KB) several steps apart; the server
+	// then does the work again and the whole text re-enters the context.
+	mu       sync.Mutex
+	readOnly map[string]bool
+	cache    map[string]string
 }
 
 // NewMCPClientForTest builds a client with a fixed catalog and NO transport —
 // only for exercising registration/listing logic in tests; CallTool would nil-deref.
 func NewMCPClientForTest(name string, lazy bool, ts []MCPTool) *MCPClient {
-	return &MCPClient{Name: name, Lazy: lazy, tools: ts}
+	c := &MCPClient{Name: name, Lazy: lazy}
+	c.setTools(ts)
+	return c
+}
+
+func (c *MCPClient) setTools(ts []MCPTool) {
+	c.tools = ts
+	c.readOnly = make(map[string]bool, len(ts))
+	for _, t := range ts {
+		if t.ReadOnly() {
+			c.readOnly[t.Name] = true
+		}
+	}
 }
 
 // FilterMCPServers keeps only the named servers (nil/empty names = all). Unknown
@@ -113,7 +144,7 @@ func StartMCP(ctx context.Context, srv MCPServer) (*MCPClient, error) {
 		c.Close()
 		return nil, fmt.Errorf("mcp %s tools/list: %w", srv.Name, err)
 	}
-	c.tools = ts
+	c.setTools(ts)
 	return c, nil
 }
 
@@ -145,13 +176,65 @@ func parseMCPTools(res json.RawMessage) ([]MCPTool, error) {
 	return r.Tools, nil
 }
 
-// CallTool invokes an MCP tool and returns its text content joined.
+// CallTool invokes an MCP tool and returns its text content joined. Read-only
+// tools (per the server's annotations) are served from the client's cache when
+// called again with the same arguments before any mutating call.
 func (c *MCPClient) CallTool(ctx context.Context, name string, args map[string]any) (string, error) {
-	res, err := c.rpc.call(ctx, "tools/call", map[string]any{"name": name, "arguments": args})
-	if err != nil {
-		return "", err
+	return c.cachedCall(name, args, func() (string, error) {
+		res, err := c.rpc.call(ctx, "tools/call", map[string]any{"name": name, "arguments": args})
+		if err != nil {
+			return "", err
+		}
+		return parseMCPToolResult(res)
+	})
+}
+
+// cacheRepeatMin is the result size from which a cache hit answers with a short
+// preview plus a pointer to the earlier call instead of the full text — the
+// point is to keep a large listing from entering the context twice. Smaller
+// results are repeated verbatim (a pointer would cost about as much).
+const cacheRepeatMin = 4 << 10
+
+func (c *MCPClient) cachedCall(name string, args map[string]any, do func() (string, error)) (string, error) {
+	if !c.readOnly[name] {
+		out, err := do()
+		if err == nil {
+			c.mu.Lock()
+			c.cache = nil
+			c.mu.Unlock()
+		}
+		return out, err
 	}
-	return parseMCPToolResult(res)
+	key := name + "\x00" + canonicalArgs(args)
+	c.mu.Lock()
+	hit, ok := c.cache[key]
+	c.mu.Unlock()
+	if ok {
+		if len(hit) < cacheRepeatMin {
+			return hit, nil
+		}
+		return fmt.Sprintf("%s\n…[%d more bytes omitted: identical to your earlier %s call this run — nothing on %s changed in between, reuse that result]",
+			hit[:cacheRepeatMin/4], len(hit)-cacheRepeatMin/4, name, c.Name), nil
+	}
+	out, err := do()
+	if err != nil {
+		return out, err
+	}
+	c.mu.Lock()
+	if c.cache == nil {
+		c.cache = map[string]string{}
+	}
+	c.cache[key] = out
+	c.mu.Unlock()
+	return out, nil
+}
+
+func canonicalArgs(args map[string]any) string {
+	b, err := json.Marshal(args) // map keys marshal sorted
+	if err != nil {
+		return fmt.Sprint(args)
+	}
+	return string(b)
 }
 
 func parseMCPToolResult(res json.RawMessage) (string, error) {

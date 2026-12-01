@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/imhassla/open-agent/internal/llm"
+	"github.com/imhassla/open-agent/internal/memory"
 	"github.com/imhassla/open-agent/internal/tools"
 )
 
@@ -31,9 +32,17 @@ func sanitizeToolName(s string) string {
 // registry, namespaced as "<server>__<tool>" (sanitized) to avoid colliding with
 // builtins. Each handler forwards the call over the live MCP connection.
 func RegisterMCP(r *Registry, clients []*tools.MCPClient) {
+	RegisterMCPWithMemory(r, clients, nil)
+}
+
+// RegisterMCPWithMemory is RegisterMCP with the shared memory store: lazy
+// servers then remember every call that succeeded (key mcp:<server>:<tool>,
+// the arguments used) and show those working examples in their listing, so a
+// later run drives a tool it has used before without any discovery step.
+func RegisterMCPWithMemory(r *Registry, clients []*tools.MCPClient, mem *memory.Store) {
 	for _, cl := range clients {
 		if cl.Lazy {
-			registerLazyMCP(r, cl)
+			registerLazyMCP(r, cl, mem)
 			continue
 		}
 		for _, mt := range cl.Tools() {
@@ -63,7 +72,7 @@ func RegisterMCP(r *Registry, clients []*tools.MCPClient) {
 // directly-registered tool. The model pays ~300 tokens per server per request
 // instead of the catalog (7.6k for vectorcraft, ~22k for six Craft servers) and
 // one extra call the first time it needs a schema it doesn't already know.
-func registerLazyMCP(r *Registry, cl *tools.MCPClient) {
+func registerLazyMCP(r *Registry, cl *tools.MCPClient, mem *memory.Store) {
 	catalog := cl.Tools()
 	byName := make(map[string]tools.MCPTool, len(catalog))
 	names := make([]string, 0, len(catalog))
@@ -72,15 +81,27 @@ func registerLazyMCP(r *Registry, cl *tools.MCPClient) {
 		names = append(names, mt.Name)
 	}
 	srv := cl.Name
+	examples := &lazyExamples{srv: srv, mem: mem}
 	r.Register(Tool{
 		Def: llm.Tool{Type: "function", Function: llm.ToolFunction{
 			Name: sanitizeToolName(srv + "__tools"),
-			Description: "List the " + strconv.Itoa(len(catalog)) + " tools of the " + srv + " MCP server (name + one-line description), " +
+			Description: "List the " + strconv.Itoa(len(catalog)) + " tools of the " + srv + " MCP server (name(params) + one-line description, " +
+				"plus calls that worked in earlier runs), narrowed by filter (substring of name/description) when given; " +
 				"or pass name to get ONE tool's full input schema. Then invoke with " + sanitizeToolName(srv+"__call") + ".",
-			Parameters: obj(props{"name": str("Tool name to describe in full (optional)")}),
+			Parameters: obj(props{
+				"name":   str("Tool name to describe in full (optional)"),
+				"filter": str("Only list tools whose name or description contains this text, case-insensitive (optional; use on big catalogs)"),
+			}),
 		}},
 		Handler: func(_ context.Context, a map[string]any) (string, error) {
-			return lazyToolsListing(srv, catalog, byName, argStr(a, "name"))
+			out, err := lazyToolsListing(srv, catalog, byName, argStr(a, "name"), argStr(a, "filter"))
+			if err != nil {
+				return "", err
+			}
+			if ex := examples.render(strings.TrimPrefix(argStr(a, "name"), srv+"__")); ex != "" {
+				out += "\n\n" + ex
+			}
+			return out, nil
 		},
 	})
 	r.Register(Tool{
@@ -100,7 +121,7 @@ func registerLazyMCP(r *Registry, cl *tools.MCPClient) {
 			name := strings.TrimPrefix(argStr(a, "name"), srv+"__")
 			switch name {
 			case "tools":
-				return lazyToolsListing(srv, catalog, byName, "")
+				return lazyToolsListing(srv, catalog, byName, "", "")
 			case "call":
 				return "", fmt.Errorf("%s invokes a %s tool by the tool's OWN name (e.g. %q), not %q; call %s to list them",
 					sanitizeToolName(srv+"__call"), srv, firstName(names), name, sanitizeToolName(srv+"__tools"))
@@ -116,9 +137,81 @@ func registerLazyMCP(r *Registry, cl *tools.MCPClient) {
 			if args == nil {
 				args = map[string]any{}
 			}
-			return cl.CallTool(ctx, name, coerceStringifiedArgs(args, mt.InputSchema))
+			args = coerceStringifiedArgs(args, mt.InputSchema)
+			out, err := cl.CallTool(ctx, name, args)
+			if err == nil {
+				examples.remember(name, args, mt.InputSchema)
+			}
+			return out, err
 		},
 	})
+}
+
+// lazyExamples persists the calls that succeeded against a lazy server in the
+// shared memory store and renders them into the server's listing. The key is
+// stable per tool (the latest working arguments win), so the store stays
+// bounded by the catalog size rather than by the number of runs.
+type lazyExamples struct {
+	srv string
+	mem *memory.Store
+}
+
+const maxExampleArgs = 240
+
+func (e *lazyExamples) key(tool string) string { return "mcp:" + e.srv + ":" + tool }
+
+// remember stores args as the tool's working example unless a required
+// property is missing: a server may accept a degenerate call (wordcraft batch
+// with no commands answers "[]") and that must not become the example.
+func (e *lazyExamples) remember(tool string, args map[string]any, schema map[string]any) {
+	if e.mem == nil {
+		return
+	}
+	if req, ok := schema["required"].([]any); ok {
+		for _, r := range req {
+			if s, _ := r.(string); s != "" {
+				if _, present := args[s]; !present {
+					return
+				}
+			}
+		}
+	}
+	b, err := json.Marshal(args)
+	if err != nil || len(b) > maxExampleArgs {
+		return // a working call too long to show compactly is not worth a listing line
+	}
+	_ = e.mem.Store(e.key(tool), string(b), []string{"mcp", e.srv})
+}
+
+// render returns the remembered calls: all of the server's when tool is "",
+// else that tool's only. Empty when nothing is known.
+func (e *lazyExamples) render(tool string) string {
+	if e.mem == nil {
+		return ""
+	}
+	entries, err := e.mem.List(e.srv)
+	if err != nil {
+		return ""
+	}
+	prefix := e.key("")
+	var lines []string
+	for _, en := range entries {
+		if !strings.HasPrefix(en.Key, prefix) {
+			continue
+		}
+		name := strings.TrimPrefix(en.Key, prefix)
+		if tool != "" && name != tool {
+			continue
+		}
+		lines = append(lines, name+" "+en.Value)
+		if len(lines) == 20 {
+			break
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return "Calls that worked in earlier runs (name arguments):\n" + strings.Join(lines, "\n")
 }
 
 // lazyToolsListing renders the catalog or one tool's full schema, compactly: the
@@ -126,7 +219,7 @@ func registerLazyMCP(r *Registry, cl *tools.MCPClient) {
 // the tool's parameter names (required first, optional marked "?") so a worker
 // can usually call a simple tool straight away instead of spending a second
 // step on its schema.
-func lazyToolsListing(srv string, catalog []tools.MCPTool, byName map[string]tools.MCPTool, name string) (string, error) {
+func lazyToolsListing(srv string, catalog []tools.MCPTool, byName map[string]tools.MCPTool, name, filter string) (string, error) {
 	if name != "" {
 		name = strings.TrimPrefix(name, srv+"__")
 		mt, ok := byName[name]
@@ -139,9 +232,21 @@ func lazyToolsListing(srv string, catalog []tools.MCPTool, byName map[string]too
 	var b strings.Builder
 	b.WriteString("Call with " + sanitizeToolName(srv+"__call") + " {name, arguments}; params: required first, ? = optional; " +
 		sanitizeToolName(srv+"__tools") + " {name} gives a full schema.\n")
+	filter = strings.ToLower(strings.TrimSpace(filter))
+	shown := 0
 	for _, mt := range catalog {
+		if filter != "" && !strings.Contains(strings.ToLower(mt.Name+" "+mt.Description), filter) {
+			continue
+		}
+		shown++
 		d := strings.SplitN(mt.Description, "\n", 2)[0]
 		b.WriteString(mt.Name + "(" + schemaSignature(mt.InputSchema, 10) + ") — " + truncate(d, 120) + "\n")
+	}
+	if filter != "" {
+		if shown == 0 {
+			return "", fmt.Errorf("%s: no tool matches filter %q (%d tools; list without filter)", srv, filter, len(catalog))
+		}
+		b.WriteString(fmt.Sprintf("(%d of %d tools match %q)\n", shown, len(catalog), filter))
 	}
 	return strings.TrimRight(b.String(), "\n"), nil
 }
