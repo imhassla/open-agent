@@ -716,7 +716,7 @@ Flags:
                        and the static route set under --no-route)
   -m, --model <slug>   Override the model for a single-role run
   -v, --verbose        Show tool calls and token/cost summary
-      --steps <n>      Max agent steps (default 12; for "do", global budget default 60)
+      --steps <n>      Max agent steps (default 50; for "do", global budget default 150)
       --max-tokens <n> Token ceiling (do/bench/one-shot; 0 = unbounded)
       --max-cost <usd> Cost ceiling in USD (do/bench/one-shot; 0 = unbounded)
       --deadline <dur> Wall-clock ceiling, e.g. 10m (do/bench/one-shot; 0 = none)

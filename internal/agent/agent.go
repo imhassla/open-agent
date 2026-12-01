@@ -217,7 +217,7 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 	if bud == nil {
 		ms := a.MaxSteps
 		if ms == 0 {
-			ms = 12
+			ms = 50 // was 12: a real document/MCP workflow needs ~3-4 tool calls per page; --max-cost still bounds spend
 		}
 		bud = budget.New(ms, 0, 0, 0)
 	}

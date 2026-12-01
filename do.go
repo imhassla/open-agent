@@ -68,7 +68,7 @@ func buildOrResumePlanRequest(ctx context.Context, deps *orchestrator.Deps, requ
 	goal := request.Instructions
 	steps := opts.maxSteps
 	if steps <= 0 {
-		steps = 60 // generous global step ceiling across all parallel workers
+		steps = 150 // global step ceiling across all parallel workers (per-worker default is 50; --max-cost still bounds spend)
 	}
 	// Optional token/cost/wall ceilings (0 = unbounded) from --max-tokens/--max-cost/--deadline.
 	// DELIBERATELY fresh on --resume too: the caps authorize THIS invocation's

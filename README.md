@@ -129,7 +129,10 @@ checkout). Two caveats: MCP servers are external processes, so unlike the isolat
 file trees their side effects are **shared** — a candidate calling an MCP write-tool
 mutates state that every other candidate (and your real environment) sees; and each
 candidate subprocess starts its **own** instances of the configured servers, so N
-candidates cost N × the servers' startup and memory.
+candidates cost N × the servers' startup and memory. A complete, verified example of an
+MCP server running in Docker — pdfcraft-cli, which lets workers read and author styled
+PDFs — with its Dockerfile, `.mcp.json` and a skill recipe, lives in
+[`docs/mcp-docker-pdfcraft.md`](docs/mcp-docker-pdfcraft.md).
 
 For scripted/agent callers (e.g. a supervising LLM delegating subtasks), see
 [`AGENTS.md`](AGENTS.md) — the machine contract (`--json` envelope, cost caps, tier

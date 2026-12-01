@@ -1,0 +1,94 @@
+# Recipe: an MCP server in a container — pdfcraft-cli
+
+A worked, verified example of giving open-agent workers a capability through an
+external MCP server that runs in Docker: [pdfcraft](https://github.com/storytold/pdfcraft),
+a pure-Rust PDF engine whose `pdfcraft-cli mcp` exposes 170 tools (read, search, split,
+combine, author text/images, headers/footers, forms, export). Workers can then **read PDFs
+and create styled PDFs** without any PDF code in this repo.
+
+Everything below was run end to end on 2026-10-15; the numbers are real.
+
+## 1. Build the image
+
+```sh
+git clone --depth 1 https://github.com/storytold/pdfcraft
+cd pdfcraft
+docker build -t pdfcraft-cli:local -f /path/to/open-agent/docs/examples/pdfcraft/Dockerfile .
+```
+
+[`examples/pdfcraft/Dockerfile`](examples/pdfcraft/Dockerfile) — ~2 min, 189 MB. Its two
+comments (`CARGO_BUILD_JOBS=4`, trixie runtime) each cost a failed build to learn.
+
+Sanity check without any agent:
+
+```sh
+docker run --rm -v "$PWD:/work" pdfcraft-cli:local info report.pdf
+docker run --rm -v "$PWD:/work" pdfcraft-cli:local text report.pdf --page 2
+```
+
+## 2. Wire it as an MCP server
+
+Copy [`examples/pdfcraft/mcp.json`](examples/pdfcraft/mcp.json) to your project as
+`.mcp.json` and set the absolute project path in the `-v` mount. Two flags matter:
+
+- `--compact` — advertises 17 core tools (~3.6k tokens) plus `tool_search`/`tool_call`
+  meta tools instead of all 170 (~36k tokens). Cheap workers need this.
+- `--root /work` — pdfcraft's own confinement: reads and writes stay inside the mount.
+
+Because the server is a fresh `docker run -i` per open-agent process, each worker (and each
+best-of-N candidate, which forwards `--mcp`) gets its own instance; stdin EOF stops it.
+
+```sh
+open-agent ask --json --mcp .mcp.json --max-cost 0.02 \
+  "Using the pdfcraft MCP tools, open report.pdf and give me the headcount on page 2"
+```
+
+A worker calls `pdfcraft__doc_open(path=report.pdf)` → `pdfcraft__text_extract` and answers
+from the PDF. Reading runs cost $0.002–0.005 with kimi/minimax/deepseek.
+
+## 3. Create styled PDFs — use a skill, not discovery
+
+Authoring works (`doc_create` → `page_add_text` with font/size/bold/color/align/width →
+`doc_header_footer` → `doc_save` → `doc_export_images`), but a worker that has to *discover*
+those schemas over 170 tools burns its whole run: glm-5.3 spent 11 steps and $0.065 on
+`tool_search` alone and created nothing.
+
+The fix is a local skill that carries the recipe and schemas:
+[`examples/pdfcraft/skills/pdf-author/SKILL.md`](examples/pdfcraft/skills/pdf-author/SKILL.md).
+Copy it to `.agents/skills/pdf-author/SKILL.md` in your project and invoke it:
+
+```sh
+open-agent code --json --mcp .mcp.json -f deepseek --max-cost 0.10 \
+  "Use /pdf-author to create brief.pdf: title 'Quarterly Brief' 24pt bold #1F3A93 centered, \
+   subtitle 12pt gray, a body paragraph 11pt, footer 'Confidential' small gray; \
+   export page 1 as PNG into ./preview"
+```
+
+Same task, same skill, every family (PDF + PNG preview + extracted text verified):
+
+| model | steps | cost | result |
+|---|---|---|---|
+| deepseek-v4-flash | 18 | $0.005 | ✅ |
+| glm-5.3-flash (`-m z-ai/glm-5.3-flash`) | 15 | $0.012 | ✅ |
+| gpt-5.6-luna | 27 | $0.012 | ✅ |
+| qwen3-coder-next | 18 | $0.025 | ✅ |
+| kimi-k2.7-code | 7 | $0.040 | ✅ (fewest steps, priciest per step) |
+| glm-5.3 | 15 | $0.069 | ✅ — same steps as its flash sibling at 5.6× the price |
+| minimax-m3 | 30 (cap) | $0.038 | ❌ saved an empty document, then wandered |
+
+Takeaways: pick a cheap, disciplined tool-driver (deepseek-v4-flash, glm-5.3-flash) for
+mechanical MCP work and keep the frontier coders for hard code; the skill is worth ~12× in
+cost on every model. Larger documents need more steps — budget 3–4 calls per page and raise
+`--steps` accordingly (the per-worker default is 50).
+
+## 4. What this exercise fixed in open-agent
+
+Wiring a spec-compliant server exposed real bugs that now have tests:
+
+- the MCP transport wrote LSP `Content-Length` frames; MCP stdio is newline-delimited JSON
+  (the reader now auto-detects both, the writer follows the connection's framing);
+- `--mcp` tools were never registered for the `ask` role;
+- stringified nested arguments (`"arguments": "{\"doc\":1}"`) are coerced to the object the
+  tool's schema declares; empty optional values are dropped;
+- a worker repeating the *same* error with *different* arguments now gets an explicit
+  "re-read the error literally" nudge from the third time.

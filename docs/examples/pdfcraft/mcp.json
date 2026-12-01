@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "pdfcraft": {
+      "command": "docker",
+      "args": [
+        "run", "-i", "--rm",
+        "-v", "/ABSOLUTE/PATH/TO/YOUR/PROJECT:/work",
+        "pdfcraft-cli:local",
+        "mcp", "--compact", "--root", "/work"
+      ]
+    }
+  }
+}
