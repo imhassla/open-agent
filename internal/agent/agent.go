@@ -392,17 +392,7 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 			return r, nil
 		}
 
-		// Dispatch tool calls concurrently, preserving order.
-		results := make([]llm.Message, len(msg.ToolCalls))
-		var wg sync.WaitGroup
-		for i, tc := range msg.ToolCalls {
-			wg.Add(1)
-			go func(i int, tc llm.ToolCall) {
-				defer wg.Done()
-				results[i] = a.dispatch(ctx, tc)
-			}(i, tc)
-		}
-		wg.Wait()
+		results := a.dispatchAll(ctx, msg.ToolCalls)
 
 		for i, res := range results {
 			if strings.HasPrefix(res.Content, "ERROR:") {
@@ -505,6 +495,67 @@ func toolArgs(tc llm.ToolCall) map[string]any {
 // step keep their lines intact.
 func (a *Agent) toolStreamWriter(tool string) io.Writer {
 	return &prefixWriter{w: a.streamOut(), mu: &a.streamMu, prefix: "  │ "}
+}
+
+// dispatchAll runs one step's tool calls concurrently, preserving order. Calls
+// that are identical within the step (same tool, same canonical arguments) run
+// ONCE and share the result under each call's own id: cheap workers emit the
+// same lookup twice in parallel (observed: deepseek issuing wordcraft
+// list_commands twice in one step — 154 KB of reference entering the context
+// twice, and an MCP server doing the work twice).
+func (a *Agent) dispatchAll(ctx context.Context, calls []llm.ToolCall) []llm.Message {
+	results := make([]llm.Message, len(calls))
+	alias := dedupeToolCalls(calls)
+	var wg sync.WaitGroup
+	for i, tc := range calls {
+		if alias[i] != i {
+			continue
+		}
+		wg.Add(1)
+		go func(i int, tc llm.ToolCall) {
+			defer wg.Done()
+			results[i] = a.dispatch(ctx, tc)
+		}(i, tc)
+	}
+	wg.Wait()
+	for i := range calls {
+		if j := alias[i]; j != i {
+			r := results[j]
+			r.ToolCallID = calls[i].ID
+			results[i] = r
+		}
+	}
+	return results
+}
+
+// dedupeToolCalls maps each call to the index of the first identical call in the
+// slice (itself when unique). Arguments compare canonically (key order and
+// whitespace don't matter); unparseable arguments compare as raw text.
+func dedupeToolCalls(calls []llm.ToolCall) []int {
+	alias := make([]int, len(calls))
+	first := make(map[string]int, len(calls))
+	for i, tc := range calls {
+		key := tc.Function.Name + "\x00" + canonicalArgs(tc.Function.Arguments)
+		if j, ok := first[key]; ok {
+			alias[i] = j
+			continue
+		}
+		first[key] = i
+		alias[i] = i
+	}
+	return alias
+}
+
+func canonicalArgs(raw string) string {
+	var v any
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		return strings.TrimSpace(raw)
+	}
+	b, err := json.Marshal(v) // map keys marshal sorted
+	if err != nil {
+		return strings.TrimSpace(raw)
+	}
+	return string(b)
 }
 
 func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) llm.Message {

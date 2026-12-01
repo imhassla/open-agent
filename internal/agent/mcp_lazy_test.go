@@ -55,18 +55,61 @@ func TestLazyToolsListing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, "draw_shape — Create a live shape.") || strings.Contains(out, "Long second line") {
-		t.Fatalf("listing should use the first description line only: %q", out)
+	if !strings.Contains(out, "draw_shape(shape?) — Create a live shape.") || strings.Contains(out, "Long second line") {
+		t.Fatalf("listing should carry a signature and the first description line only: %q", out)
 	}
-	if !strings.Contains(out, "export — Export the active document") {
+	if !strings.Contains(out, "export(path?) — Export the active document") {
 		t.Fatalf("listing missing export: %q", out)
 	}
 	out, err = lister.Handler(context.Background(), map[string]any{"name": "draw_shape"})
 	if err != nil || !strings.Contains(out, `"shape"`) || !strings.Contains(out, "input_schema:") {
 		t.Fatalf("schema lookup = %q, %v", out, err)
 	}
+	// A namespaced name ("vectorcraft__draw_shape") resolves too.
+	if out2, err := lister.Handler(context.Background(), map[string]any{"name": "vectorcraft__draw_shape"}); err != nil || out2 != out {
+		t.Fatalf("namespaced lookup = %q, %v", out2, err)
+	}
 	if _, err := lister.Handler(context.Background(), map[string]any{"name": "nope"}); err == nil {
 		t.Fatal("unknown name should error")
+	}
+}
+
+func TestSchemaSignature(t *testing.T) {
+	s := map[string]any{
+		"properties": map[string]any{"z": 1, "doc": 1, "a": 1, "page": 1},
+		"required":   []any{"doc", "page"},
+	}
+	if got := schemaSignature(s, 10); got != "doc, page, a?, z?" {
+		t.Fatalf("signature = %q", got)
+	}
+	if got := schemaSignature(s, 2); got != "doc, page, …" {
+		t.Fatalf("capped signature = %q", got)
+	}
+	if got := schemaSignature(nil, 10); got != "" {
+		t.Fatalf("nil schema = %q", got)
+	}
+}
+
+// __call resolves the mistakes workers actually make instead of charging a
+// retry step: the meta tool's own name, and the namespaced tool name.
+func TestLazyCallNameNormalization(t *testing.T) {
+	r := NewRegistry()
+	RegisterMCP(r, []*tools.MCPClient{lazyFixture()})
+	call, _ := r.Get("vectorcraft__call")
+	out, err := call.Handler(context.Background(), map[string]any{"name": "vectorcraft__tools"})
+	if err != nil || !strings.Contains(out, "draw_shape(shape?)") {
+		t.Fatalf("meta name should answer with the listing: %q, %v", out, err)
+	}
+	_, err = call.Handler(context.Background(), map[string]any{"name": "vectorcraft__call"})
+	if err == nil || !strings.Contains(err.Error(), `"draw_shape"`) {
+		t.Fatalf("__call as name should explain with an example: %v", err)
+	}
+	// Namespaced real tool: resolves past the prefix (and then fails only on the
+	// missing transport, proving it reached CallTool rather than "no tool").
+	defer func() { recover() }()
+	_, err = call.Handler(context.Background(), map[string]any{"name": "vectorcraft__export", "arguments": map[string]any{"path": "x"}})
+	if err != nil && strings.Contains(err.Error(), "no tool") {
+		t.Fatalf("namespaced name must resolve: %v", err)
 	}
 }
 

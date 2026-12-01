@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -93,7 +94,17 @@ func registerLazyMCP(r *Registry, cl *tools.MCPClient) {
 			}, "name"),
 		}},
 		Handler: func(ctx context.Context, a map[string]any) (string, error) {
-			name := argStr(a, "name")
+			// Workers namespace the name the way the meta tools are named
+			// ("wordcraft__type_text") or pass the meta tool itself
+			// ("wordcraft__tools"); both cost a blind retry step unless resolved here.
+			name := strings.TrimPrefix(argStr(a, "name"), srv+"__")
+			switch name {
+			case "tools":
+				return lazyToolsListing(srv, catalog, byName, "")
+			case "call":
+				return "", fmt.Errorf("%s invokes a %s tool by the tool's OWN name (e.g. %q), not %q; call %s to list them",
+					sanitizeToolName(srv+"__call"), srv, firstName(names), name, sanitizeToolName(srv+"__tools"))
+			}
 			mt, ok := byName[name]
 			if !ok {
 				return "", fmt.Errorf("%s has no tool %q; call %s to list them", srv, name, sanitizeToolName(srv+"__tools"))
@@ -110,10 +121,14 @@ func registerLazyMCP(r *Registry, cl *tools.MCPClient) {
 	})
 }
 
-// lazyToolsListing renders the catalog (name — description) or one tool's full
-// schema, compactly: the point of lazy mode is to spend tokens only on demand.
+// lazyToolsListing renders the catalog or one tool's full schema, compactly: the
+// point of lazy mode is to spend tokens only on demand. Each catalog line carries
+// the tool's parameter names (required first, optional marked "?") so a worker
+// can usually call a simple tool straight away instead of spending a second
+// step on its schema.
 func lazyToolsListing(srv string, catalog []tools.MCPTool, byName map[string]tools.MCPTool, name string) (string, error) {
 	if name != "" {
+		name = strings.TrimPrefix(name, srv+"__")
 		mt, ok := byName[name]
 		if !ok {
 			return "", fmt.Errorf("%s has no tool %q", srv, name)
@@ -122,11 +137,51 @@ func lazyToolsListing(srv string, catalog []tools.MCPTool, byName map[string]too
 		return name + ": " + mt.Description + "\ninput_schema: " + string(schema), nil
 	}
 	var b strings.Builder
+	b.WriteString("Call with " + sanitizeToolName(srv+"__call") + " {name, arguments}; params: required first, ? = optional; " +
+		sanitizeToolName(srv+"__tools") + " {name} gives a full schema.\n")
 	for _, mt := range catalog {
 		d := strings.SplitN(mt.Description, "\n", 2)[0]
-		b.WriteString(mt.Name + " — " + truncate(d, 120) + "\n")
+		b.WriteString(mt.Name + "(" + schemaSignature(mt.InputSchema, 10) + ") — " + truncate(d, 120) + "\n")
 	}
 	return strings.TrimRight(b.String(), "\n"), nil
+}
+
+// schemaSignature lists a JSON-schema object's property names: required ones in
+// the schema's own order, then optional ones alphabetically with "?", at most
+// max names before "…".
+func schemaSignature(schema map[string]any, max int) string {
+	propsAny, _ := schema["properties"].(map[string]any)
+	var names []string
+	seen := map[string]bool{}
+	if req, ok := schema["required"].([]any); ok {
+		for _, r := range req {
+			if s, _ := r.(string); s != "" && !seen[s] {
+				if _, exists := propsAny[s]; exists || len(propsAny) == 0 {
+					names = append(names, s)
+					seen[s] = true
+				}
+			}
+		}
+	}
+	var opt []string
+	for k := range propsAny {
+		if !seen[k] {
+			opt = append(opt, k+"?")
+		}
+	}
+	sort.Strings(opt)
+	names = append(names, opt...)
+	if len(names) > max {
+		names = append(names[:max], "…")
+	}
+	return strings.Join(names, ", ")
+}
+
+func firstName(names []string) string {
+	if len(names) == 0 {
+		return "tool"
+	}
+	return names[0]
 }
 
 // coerceStringifiedArgs repairs the cheapest-model habit of sending a nested

@@ -125,9 +125,16 @@ All six at once is ~26k tokens of tool definitions on every request — a trivia
   from the config; unknown names are reported on stderr, not ignored.
 
 Measured on the wordcraft memo flow (heading + paragraph + bullets, saved and verified),
-all six servers lazy: deepseek-v4-flash 36 steps / $0.007, glm-5.3-flash 31 steps /
-$0.038 — same money as the eager run, more steps because wordcraft's API is one
-`execute` command per text operation and the worker had to look two schemas up first.
+all six servers lazy, deepseek-v4-flash: first cut 36 steps / $0.007 — same money as the
+eager run, more steps because wordcraft's API is one `execute` command per text operation,
+the worker looked two schemas up separately and twice passed the meta tool's own name to
+`__call`. Three bridge changes brought it to **22 steps with zero tool errors**, one
+discovery call: the `__tools` listing now carries each tool's parameter signature
+(`set_cell(sheet, cell, value, format?) — …`), `__call` resolves namespaced names
+(`wordcraft__type_text`) and answers `name: "wordcraft__tools"` with the listing instead
+of an error, and identical tool calls issued in one step run once and share the result
+(deepseek had called `list_commands` twice in parallel — 154 KB into context twice).
+gridcraft budget sheet under the same settings: 12 steps, one discovery call, no errors.
 
 Two bridge limits this measurement exposed and fixed: a capped run (`--max-cost` without
 `--steps`) silently got a 12-step budget instead of the documented 50, and MCP results
