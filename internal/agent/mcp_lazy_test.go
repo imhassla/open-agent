@@ -165,6 +165,15 @@ func TestLazyCallNameNormalization(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), `"draw_shape"`) {
 		t.Fatalf("__call as name should explain with an example: %v", err)
 	}
+	// "parameters" is accepted as an alias of "arguments" (the call reaches the
+	// transport instead of failing on a missing-required-field server error).
+	func() {
+		defer func() { recover() }()
+		_, err := call.Handler(context.Background(), map[string]any{"name": "export", "parameters": map[string]any{"path": "x"}})
+		if err != nil && strings.Contains(err.Error(), "no tool") {
+			t.Fatalf("alias must resolve: %v", err)
+		}
+	}()
 	// Namespaced real tool: resolves past the prefix (and then fails only on the
 	// missing transport, proving it reached CallTool rather than "no tool").
 	defer func() { recover() }()

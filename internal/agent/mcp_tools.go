@@ -130,8 +130,17 @@ func registerLazyMCP(r *Registry, cl *tools.MCPClient, mem *memory.Store) {
 			if !ok {
 				return "", fmt.Errorf("%s has no tool %q; call %s to list them", srv, name, sanitizeToolName(srv+"__tools"))
 			}
-			args, _ := a["arguments"].(map[string]any)
-			if s, isStr := a["arguments"].(string); isStr && args == nil {
+			// Workers also spell the object "parameters"/"params"/"args" (observed:
+			// gpt-5.6-luna sending `parameters` to a meta tool whose schema says
+			// `arguments`); accept the aliases rather than charge a retry step.
+			raw := a["arguments"]
+			for _, alias := range []string{"parameters", "params", "args"} {
+				if raw == nil {
+					raw = a[alias]
+				}
+			}
+			args, _ := raw.(map[string]any)
+			if s, isStr := raw.(string); isStr && args == nil {
 				_ = json.Unmarshal([]byte(s), &args) // stringified object → object
 			}
 			if args == nil {

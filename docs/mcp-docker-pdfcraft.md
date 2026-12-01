@@ -81,6 +81,27 @@ mechanical MCP work and keep the frontier coders for hard code; the skill is wor
 cost on every model. Larger documents need more steps — budget 3–4 calls per page and raise
 `--steps` accordingly (the per-worker default is 50).
 
+### Research → PDF in one `do`
+
+The end-to-end case — find things out on the web, then write them up as a document:
+
+```sh
+open-agent do --json --max-cost 0.30 --mcp .mcp.json --mcp-servers pdfcraft \
+  "Research on the web the current state of MCP in 2026: ... Then write the findings as a
+   1-2 page PDF brief at mcp-brief.pdf using the pdfcraft MCP tools per the /pdf-author
+   skill: title, 4 sections, a Sources section, footer with page numbers; export a PNG preview."
+```
+
+`do` plans two tasks: `t1 research` (web_search + web_fetch; the router picked minimax-m2.1)
+and `t2 code` depending on it (gpt-5.6-luna / deepseek-v4-flash), which reads t1's findings
+as an artifact and drives pdfcraft through the skill. Final shape after three iterations on
+the skill: **27 steps, $0.040, 2 min 24 s**, a two-page brief with real sources and a
+`Page 1 of 2` footer, zero tool errors. What the iterations fixed, all in the skill text:
+a running-y rule with a height formula (the first draft left a third of page 1 blank),
+sources as one block joined with `\n` (they had wrapped into a jumble), the exact
+page-number tokens (`<<Page 1 of n>>` — luna had invented `(page)` and added a second
+footer on top), and `page_insert_blank` for adding a page.
+
 ## 4. More than one Craft app in one image
 
 pdfcraft is one of storytold's **Craft Apps** — a suite of pure-Rust clean-room editors

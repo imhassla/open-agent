@@ -20,10 +20,22 @@ doc_export_images …). Every OTHER tool is invoked through the meta tool:
               "color": "#RRGGBB", "align": "left"|"center"|"right", "width": <pt>}
    - `at` is the top-left of the text box; `width` is the wrap width. A centered title:
      at [72, 90], width 451, align "center". Body text: at [72, y], width 451, align "left".
-   - Leave about 1.6 x size of vertical space between blocks. Add blocks top to bottom.
+   - Add blocks top to bottom and keep a RUNNING y — never guess positions: with width 451
+     a block of C characters at size S wraps to about L = ceil(C / (900 / S)) lines and is
+     L x S x 1.25 points tall (10 pt body: ~90 chars per line, 12.5 pt per line). Worked
+     example: heading (size 13, bold) at y=140 → its body (10 pt, 520 chars = 6 lines = 75 pt)
+     at y=160 → next heading at 160 + 75 + 22 = 257. Gaps larger than ~25 pt between a
+     body and the next heading look broken. A page holds body text from y=72 down to y=770; when the
+     next block would cross 770, continue on the next page (doc_create with "pages": 2
+     up front, or add later) at y=72. Leaving a third of a page blank is a layout bug.
+   - A list of sources: ONE block with one entry per line, joined with "\n" (not spaces),
+     size 8, so each URL starts its own line: "1. https://...\n2. https://...".
 
-3. Footer/header on every page (via tool_call, name "doc_header_footer"):
-   arguments {"doc": <id>, "footer_center": "...", "font_size": 8, "color": "#808080"}
+3. Footer/header on every page — call it ONCE, after all pages exist (via tool_call, name "doc_header_footer"):
+   arguments {"doc": <id>, "footer_center": "Brief title — <<Page 1 of n>>", "font_size": 8, "color": "#808080"}
+   Page-number tokens are exactly `<<1>>` (page number), `<<n>>` (page count), `<<1 of n>>`,
+   `<<Page 1 of n>>` — nothing else is substituted ("(page)", "{page}", "%p" print literally).
+   To change an existing footer pass "replace": true instead of adding a second one.
 
 4. Images (optional, via tool_call, name "page_add_image"):
    arguments {"doc": <id>, "page": 1, "path": "logo.png", "rect": [x, y, w, h]}
@@ -39,5 +51,7 @@ doc_export_images …). Every OTHER tool is invoked through the meta tool:
 7. Verify with pdfcraft__text_extract {"doc": <id>} that every block is present, then call
    final_answer. Do not use bash or write_file; the MCP tools write the files.
 
-For multi-page documents: create with "pages": N (or doc_split/doc_combine later) and
-address each block with its "page". Budget roughly 3-4 tool calls per page.
+For multi-page documents: create with "pages": N, or append a page when the running y
+runs out: pdfcraft__tool_call name "page_insert_blank", arguments {"doc": <id>, "at": <current page count + 1>, "width": 595, "height": 842}
+(`at` is the 1-based position of the new page). Address each block with its "page".
+Budget roughly 3-4 tool calls per page.
