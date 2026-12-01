@@ -2,6 +2,8 @@ package orchestrator
 
 import (
 	"context"
+	"os"
+	"strings"
 	"sync"
 	"testing"
 
@@ -333,5 +335,38 @@ func TestPruneRedundantTasks(t *testing.T) {
 	pruneRedundantTasks(p)
 	if len(p.Tasks) != 2 {
 		t.Fatalf("non-code or mutation-verbed task wrongly pruned: %+v", p.Tasks)
+	}
+}
+
+// Document deliverables get a generated structural acceptance — the planner's
+// own guesses at document internals are discarded.
+func TestNormalizeDocAcceptance(t *testing.T) {
+	got := normalizeDocAcceptance("Create report.pdf with the chart.png embedded, plus summary.docx", `python3 -c "import zipfile; zipfile.ZipFile('report.pdf')"`)
+	for _, want := range []string{"test -s 'report.pdf'", "LC_ALL=C grep -qa '%PDF'", "head -c 8 'chart.png' | LC_ALL=C grep -qa 'PNG'", "unzip -p 'summary.docx' word/document.xml"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in %q", want, got)
+		}
+	}
+	if strings.Contains(got, "zipfile") {
+		t.Errorf("planner's zipfile check must be replaced: %q", got)
+	}
+	// No document in the goal → untouched.
+	if got := normalizeDocAcceptance("implement the parser", "go test ./..."); got != "go test ./..." {
+		t.Errorf("non-document goal changed: %q", got)
+	}
+	// The generated command really passes on real files and fails on a stub.
+	dir := t.TempDir()
+	t.Chdir(dir)
+	os.WriteFile("a.pdf", append([]byte("%PDF-1.7\n"), make([]byte, 300)...), 0o644)
+	if pass, _, out := acceptanceResult(context.Background(), normalizeDocAcceptance("make a.pdf", ""), 10); !pass {
+		t.Errorf("real pdf should pass: %s", out)
+	}
+	os.WriteFile("c.png", append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 300)...), 0o644)
+	if pass, _, out := acceptanceResult(context.Background(), normalizeDocAcceptance("draw c.png", ""), 10); !pass {
+		t.Errorf("real png should pass (binary-safe grep): %s", out)
+	}
+	os.WriteFile("b.pdf", []byte("PK\x03\x04 not a pdf"), 0o644)
+	if pass, _, _ := acceptanceResult(context.Background(), normalizeDocAcceptance("make b.pdf", ""), 10); pass {
+		t.Error("a non-PDF under a .pdf name must fail")
 	}
 }

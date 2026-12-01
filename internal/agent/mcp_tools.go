@@ -57,6 +57,12 @@ func RegisterMCPWithMemory(r *Registry, clients []*tools.MCPClient, mem *memory.
 					Description: mt.Description,
 					Parameters:  params,
 				}},
+				// A mutating MCP tool (anything the server does not annotate
+				// read-only) counts as the worker's "applied a change": the
+				// document it writes IS the deliverable. Without this the apply
+				// guard nudged workers that had just saved a .docx through the
+				// server into "writing the change to disk" with edit_file.
+				Applies: !mt.ReadOnly(),
 				Handler: func(ctx context.Context, a map[string]any) (string, error) {
 					return cl.CallTool(ctx, mt.Name, coerceStringifiedArgs(a, params))
 				},
@@ -114,6 +120,13 @@ func registerLazyMCP(r *Registry, cl *tools.MCPClient, mem *memory.Store) {
 				"arguments": map[string]any{"type": "object", "description": "The tool's arguments (a JSON object, never a string)"},
 			}, "name"),
 		}},
+		// Counts as an applied change when the named tool is not read-only (see
+		// the eager registration above for why).
+		Applies: true,
+		AppliesWhen: func(a map[string]any) bool {
+			mt, ok := byName[strings.TrimPrefix(argStr(a, "name"), srv+"__")]
+			return ok && !mt.ReadOnly()
+		},
 		Handler: func(ctx context.Context, a map[string]any) (string, error) {
 			// Workers namespace the name the way the meta tools are named
 			// ("wordcraft__type_text") or pass the meta tool itself

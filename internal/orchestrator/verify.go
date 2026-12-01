@@ -51,8 +51,38 @@ type Verdict struct {
 	Pass     bool
 	Flaky    bool
 	Advisory bool
+	// Broken: the acceptance command itself cannot run on this machine (a
+	// module or binary it imports is missing), so its failure says nothing
+	// about the deliverable. runWithVerify then verifies by the critic gate
+	// instead of failing the task. Observed: a planner wrote
+	// `python3 -c "import docx; …"` for a .docx that an MCP server had written
+	// correctly; python-docx was not installed; the task "failed verification".
+	Broken   bool
 	Feedback string
 	Gate     string // which gate produced this verdict (audit): "test-delta"/"post-change-only"/"critic"
+}
+
+// acceptanceBroken reports a failure caused by the acceptance command's own
+// tooling being absent rather than by the deliverable.
+func acceptanceBroken(out string) bool {
+	if !strings.HasPrefix(out, "exit error:") {
+		return false
+	}
+	for _, m := range []string{
+		"ModuleNotFoundError", "No module named", "ImportError: cannot import",
+		"command not found", ": not found", "is not recognized as", "No such file or directory: 'python",
+		"Cannot find module", "cannot find package", "pip: command not found",
+	} {
+		if strings.Contains(out, m) {
+			return true
+		}
+	}
+	return false
+}
+
+func brokenVerdict(gate, acceptance, out string) Verdict {
+	return Verdict{Pass: false, Broken: true, Gate: gate,
+		Feedback: fmt.Sprintf("acceptance `%s` cannot run here (missing tooling, not a deliverable failure):\n%s", acceptance, tail(out, 400))}
 }
 
 // acceptanceResult runs the acceptance command once. timedOut distinguishes a
@@ -117,6 +147,9 @@ func (v CodeVerifier) Verify(ctx context.Context, t Task, _ Artifact) Verdict {
 	if flaky {
 		return Verdict{Flaky: true, Feedback: fmt.Sprintf("acceptance `%s` is FLAKY (failed then passed across runs)", t.Acceptance)}
 	}
+	if acceptanceBroken(out) {
+		return brokenVerdict("", t.Acceptance, out)
+	}
 	return Verdict{Pass: false, Feedback: fmt.Sprintf("Acceptance command `%s` failed:\n%s", t.Acceptance, structuredFailure(out))}
 }
 
@@ -138,6 +171,9 @@ func (v DualGateVerifier) Verify(ctx context.Context, t Task, _ Artifact) Verdic
 	}
 	to := timeoutOr(v.TimeoutSec)
 	pass, flaky, out := confirmAcceptance(ctx, t.Acceptance, to)
+	if !pass && !flaky && acceptanceBroken(out) {
+		return brokenVerdict("test-delta", t.Acceptance, out)
+	}
 	if !pass && !flaky {
 		return Verdict{Pass: false, Gate: "test-delta", Feedback: fmt.Sprintf("acceptance `%s` failed after your change:\n%s", t.Acceptance, structuredFailure(out))}
 	}
@@ -169,6 +205,9 @@ func (v PostChangeVerifier) Verify(ctx context.Context, t Task, _ Artifact) Verd
 	}
 	to := timeoutOr(v.TimeoutSec)
 	pass, flaky, out := confirmAcceptance(ctx, t.Acceptance, to)
+	if !pass && !flaky && acceptanceBroken(out) {
+		return brokenVerdict("post-change-only", t.Acceptance, out)
+	}
 	if !pass && !flaky {
 		return Verdict{Pass: false, Gate: "post-change-only", Feedback: fmt.Sprintf("acceptance `%s` failed after your change:\n%s", t.Acceptance, structuredFailure(out))}
 	}
@@ -278,6 +317,14 @@ func runWithVerify(ctx context.Context, d *Deps, t Task, inputs map[string]Artif
 	// RECORD fine bucket via the routingActive guard below.
 	if t.Class == "" {
 		t.Class = classifyTask(t.Role, t.Goal, t.Acceptance)
+		// Driving an MCP server is its own skill (see ClassMCP). classifyTask is
+		// pure, so the server-name signal — which depends on what is wired into
+		// this run — is applied here: a code task whose goal names one of the
+		// run's MCP servers ("draw chart.png using vectorcraft") learns and is
+		// routed in the mcp bucket.
+		if t.Class == ClassCodegen && mentionsMCPServer(t.Goal, d.MCP) {
+			t.Class = ClassMCP
+		}
 	}
 	art, err := run(ctx, d, t, inputs, bud)
 	t = taskWithSkillSources(t, art.WorkflowContext)
@@ -290,6 +337,14 @@ func runWithVerify(ctx context.Context, d *Deps, t Task, inputs map[string]Artif
 	}
 
 	verdict := v.Verify(ctx, t, art)
+	// An acceptance that cannot run here (missing module/binary) is the
+	// planner's mistake, not the worker's: drop it and judge the artifact by the
+	// critic gate instead of retrying the worker against a check it can't pass.
+	if verdict.Broken {
+		d.Emit.Emit(event.Event{Kind: "task", TaskID: t.ID, Text: "acceptance unusable on this machine — falling back to the critic gate: " + truncate(verdict.Feedback, 200)})
+		t.Acceptance = ""
+		verdict = v.Verify(ctx, t, art)
+	}
 	// Only a hard (non-flaky, non-advisory) failure retries. Flaky and Advisory
 	// verdicts are surfaced-and-accepted: retrying flakiness is futile, and
 	// retrying a judgment/tamper signal can wrongly pressure the agent to revert a
@@ -347,6 +402,22 @@ func runWithVerify(ctx context.Context, d *Deps, t Task, inputs map[string]Artif
 		return art, nil
 	}
 	return art, fmt.Errorf("failed verification after %d retr(ies): %s", retries, truncate(verdict.Feedback, 300))
+}
+
+// mentionsMCPServer reports whether the goal names one of the wired MCP servers
+// (word match, case-insensitive) — the run-dependent half of ClassMCP detection.
+func mentionsMCPServer(goal string, clients []*tools.MCPClient) bool {
+	g := strings.ToLower(goal)
+	for _, cl := range clients {
+		name := strings.ToLower(cl.Name)
+		if name == "" {
+			continue
+		}
+		if regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\b`).MatchString(g) {
+			return true
+		}
+	}
+	return false
 }
 
 // recordOutcome writes the (role, class, model) rating observation (#17). Dual-write:

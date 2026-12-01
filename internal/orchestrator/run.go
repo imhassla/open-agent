@@ -239,8 +239,18 @@ func buildTaskPrompt(t Task, inputs map[string]Artifact) string {
 	if t.Boundaries != "" {
 		fmt.Fprintf(&sb, "\n\nBoundaries (do NOT): %s", t.Boundaries)
 	}
+	// Standing boundary for every DAG task: siblings run in parallel in the same
+	// directory and own the other deliverables. A retry worker once "helped" by
+	// saving its own report.pdf over the one a sibling had just produced
+	// correctly, and the run shipped a Word file under a .pdf name.
+	sb.WriteString("\n\nFile ownership: other tasks run in parallel in this directory and own the other deliverables. " +
+		"Create or modify ONLY the files your goal names; never write, overwrite, copy, rename or delete any other file, " +
+		"even to help — a sibling's verification depends on it.")
 	if t.Acceptance != "" {
-		fmt.Fprintf(&sb, "\n\nAcceptance: your work will be verified by running `%s`; make it pass.", t.Acceptance)
+		fmt.Fprintf(&sb, "\n\nAcceptance: your work will be verified by running `%s`; make it pass. "+
+			"If that command contradicts the goal (it treats a PDF as a zip, asserts a format or tag the goal does not call for), "+
+			"deliver what the GOAL asks for in the correct format and state the contradiction in your answer — never fake the "+
+			"deliverable to satisfy the check.", t.Acceptance)
 	}
 	return sb.String()
 }
@@ -487,11 +497,24 @@ func runCore(ctx context.Context, d *Deps, p *Plan, bb *Blackboard, bud *budget.
 	if len(failures) > 0 {
 		if done[p.Terminal()] {
 			d.Emit.Emit(event.Event{Kind: "task", Text: fmt.Sprintf("run completed with %d failed branch(es); terminal deliverable succeeded", len(failures))})
-			return nil
+			return &PartialRunError{Failed: len(failures), Total: len(p.Tasks), Detail: joinFailures(failures)}
 		}
 		return fmt.Errorf("%d task(s) failed and the terminal deliverable did not complete: %s", len(failures), joinFailures(failures))
 	}
 	return nil
+}
+
+// PartialRunError: the terminal task completed but an independent branch did
+// not. Its deliverable is missing or wrong, so the run is NOT ok — a caller
+// reading `ok: true` would ship a 0-byte report.pdf (observed). The terminal
+// answer is still printed alongside the error; the run can be resumed.
+type PartialRunError struct {
+	Failed, Total int
+	Detail        string
+}
+
+func (e *PartialRunError) Error() string {
+	return fmt.Sprintf("%d of %d task(s) failed (the final deliverable completed, the rest did not): %s", e.Failed, e.Total, e.Detail)
 }
 
 // joinFailures renders the failed-task map deterministically (sorted by id) for a

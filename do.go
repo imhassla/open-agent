@@ -161,6 +161,9 @@ func executePlan(ctx context.Context, deps *orchestrator.Deps, plan *orchestrato
 
 	if art, ok := bb.GetArtifact(plan.Terminal()); ok && strings.TrimSpace(art.Content) != "" {
 		terminal = art.Content
+		if runErr != nil {
+			fmt.Fprintln(os.Stderr, "run error:", runErr) // a PartialRunError: terminal answer kept, run still failed
+		}
 	} else if runErr != nil {
 		fmt.Fprintln(os.Stderr, "run error:", runErr)
 	} else {

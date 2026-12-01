@@ -210,6 +210,39 @@ All three files were byte-checked (unzipped XML) before and after. Bridge change
 round: an empty `__tools filter` now answers with the full listing plus a hint about
 sub-commands instead of an error, since the worker's next step was always that listing.
 
+### One `do`, five documents, all six servers
+
+The stress test: one goal, five deliverables from the same numbers — `sales.xlsx` (formulas,
+bold header), `chart.png` (vectorcraft), `report.pdf` (pdfcraft, chart embedded), `summary.docx`,
+`deck.pptx` (3 slides, chart) — all servers lazy, both skills available, `do` plans the DAG.
+Final state after seven iterations: **5/5 correct, 60 steps, $0.079, 3 min 05 s, `ok: true`**,
+every task routed to deepseek-v4-flash by the router's new `mcp` bucket.
+
+The first six runs each exposed a defect in open-agent rather than in the servers, all fixed
+and tested now:
+
+- **Acceptance checks that cannot run** — the planner imported `python-docx`/`PyPDF2`; the
+  verifier failed correct files for a missing module. A `ModuleNotFoundError`/"command not
+  found" acceptance is now *Broken*, not failed: the task is judged by the critic gate instead.
+- **Loop guards that never fired** — the stuck nudge appended a running count to the error
+  text, so the identical-call guard never saw an identical result (codestral: 113 identical
+  `doc_open` calls, $0.08). Both guards now fingerprint the raw result, and either one ends the
+  task as a partial past its limit (6 identical calls; the same error 10 times with varying
+  arguments) so the orchestrator can retry with another model.
+- **`ok: true` with a failed branch** — a run whose side task failed reported success and shipped
+  a 0-byte `report.pdf`. It is now a `PartialRunError`: `ok: false`, the terminal answer kept.
+- **Wrong acceptance → wrong deliverable** — the planner treated a PDF as a zip and asserted a
+  `<w:bullet>` tag Word never writes; told to "make it pass", workers saved a Word file as
+  `report.pdf` and littered `wtest*.docx`. Prompt rules did not stick (minimax-m2.1 plans), so
+  document deliverables now get a *generated* structural acceptance (exists, size, format magic,
+  main zip part; `LC_ALL=C grep -a` because BSD grep rejects PNG's 0x89 in a UTF-8 locale) and
+  the worker is told to follow the goal, not a contradicting check.
+- **Siblings clobbering deliverables** — a retry worker for `chart.png` overwrote the correct
+  `report.pdf` a sibling had just produced. Every DAG task now carries a file-ownership boundary.
+- **Apply guard vs MCP** — a worker that had just saved a `.docx` through the server was nudged
+  to "write the change to disk" with `edit_file`; mutating MCP tools now count as applied.
+- Replanned sub-tasks are traced as `t2/t1`, not as a second `t1`.
+
 ## 5. What this exercise fixed in open-agent
 
 Wiring a spec-compliant server exposed real bugs that now have tests:

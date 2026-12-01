@@ -573,3 +573,48 @@ func TestRunWithVerifyNoRetryOnExhaustedBudget(t *testing.T) {
 		t.Errorf("expected exactly 1 run (no retry on blown budget), got %d", n)
 	}
 }
+
+// An acceptance whose own tooling is missing (python module, binary) is Broken,
+// not a deliverable failure; runWithVerify then drops it and judges by the
+// fallback verifier instead of retrying the worker.
+func TestAcceptanceBrokenFallsBackToCritic(t *testing.T) {
+	v := CodeVerifier{TimeoutSec: 10}
+	vd := v.Verify(context.Background(), Task{Acceptance: `python3 -c "import no_such_module_xyz"`}, Artifact{})
+	if vd.Pass || !vd.Broken || !strings.Contains(vd.Feedback, "missing tooling") {
+		t.Fatalf("missing module should be Broken: %+v", vd)
+	}
+	vd = v.Verify(context.Background(), Task{Acceptance: "no_such_binary_xyz --version"}, Artifact{})
+	if vd.Pass || !vd.Broken {
+		t.Fatalf("missing binary should be Broken: %+v", vd)
+	}
+	if vd := v.Verify(context.Background(), Task{Acceptance: "exit 3"}, Artifact{}); vd.Broken {
+		t.Fatalf("a plain failure must not be Broken: %+v", vd)
+	}
+
+	// Composite: Exec says Broken → acceptance cleared → Critic decides (passes here).
+	var critic int32
+	comp := CompositeVerifier{
+		Exec: v,
+		Critic: verifierFunc(func(_ context.Context, tk Task, _ Artifact) Verdict {
+			atomic.AddInt32(&critic, 1)
+			if tk.Acceptance != "" {
+				t.Errorf("critic must see an empty acceptance, got %q", tk.Acceptance)
+			}
+			return Verdict{Pass: true, Gate: "critic"}
+		}),
+	}
+	var runs int32
+	runner := func(_ context.Context, _ *Deps, tk Task, _ map[string]Artifact, _ *budget.Budget) (Artifact, error) {
+		atomic.AddInt32(&runs, 1)
+		return Artifact{TaskID: tk.ID, Content: "x"}, nil
+	}
+	d := testDeps(t, &fakeDoer{})
+	_, err := runWithVerify(context.Background(), d, Task{ID: "t", Role: RoleCode, Goal: "write deck.pptx", Acceptance: `python3 -c "import no_such_module_xyz"`},
+		nil, budget.New(0, 0, 0, 0), runner, comp, 2)
+	if err != nil {
+		t.Fatalf("broken acceptance should fall back to the critic, got: %v", err)
+	}
+	if atomic.LoadInt32(&runs) != 1 || atomic.LoadInt32(&critic) != 1 {
+		t.Errorf("runs=%d critic=%d, want 1 and 1 (no retry)", runs, critic)
+	}
+}

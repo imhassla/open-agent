@@ -56,6 +56,10 @@ func TestClassifyTaskRules(t *testing.T) {
 		{RoleCode, "the function is supposed to return the sum", ClassCodegen}, // plain spec, not a bugfix
 		// precedence: bugfix > refactor when both signals present
 		{RoleCode, "refactor X to fix the failing test Y", ClassBugfix},
+		// mcp-driven deliverables learn in their own bucket, ahead of the others
+		{RoleCode, "Create report.pdf via the pdfcraft MCP server", ClassMCP},
+		{RoleCode, "fix the chart values using the deckcraft MCP tools", ClassMCP},
+		{RoleCode, "write mcpconfig.go", ClassCodegen}, // \bmcp\b must not match "mcpconfig"
 	}
 	for _, c := range cases {
 		if got := classifyTask(c.role, c.goal, ""); got != c.want {

@@ -29,6 +29,12 @@ const (
 	ClassRefactor  TaskClass = "refactor"
 	ClassBugfix    TaskClass = "bugfix"
 	ClassSynthesis TaskClass = "synthesis"
+	// mcp — a code task whose deliverable is produced by driving MCP server tools
+	// (documents, spreadsheets, decks …) rather than by writing source. A
+	// different skill from codegen: the models that top the codegen ladder were
+	// the worst MCP drivers in the field (codestral: 113 identical failing calls),
+	// so the router learns it in its own bucket.
+	ClassMCP TaskClass = "mcp"
 
 	// Plan classes: an atomic (single-deliverable) goal and a multi-part
 	// decomposition are different planning skills — a cheap planner that nails
@@ -49,6 +55,7 @@ const (
 // common codegen), "fail"/"debug"/"panic-handler" (defensive features, not fixes).
 var (
 	reBugfix   = regexp.MustCompile(`\b(fix|fixes|fixing|fixed|bug|bugs|broken|failing|fails|regression|crash|panic|defect|repair|reproduce|repro|off-by-one)\b`)
+	reMCP      = regexp.MustCompile(`\bmcp\b`)
 	reRefactor = regexp.MustCompile(`\b(refactor|refactors|refactoring|rename|renames|renaming|restructure|reorganize|reorganise|cleanup|simplify|simplifies|deduplicate|dedupe|consolidate|modularize|modularise|decouple|tidy)\b`)
 )
 
@@ -89,6 +96,8 @@ func classifyTask(role Role, goal, acceptance string) TaskClass {
 	case RoleCode:
 		g := strings.ToLower(goal)
 		switch {
+		case reMCP.MatchString(g):
+			return ClassMCP
 		case reBugfix.MatchString(g) ||
 			strings.Contains(g, "failing test") ||
 			strings.Contains(g, "make the test pass"):

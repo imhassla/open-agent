@@ -55,6 +55,7 @@ type Agent struct {
 	applyNudges  int           // RequireApply: nudges issued this Send (bounded by maxApplyNudges)
 	repeatMu     sync.Mutex
 	repeats      map[string]repeatRec // (tool+args) → last result fingerprint (loop-wander guard)
+	abortReason  string               // set by the repeat guard when a loop is beyond nudging; the step loop returns a partial
 	stuck        map[string]stuckRec  // tool → consecutive identical ERROR text despite CHANGED args
 	streamMu     sync.Mutex           // serializes live tool-output writes (concurrent dispatch)
 	todoMu       sync.Mutex
@@ -155,6 +156,7 @@ func (a *Agent) Reset() {
 	a.emptyNudges = 0
 	a.repeatMu.Lock()
 	a.repeats = nil // a fresh session has no earlier calls to be "repeats" of
+	a.abortReason = ""
 	a.repeatMu.Unlock()
 }
 
@@ -412,6 +414,13 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 			}
 		}
 		a.msgs = append(a.msgs, results...)
+		a.repeatMu.Lock()
+		abort := a.abortReason
+		a.repeatMu.Unlock()
+		if abort != "" {
+			a.emit(event.Event{Kind: "task", TaskID: a.Label, Model: a.Model, Text: "aborting: " + abort})
+			return a.partial(abort, step), nil
+		}
 	}
 }
 
@@ -605,7 +614,8 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) llm.Message {
 		}
 		if toolErr != "" {
 			a.emit(event.Event{Kind: "toolres", TaskID: a.Label, Model: a.Model, Text: "todo_write " + toolErr})
-			return reply(a.noteRepeat("todo_write", tc.Function.Arguments, toolErr))
+			out, _ := a.noteRepeat("todo_write", tc.Function.Arguments, toolErr)
+			return reply(out)
 		}
 		a.todoMu.Lock()
 		a.todos = items
@@ -613,7 +623,8 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) llm.Message {
 		rendered := renderTodos(items)
 		a.emit(event.Event{Kind: "toolres", TaskID: a.Label, Model: a.Model,
 			Text: fmt.Sprintf("todo_write ok %d items", len(items))})
-		return reply(a.noteRepeat("todo_write", tc.Function.Arguments, rendered))
+		out, _ := a.noteRepeat("todo_write", tc.Function.Arguments, rendered)
+		return reply(out)
 	}
 
 	// Prefer the streaming variant on a streaming turn so long commands (bash)
@@ -635,7 +646,7 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) llm.Message {
 		// noteStuck sees the RAW error (its fingerprint must not include
 		// noteRepeat's changing "#N suppressed" text); noteRepeat then dedups
 		// byte-identical calls on top.
-		return reply(a.noteRepeat(tc.Function.Name, tc.Function.Arguments, a.noteStuck(tc.Function.Name, fmt.Sprintf("ERROR: %v", err))))
+		return reply(a.guardResult(tc.Function.Name, tc.Function.Arguments, fmt.Sprintf("ERROR: %v", err)))
 	}
 	// Result size feeds token-bloat diagnosis (an oversized read shows up here).
 	// Informational web tools also record a short PREVIEW: research-quality
@@ -652,7 +663,7 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) llm.Message {
 	if note := a.postEditVerify(tc.Function.Name, tool, args); note != "" {
 		res += note
 	}
-	return reply(a.noteRepeat(tc.Function.Name, tc.Function.Arguments, a.noteStuck(tc.Function.Name, res)))
+	return reply(a.guardResult(tc.Function.Name, tc.Function.Arguments, res))
 }
 
 // repeatRec remembers one (tool, args) call's result fingerprint, the step it
@@ -672,7 +683,21 @@ type repeatRec struct {
 // the field, and re-sending an unchanged payload both feeds the loop and bloats
 // the context. Only literally-unchanged results are touched: re-running tests
 // after an edit yields new output, a fresh fingerprint, and a clean pass-through.
-func (a *Agent) noteRepeat(name, rawArgs, res string) string {
+// guardResult applies both loop guards to a RAW tool result. Both fingerprint
+// the raw text: the stuck nudge carries a running count, so feeding its output
+// into noteRepeat (as this once did) made every identical failing call look
+// new — no suppression, no circuit breaker, 113 identical doc_open calls in the
+// field. An identical repeat outranks the stuck nudge (same args, same result:
+// there is nothing to "re-read literally", only to stop).
+func (a *Agent) guardResult(name, rawArgs, raw string) string {
+	stuck := a.noteStuck(name, raw)
+	if out, repeated := a.noteRepeat(name, rawArgs, raw); repeated {
+		return out
+	}
+	return stuck
+}
+
+func (a *Agent) noteRepeat(name, rawArgs, res string) (string, bool) {
 	h := fnv.New64a()
 	h.Write([]byte(res))
 	sum := h.Sum64()
@@ -685,12 +710,20 @@ func (a *Agent) noteRepeat(name, rawArgs, res string) string {
 	prev, seen := a.repeats[key]
 	if !seen || prev.sum != sum {
 		a.repeats[key] = repeatRec{sum: sum, step: a.StepsTaken, originStep: a.StepsTaken}
-		return res
+		return res, false
 	}
 	rec := repeatRec{sum: sum, step: a.StepsTaken, originStep: prev.originStep, repeats: prev.repeats + 1}
 	a.repeats[key] = rec
 	if rec.repeats == 1 {
-		return res + "\n[note: this exact call already returned this identical result — do not repeat it; act on the result you already have]"
+		return res + "\n[note: this exact call already returned this identical result — do not repeat it; act on the result you already have]", true
+	}
+	// Beyond nudging: a worker that has made the same call with the same result
+	// this many times is not going to recover (observed: codestral calling
+	// doc_open on an unreadable file 113 times until the step cap — $0.08 of
+	// nothing). End the task as a partial so the orchestrator's retry can bring
+	// a different model instead of burning the rest of the budget here.
+	if rec.repeats+1 >= repeatAbortCalls && a.abortReason == "" {
+		a.abortReason = fmt.Sprintf("stuck: %s was called %d times with identical arguments and got the identical result every time (since step %d)", name, rec.repeats+1, prev.originStep)
 	}
 	// Suppression must PRESERVE the ERROR: prefix — downstream, that prefix is
 	// what routes a result into ToolErrors and, critically, what keeps a
@@ -701,8 +734,12 @@ func (a *Agent) noteRepeat(name, rawArgs, res string) string {
 		prefix = "ERROR: "
 	}
 	return prefix + fmt.Sprintf("[identical result #%d suppressed — this exact call has returned the same output every time since step %d; NOTHING has changed. Stop repeating it and take a different action toward the goal.]",
-		rec.repeats+1, prev.originStep)
+		rec.repeats+1, prev.originStep), true
 }
+
+// repeatAbortCalls is the number of byte-identical (tool, args) calls with a
+// byte-identical result after which the loop gives up on the task.
+const repeatAbortCalls = 6
 
 // stuckRec tracks, per tool, how many times in a row the SAME error text came
 // back while the arguments kept changing — the blind spot of noteRepeat, which
@@ -715,6 +752,11 @@ type stuckRec struct {
 // stuckThreshold is how many consecutive identical errors (with differing
 // arguments) trigger the stronger nudge.
 const stuckThreshold = 3
+
+// stuckAbortCount: the same error this many times in a row (arguments varying)
+// ends the task as a partial — the nudge did not land, and a worker was seen
+// burning 103 steps on gridcraft set_cell/format_range argument errors.
+const stuckAbortCount = 10
 
 // noteStuck handles the loop noteRepeat cannot: a worker that re-issues a
 // failing call with a DIFFERENT argument each time but gets the identical error
@@ -744,6 +786,9 @@ func (a *Agent) noteStuck(name, res string) string {
 	}
 	rec.count++
 	a.stuck[name] = rec
+	if rec.count >= stuckAbortCount && a.abortReason == "" {
+		a.abortReason = fmt.Sprintf("stuck: %s returned the same error %d times in a row while the arguments kept changing", name, rec.count)
+	}
 	if rec.count < stuckThreshold {
 		return res
 	}

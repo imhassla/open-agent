@@ -214,3 +214,32 @@ func TestFilterMCPServers(t *testing.T) {
 		t.Fatalf("empty filter must keep all: %+v %v", all, m)
 	}
 }
+
+// Mutating MCP tools count as "applied a change" for the apply guard; read-only
+// ones (server annotation) do not — for both registration styles.
+func TestMCPToolsApplyFlag(t *testing.T) {
+	ts := []tools.MCPTool{
+		{Name: "save_document", InputSchema: map[string]any{"type": "object"}},
+		{Name: "get_text", Annotations: map[string]any{"readOnlyHint": true}, InputSchema: map[string]any{"type": "object"}},
+	}
+	r := NewRegistry()
+	RegisterMCP(r, []*tools.MCPClient{tools.NewMCPClientForTest("w", false, ts)})
+	if tl, _ := r.Get("w__save_document"); !tl.Applies {
+		t.Error("eager mutating tool must apply")
+	}
+	if tl, _ := r.Get("w__get_text"); tl.Applies {
+		t.Error("eager read-only tool must not apply")
+	}
+	r = NewRegistry()
+	RegisterMCP(r, []*tools.MCPClient{tools.NewMCPClientForTest("w", true, ts)})
+	call, _ := r.Get("w__call")
+	if !call.Applies || call.AppliesWhen == nil {
+		t.Fatal("lazy __call must be conditionally applying")
+	}
+	if !call.AppliesWhen(map[string]any{"name": "save_document"}) || !call.AppliesWhen(map[string]any{"name": "w__save_document"}) {
+		t.Error("mutating name should apply")
+	}
+	if call.AppliesWhen(map[string]any{"name": "get_text"}) || call.AppliesWhen(map[string]any{"name": "nope"}) {
+		t.Error("read-only or unknown name must not apply")
+	}
+}

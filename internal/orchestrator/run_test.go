@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -451,8 +452,12 @@ func TestRunSubtreeSkipIndependentBranchCompletes(t *testing.T) {
 	d := testDeps(t, &fakeDoer{})
 	bb := NewBlackboard("")
 	err := Run(context.Background(), d, plan, bb, budget.New(0, 0, 0, 0), RunConfig{Concurrency: 4, Runner: runner})
-	if err != nil {
-		t.Fatalf("run should SUCCEED (terminal completed on the healthy branch), got: %v", err)
+	// The healthy branch and the terminal complete, but the run is reported as
+	// PARTIAL: the failed branch's deliverable is missing, so a caller must not
+	// read "ok". The terminal artifact stays published for the partial answer.
+	var pe *PartialRunError
+	if !errors.As(err, &pe) || pe.Failed != 1 || pe.Total != 3 {
+		t.Fatalf("run should report a PartialRunError (1 of 3 failed), got: %v", err)
 	}
 	if atomic.LoadInt32(&ranWork) != 1 || atomic.LoadInt32(&ranTerm) != 1 {
 		t.Errorf("independent branch must complete: ranWork=%d ranTerm=%d", ranWork, ranTerm)

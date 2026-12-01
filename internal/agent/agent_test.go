@@ -505,41 +505,47 @@ func TestMaxTokensClampedToCostHeadroom(t *testing.T) {
 	}
 }
 
+// repeatText adapts the (text, repeated) return to the text-only assertions below.
+func repeatText(a *Agent, name, args, res string) string {
+	out, _ := a.noteRepeat(name, args, res)
+	return out
+}
+
 // noteRepeat flags only byte-identical repeats: same call+result gets the
 // warning, a changed result (tests after an edit) stays clean.
 func TestNoteRepeat(t *testing.T) {
 	a := &Agent{}
-	if got := a.noteRepeat("glob", `{"pattern":"*.go"}`, "a.go"); strings.Contains(got, "[note:") {
+	if got := repeatText(a, "glob", `{"pattern":"*.go"}`, "a.go"); strings.Contains(got, "[note:") {
 		t.Fatalf("first call flagged: %q", got)
 	}
-	if got := a.noteRepeat("glob", `{"pattern":"*.go"}`, "a.go"); !strings.Contains(got, "do not repeat") {
+	if got := repeatText(a, "glob", `{"pattern":"*.go"}`, "a.go"); !strings.Contains(got, "do not repeat") {
 		t.Fatalf("identical repeat not flagged: %q", got)
 	}
-	if got := a.noteRepeat("glob", `{"pattern":"*.go"}`, "a.go"); !strings.Contains(got, "suppressed") || strings.Contains(got, "a.go") {
+	if got := repeatText(a, "glob", `{"pattern":"*.go"}`, "a.go"); !strings.Contains(got, "suppressed") || strings.Contains(got, "a.go") {
 		t.Fatalf("second repeat not suppressed: %q", got)
 	}
 	// A suppressed repeated ERROR keeps its ERROR: prefix — the apply guard and
 	// ToolErrors routing key off it (a repeatedly-failing edit_file must never
 	// be miscounted as a successful apply).
 	e := &Agent{}
-	e.noteRepeat("edit_file", `{"path":"x"}`, "ERROR: old_string not found in x")
-	e.noteRepeat("edit_file", `{"path":"x"}`, "ERROR: old_string not found in x")
-	if got := e.noteRepeat("edit_file", `{"path":"x"}`, "ERROR: old_string not found in x"); !strings.HasPrefix(got, "ERROR:") || !strings.Contains(got, "suppressed") {
+	repeatText(e, "edit_file", `{"path":"x"}`, "ERROR: old_string not found in x")
+	repeatText(e, "edit_file", `{"path":"x"}`, "ERROR: old_string not found in x")
+	if got := repeatText(e, "edit_file", `{"path":"x"}`, "ERROR: old_string not found in x"); !strings.HasPrefix(got, "ERROR:") || !strings.Contains(got, "suppressed") {
 		t.Fatalf("suppressed error lost its ERROR prefix: %q", got)
 	}
 	// Verify originStep: simulate steps and check the message references the FIRST occurrence's step
 	a.StepsTaken = 10
-	if got := a.noteRepeat("glob", `{"pattern":"*.go"}`, "a.go"); !strings.Contains(got, "since step 0") {
+	if got := repeatText(a, "glob", `{"pattern":"*.go"}`, "a.go"); !strings.Contains(got, "since step 0") {
 		t.Fatalf("third repeat should reference originStep (0), got: %q", got)
 	}
 	a.StepsTaken = 20
-	if got := a.noteRepeat("glob", `{"pattern":"*.go"}`, "a.go"); !strings.Contains(got, "since step 0") {
+	if got := repeatText(a, "glob", `{"pattern":"*.go"}`, "a.go"); !strings.Contains(got, "since step 0") {
 		t.Fatalf("fourth repeat should still reference originStep (0), got: %q", got)
 	}
-	if got := a.noteRepeat("glob", `{"pattern":"*.go"}`, "a.go\nb.go"); strings.Contains(got, "[note:") || strings.Contains(got, "suppressed") {
+	if got := repeatText(a, "glob", `{"pattern":"*.go"}`, "a.go\nb.go"); strings.Contains(got, "[note:") || strings.Contains(got, "suppressed") {
 		t.Fatalf("changed result wrongly flagged: %q", got)
 	}
-	if got := a.noteRepeat("bash", `{"command":"go test"}`, "a.go"); strings.Contains(got, "[note:") {
+	if got := repeatText(a, "bash", `{"command":"go test"}`, "a.go"); strings.Contains(got, "[note:") {
 		t.Fatalf("different tool wrongly flagged: %q", got)
 	}
 }

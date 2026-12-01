@@ -108,6 +108,7 @@ func runTaskWithReplan(ctx context.Context, d *Deps, t Task, inputs map[string]A
 		return art, err // never hand a degenerate plan to the executor
 	}
 	sub.Request = enriched.Request // sub-plans cannot invent original user instructions
+	nestTaskIDs(sub, t.ID)
 
 	// Free our worker slot while the nested run executes, so the replan draws from
 	// the SAME bounded pool instead of adding to it. Re-acquire before returning so
@@ -154,4 +155,23 @@ func runTaskWithReplan(ctx context.Context, d *Deps, t Task, inputs map[string]A
 	}
 	d.Emit.Emit(event.Event{Kind: "task", TaskID: t.ID, Text: "replan-accepted"})
 	return final, nil
+}
+
+// nestTaskIDs prefixes a sub-plan's task ids with the parent task's id
+// ("t2/t1"), so the trace, progress line and failure messages of a replanned
+// task cannot be mistaken for the outer plan's tasks (a replanned "t1" used to
+// show up as a second run of the real t1).
+func nestTaskIDs(sub *Plan, parent string) {
+	ren := make(map[string]string, len(sub.Tasks))
+	for _, t := range sub.Tasks {
+		ren[t.ID] = parent + "/" + t.ID
+	}
+	for i := range sub.Tasks {
+		sub.Tasks[i].ID = ren[sub.Tasks[i].ID]
+		for j, dep := range sub.Tasks[i].Deps {
+			if n, ok := ren[dep]; ok {
+				sub.Tasks[i].Deps[j] = n
+			}
+		}
+	}
 }

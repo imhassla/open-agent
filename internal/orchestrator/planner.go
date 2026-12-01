@@ -71,6 +71,18 @@ ACCEPTANCE QUALITY: each code task's "acceptance" must ACTUALLY EXERCISE that ta
 check the tree exists. Prefer running the tests/program the task adds (e.g. 'python3 test_foo.py', 'python3
 app.py sample.conf key', 'go test ./...'). NEVER use trivial no-ops like 'true', 'ls', 'cat file', or 'test -f
 file' — those pass without verifying behavior and defeat the gate.
+ACCEPTANCE TOOLING: the command runs on the user's machine as-is — nothing gets installed. Use only the
+project's own toolchain and what is certainly present: shell tools (test -s, grep, unzip -p, file), python3 with
+the STANDARD LIBRARY only (zipfile, json, re). NEVER import third-party Python packages (docx, pptx, PyPDF2,
+openpyxl, pandas…): when they are missing the task fails for the wrong reason. For files written by MCP tools
+check the content directly and by the RIGHT format: .docx/.xlsx/.pptx are zip archives (unzip -p summary.docx
+word/document.xml | grep -q 'Q3', or python3 -c "import zipfile; assert b'Q3' in
+zipfile.ZipFile('deck.pptx').read('ppt/slides/slide1.xml')"); a .pdf is NOT a zip — check its magic and size
+(head -c 5 report.pdf | grep -q '%%PDF' && test $(wc -c < report.pdf) -gt 2000); a .png with file chart.png | grep -q PNG.
+For such documents assert ONLY on existence, type, size and on TEXT you expect to appear (grep -q 'North'
+on the extracted XML) — NEVER on internal structure you are guessing at (XML tag names like <w:bullet>, part
+counts, slide-file heuristics): a wrong structural assumption makes the worker fake the deliverable to satisfy
+it. When a task is to be done through an MCP server, NAME that server in the task goal ("… using deckcraft").
 
 EXAMPLE — goal "Add a rate limiter to the HTTP client and a CLI flag to configure it, with tests":
 {"goal":"...","tasks":[
@@ -638,7 +650,58 @@ func normalizeRoles(p *Plan) {
 			continue
 		}
 		t.Acceptance = normalizeGoAcceptance(t.Acceptance)
+		t.Acceptance = normalizeDocAcceptance(t.Goal, t.Acceptance)
 	}
+}
+
+// reDocFile matches document deliverables named in a goal.
+var reDocFile = regexp.MustCompile(`(?i)\b([\w./-]+\.(pdf|docx|xlsx|pptx|png|jpe?g|svg|csv|md))\b`)
+
+// normalizeDocAcceptance replaces the planner's acceptance for a task whose goal
+// names document deliverables (pdf/docx/xlsx/pptx/png …) with a generated
+// structural check: each file exists, is bigger than a stub, carries its format's
+// magic and (zip formats) its main part. Planners invent document internals —
+// zipfile on a PDF, a `<w:bullet>` tag that Word does not use, slide-count
+// heuristics — and a wrong structural assertion does worse than fail: told to
+// "make it pass", a worker fakes the deliverable (a Word file saved as
+// report.pdf was observed). Content is the worker's and the skill's job; this
+// gate only guarantees a real file of the right kind. Unchanged when the goal
+// names no document.
+func normalizeDocAcceptance(goal, acc string) string {
+	var files []string
+	seen := map[string]bool{}
+	for _, m := range reDocFile.FindAllStringSubmatch(goal, -1) {
+		f := m[1]
+		if seen[f] || strings.ContainsAny(f, "*?'\"`$") {
+			continue
+		}
+		seen[f] = true
+		files = append(files, f)
+	}
+	if len(files) == 0 {
+		return acc
+	}
+	var checks []string
+	for _, f := range files {
+		q := "'" + f + "'"
+		c := "test -s " + q + " && test $(wc -c < " + q + ") -gt 200"
+		switch strings.ToLower(f[strings.LastIndex(f, ".")+1:]) {
+		case "pdf":
+			c += " && head -c 5 " + q + " | LC_ALL=C grep -qa '%PDF'"
+		case "png":
+			// LC_ALL=C -a: in a UTF-8 locale BSD grep rejects the 0x89 lead byte as
+			// invalid input and exits 1 even with -a.
+			c += " && head -c 8 " + q + " | LC_ALL=C grep -qa 'PNG'"
+		case "docx":
+			c += " && unzip -p " + q + " word/document.xml | grep -q '<w:body'"
+		case "xlsx":
+			c += " && unzip -p " + q + " xl/workbook.xml | grep -q '<workbook'"
+		case "pptx":
+			c += " && unzip -p " + q + " ppt/presentation.xml | grep -q '<p:presentation'"
+		}
+		checks = append(checks, c)
+	}
+	return strings.Join(checks, " && ")
 }
 
 // normalizeGoAcceptance rewrites a Go acceptance that targets a GUESSED package
