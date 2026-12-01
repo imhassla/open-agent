@@ -37,6 +37,8 @@ const (
 	FamilyMiniMax  Family = "minimax"
 	FamilyMistral  Family = "mistral"
 	FamilyOpenAI   Family = "openai"
+	FamilyTencent  Family = "tencent"
+	FamilyXiaomi   Family = "xiaomi"
 )
 
 // DefaultFamily is used when none is specified.
@@ -87,17 +89,21 @@ var adaptiveOff = os.Getenv("OPEN_AGENT_ADAPTIVE") == "0"
 //   - Moonshot K2 cards: temp 0.6 for Instruct; 1.0 for the Thinking variant.
 //   - Mistral Devstral cards: temp 0.15 in every official example.
 //   - xAI grok-code guide: reasoning model — send NO sampling overrides.
-//   - Google: Gemini 2.5 function-calling favors low temp for deterministic
-//     args (code only); Gemini 3 docs FORBID overriding sampling — no entry.
+//   - Google: Gemini 3 docs FORBID overriding sampling — no entry (the
+//     gemini-2.5 low-temp branch left with the 2.5 line, expired 2026-12-01).
 //   - OpenAI gpt-6-luna (as 5.6 before it): accepts NO temperature/top_p (supported_parameters
 //     lists only reasoning knobs) — deliberately no case, the default sends nothing.
+//   - Anthropic claude-haiku-5.5 (pin-only, no family): supported_parameters
+//     carries NO temperature/top_p either — no case. Tencent hy4-flash / Xiaomi
+//     mimo-v2.6-flash do accept temperature, but we know no lab-official
+//     recommendation — send nothing.
 func adaptiveForModel(model string, role Role) (addendum string, p sampling) {
 	if adaptiveOff {
 		return "", sampling{}
 	}
 	switch provider := strings.SplitN(model, "/", 2)[0]; provider {
 	case "qwen":
-		if strings.Contains(model, "thinking") {
+		if strings.Contains(model, "thinking") || model == llm.QwenReason {
 			// Qwen3 thinking-mode card: 0.6 / top_p 0.95 (and never greedy) —
 			// distinct from the non-thinking/Coder card below.
 			p = sampling{Temp: 0.6, TopP: 0.95, TopK: 20}
@@ -123,10 +129,6 @@ func adaptiveForModel(model string, role Role) (addendum string, p sampling) {
 		}
 	case "mistralai":
 		p = sampling{Temp: 0.15}
-	case "google":
-		if role == RoleCode && strings.Contains(model, "gemini-2.5") {
-			p = sampling{Temp: 0.2}
-		}
 	}
 	return addendum, p
 }
@@ -149,12 +151,14 @@ var familyModels = map[Family]map[Role]string{
 	FamilyKimi: {
 		RoleCode:     llm.ModelCoder,
 		RoleAsk:      llm.ModelFlagship,
-		RoleResearch: llm.ModelThinking,
-		// Plan prior is a deliberate CROSS-family pick: a bake-off found
-		// minimax-m2.1 the best economical orchestrator (correct dependency-aware
-		// decomposition, low cost, low latency) — kimi-k2-thinking planned well but
-		// ~25× slower on the planning hot-path. The ladder still learns the plan
-		// bucket and can move off this prior; --plan-model overrides it.
+		RoleResearch: llm.ModelFlagship,
+		// Plan prior is a deliberate CROSS-family pick: a bake-off found a minimax
+		// model the best economical orchestrator (correct dependency-aware
+		// decomposition, low cost, low latency) — the thinking-tier kimi planned
+		// well but ~25× slower on the planning hot-path. m2.1 (the original pick)
+		// left the catalog 2026-12; its successor m3.1-flash is half m3's price.
+		// The ladder still learns the plan bucket and can move off this prior;
+		// --plan-model overrides it.
 		RolePlan:  llm.MiniMaxReason,
 		RoleJudge: llm.ModelFlagship,
 		RoleCheap: llm.ModelCheap,
@@ -225,6 +229,49 @@ var familyModels = map[Family]map[Role]string{
 		RoleJudge:    llm.OpenAILuna,
 		RoleCheap:    llm.OpenAILuna,
 	},
+	// Single-slug worker-priced families, added 2026-12-01 the same way as openai.
+	FamilyTencent: singleSlugRoutes(llm.TencentHy4),
+	FamilyXiaomi:  singleSlugRoutes(llm.XiaomiMimo),
+}
+
+// singleSlugRoutes maps every role of a one-model family to that slug.
+func singleSlugRoutes(m string) map[Role]string {
+	return map[Role]string{
+		RoleCode: m, RoleAsk: m, RoleResearch: m, RolePlan: m, RoleJudge: m, RoleCheap: m,
+	}
+}
+
+// liveRouteModel returns the family model to use for role: the static route
+// model when the live catalog still lists it, else the family's next viable
+// model (a live sibling slug — cheapest for RoleCheap, otherwise the first live
+// one in judge/ask/code/research/plan/cheap preference order). If nothing in the
+// family is live (or the catalog was never fetched) the static pick stands.
+func liveRouteModel(models map[Role]string, role Role) string {
+	m := models[role]
+	if m == "" || llm.ModelLive(m) {
+		return m
+	}
+	order := []Role{RoleJudge, RoleAsk, RoleCode, RoleResearch, RolePlan, RoleCheap}
+	if role == RoleCheap {
+		order = []Role{RoleCheap, RoleAsk, RoleJudge, RoleCode, RoleResearch, RolePlan}
+	}
+	best := ""
+	for _, r := range order {
+		c := models[r]
+		if c == "" || !llm.ModelLive(c) {
+			continue
+		}
+		if best == "" {
+			best = c
+		}
+		if role == RoleCheap && llm.PriceRank(c) < llm.PriceRank(best) {
+			best = c
+		}
+	}
+	if best == "" {
+		return m
+	}
+	return best
 }
 
 // RoutesFor resolves the role→route table for a family (falls back to the default
@@ -239,7 +286,7 @@ func RoutesFor(f Family) map[Role]Route {
 		// Adaptive prompt/sampling adjustments are NOT baked in here: the route's
 		// model is only a prior (the ladder may substitute at pick time), so
 		// BuildWorker applies adaptiveForModel to the RESOLVED slug instead.
-		out[role] = Route{Model: models[role], System: sys}
+		out[role] = Route{Model: liveRouteModel(models, role), System: sys}
 	}
 	return out
 }
@@ -258,7 +305,7 @@ func KnownFamily(f Family) bool {
 
 // Families returns the supported family names (for help/UX).
 func Families() []Family {
-	return []Family{FamilyKimi, FamilyGLM, FamilyGoogle, FamilyGrok, FamilyDeepSeek, FamilyQwen, FamilyMiniMax, FamilyMistral, FamilyOpenAI}
+	return []Family{FamilyKimi, FamilyGLM, FamilyGoogle, FamilyGrok, FamilyDeepSeek, FamilyQwen, FamilyMiniMax, FamilyMistral, FamilyOpenAI, FamilyTencent, FamilyXiaomi}
 }
 
 const (

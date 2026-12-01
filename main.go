@@ -159,6 +159,14 @@ func main() {
 	prCtx, prCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	_ = llm.RefreshPricing(prCtx, client)
 	prCancel()
+	// Fail fast on a pin to a slug the live catalog dropped (instead of a 404
+	// mid-run); a no-op when the catalog fetch failed (everything counts as live).
+	for _, pin := range [][2]string{{"--model", opts.model}, {"--plan-model", opts.planModel}} {
+		if err := llm.CheckPinnedModel(pin[0], pin[1]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+	}
 	deps, err := orchestrator.NewDeps(client, family)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "init error:", err)
@@ -734,7 +742,7 @@ Commands:
 
 Flags:
   -f, --family <name>  Model family: kimi (default), glm, google, grok, deepseek, qwen,
-                       minimax, mistral (the family is the router's cold-start prior
+                       minimax, mistral, openai, tencent, xiaomi (the family is the router's cold-start prior
                        and the static route set under --no-route)
   -m, --model <slug>   Override the model for a single-role run
   -v, --verbose        Show tool calls and token/cost summary

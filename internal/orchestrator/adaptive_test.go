@@ -3,6 +3,8 @@ package orchestrator
 import (
 	"strings"
 	"testing"
+
+	"github.com/imhassla/open-agent/internal/llm"
 )
 
 func TestAdaptiveForModel(t *testing.T) {
@@ -52,12 +54,22 @@ func TestAdaptiveForModel(t *testing.T) {
 	if add, p := adaptiveForModel("x-ai/grok-4.3", RoleCode); add != "" || p != (sampling{}) {
 		t.Fatalf("grok must get no overrides: %q %+v", add, p)
 	}
-	// Google: 2.5 code only; gemini-3 forbidden to override.
-	if _, p := adaptiveForModel("google/gemini-2.5-pro", RoleCode); p.Temp != 0.2 {
-		t.Fatalf("gemini-2.5 code = %+v", p)
+	// Qwen reasoning flash (the QwenReason slug) takes the thinking card too.
+	if _, p := adaptiveForModel(llm.QwenReason, RoleResearch); p.Temp != 0.6 || p.TopP != 0.95 {
+		t.Fatalf("qwen reasoner = %+v", p)
 	}
-	if _, p := adaptiveForModel("google/gemini-2.5-pro", RoleAsk); p != (sampling{}) {
-		t.Fatalf("gemini-2.5 ask = %+v", p)
+	// Sampling-less models: anthropic haiku (no temperature/top_p supported) and
+	// the unguided tencent/xiaomi flashes must get nothing.
+	for _, m := range []string{llm.AnthropicHaiku, llm.TencentHy4, llm.XiaomiMimo, llm.OpenAILuna} {
+		for _, r := range []Role{RoleCode, RoleAsk, RolePlan} {
+			if add, p := adaptiveForModel(m, r); add != "" || p != (sampling{}) {
+				t.Fatalf("%s/%s must get no overrides: %q %+v", m, r, add, p)
+			}
+		}
+	}
+	// Google: gemini-3 forbidden to override (the gemini-2.5 branch is gone).
+	if _, p := adaptiveForModel("google/gemini-2.5-pro", RoleCode); p != (sampling{}) {
+		t.Fatalf("gemini-2.5 branch should be removed, got %+v", p)
 	}
 	if _, p := adaptiveForModel("google/gemini-3-pro", RoleCode); p != (sampling{}) {
 		t.Fatalf("gemini-3 must keep provider defaults, got %+v", p)

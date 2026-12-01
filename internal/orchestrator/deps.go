@@ -115,6 +115,19 @@ func (d *Deps) candidateModelsForRole(role Role) []string {
 	for _, f := range Families() {
 		add(RoutesFor(f)[role].Model)
 	}
+	// Liveness guard: drop rungs the live catalog no longer lists (RoutesFor has
+	// already swapped a dead static pick for its family's next viable model, so a
+	// family never vanishes). If everything looks dead — a garbled catalog — keep
+	// the full set rather than leave the router with nothing.
+	live := out[:0:0]
+	for _, m := range out {
+		if llm.ModelLive(m) {
+			live = append(live, m)
+		}
+	}
+	if len(live) > 0 {
+		out = live
+	}
 	sort.SliceStable(out, func(i, j int) bool {
 		return d.effectiveTaskCost(role, out[i]) < d.effectiveTaskCost(role, out[j])
 	})

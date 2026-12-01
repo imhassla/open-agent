@@ -29,11 +29,6 @@
 "pass_rate": 0.9999703715207237,
 "samples": 52
 },
-"code/codegen|deepseek/deepseek-v4-flash-0731": {
-"avg_cost": 0.0016425199073299998,
-"pass_rate": 1,
-"samples": 6
-},
 "code/codegen|deepseek/deepseek-v4-pro": {
 "avg_cost": 0.007143916259999999,
 "pass_rate": 0.24009999999999992,
@@ -64,11 +59,6 @@
 "pass_rate": 0.9999996101955448,
 "samples": 255
 },
-"code/codegen|x-ai/grok-build-0.1": {
-"avg_cost": 0.05679058080660711,
-"pass_rate": 1,
-"samples": 16
-},
 "code/codegen|z-ai/glm-5.3": {
 "avg_cost": 0.02017147154248,
 "pass_rate": 1,
@@ -83,11 +73,6 @@
 "avg_cost": 0.0062364149999999995,
 "pass_rate": 1,
 "samples": 2
-},
-"code|deepseek/deepseek-v4-flash-0731": {
-"avg_cost": 0.0014669086921309997,
-"pass_rate": 1,
-"samples": 7
 },
 "code|deepseek/deepseek-v4-pro": {
 "avg_cost": 0.015716615772,
@@ -119,55 +104,25 @@
 "pass_rate": 0.9999999541398978,
 "samples": 307
 },
-"code|x-ai/grok-build-0.1": {
-"avg_cost": 0.05867412973495367,
-"pass_rate": 0.9915257425299998,
-"samples": 17
-},
 "code|z-ai/glm-5.3": {
 "avg_cost": 0.021850259559735997,
 "pass_rate": 1,
 "samples": 7
-},
-"plan/atomic|minimax/minimax-m2.1": {
-"avg_cost": 0,
-"pass_rate": 0.48999999999999994,
-"samples": 4
-},
-"plan/multi|minimax/minimax-m2.1": {
-"avg_cost": 0,
-"pass_rate": 1,
-"samples": 2
 },
 "plan/multi|z-ai/glm-5.2": {
 "avg_cost": 0,
 "pass_rate": 1,
 "samples": 5
 },
-"plan|minimax/minimax-m2.1": {
-"avg_cost": 0,
-"pass_rate": 0.6870999999999999,
-"samples": 6
-},
 "plan|z-ai/glm-5.2": {
 "avg_cost": 0,
 "pass_rate": 0.8823509999999999,
 "samples": 7
 },
-"research|minimax/minimax-m2.1": {
-"avg_cost": 0.004199260625604899,
-"pass_rate": 1,
-"samples": 9
-},
 "research|mistralai/mistral-large-2512": {
 "avg_cost": 0.016150339,
 "pass_rate": 1,
 "samples": 3
-},
-"research|moonshotai/kimi-k2-thinking": {
-"avg_cost": 0.011882507999999998,
-"pass_rate": 1,
-"samples": 4
 },
 "research|x-ai/grok-4.20": {
 "avg_cost": 0.00771882,

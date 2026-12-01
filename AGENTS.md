@@ -4,7 +4,7 @@ Guidance for a supervising agent (an LLM, a CI script, another tool) that drives
 open-agent to delegate coding/automation subtasks and review the results.
 
 open-agent is a single-binary agentic CLI over OpenRouter models (kimi / glm / google /
-grok / deepseek / qwen / minimax / mistral families). Its router climbs a COST LADDER
+grok / deepseek / qwen / minimax / mistral / openai / tencent / xiaomi families). Its router climbs a COST LADDER
 per task class, ordered by OBSERVED per-task cost (warm buckets; list price for cold
 rungs — a verbose 'cheap' model gets re-ranked once real costs land): $0 :free models
 and cheap tiers first, escalating only where the learned pass-rate (ratings.json, fed
@@ -134,10 +134,10 @@ cheap reasoning model as the ORCHESTRATOR while the cost ladder still picks the
 best worker per task — "cheap brain, strong hands":
 
 ```sh
-open-agent do --plan-model minimax/minimax-m2.1 --json "…" </dev/null
+open-agent do --plan-model minimax/minimax-m3.1-flash --json "…" </dev/null
 ```
 
-Bake-off (same multi-step goal, planner pinned, ladder-picked workers):
+Bake-off (same multi-step goal, planner pinned, ladder-picked workers): (historical numbers; m2.1 and kimi-k2-thinking left the OpenRouter catalog 2026-12 — the plan prior is now minimax-m3.1-flash)
 
 | Orchestrator | Cost | Latency | Decomposition |
 |---|---|---|---|

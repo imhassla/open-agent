@@ -99,7 +99,7 @@ open-agent                              # interactive session (intent auto-detec
 open-agent code "…"                     # one-shot coding task in the cwd
 open-agent ask "…"                      # one-shot chat, no tools
 open-agent do "…"                       # plan a goal into a DAG and run it
-open-agent do --plan-model minimax/minimax-m2.1 "…"   # cheap orchestrator, ladder workers
+open-agent do --plan-model minimax/minimax-m3.1-flash "…"   # cheap orchestrator, ladder workers
 open-agent models                       # list families and their per-role models
 open-agent dashboard                    # local observability UI (default :8787)
 open-agent sandbox run "…"              # run a task as root in a hardened container
@@ -399,7 +399,7 @@ Watch it live in `open-agent dashboard` → Router ladder.
 | `dashboard`                            | local observability web UI                      |
 | `models` / `runs` / `replay` / `bench` | introspection & self-eval                       |
 
-Model families: `kimi`, `glm`, `google`, `grok`, `deepseek`, `qwen`, `minimax`, `mistral`
+Model families: `kimi`, `glm`, `google`, `grok`, `deepseek`, `qwen`, `minimax`, `mistral`, `openai`, `tencent`, `xiaomi`
 (the family is the router's cold-start prior; the ladder learns from there). `:free`
 catalog models are excluded from the ladder (field-tested too weak for real work) but
 can still be pinned explicitly with `-m <slug>:free`.
