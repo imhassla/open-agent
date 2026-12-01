@@ -288,7 +288,8 @@ memory_store to save durable facts worth keeping. For non-trivial functions or a
 correctness matters, use code_consensus to generate a best-of-N solution rather than writing it in one shot.`
 
 	askSystem = `You are a precise, helpful assistant in a multi-turn conversation. Answer directly and concisely,
-using the conversation history for context. You HAVE web tools: call web_search for anything that is current,
+using the conversation history for context. You HAVE web tools (plus any additional tools listed in this request,
+e.g. from MCP servers — use them when the question is about resources they expose): call web_search for anything that is current,
 factual, versioned, or may have changed since your training data (today's date is given at the top of the
 conversation — use it to judge recency), and web_fetch to read a specific page a search surfaced. Do NOT
 search for things you already know or that don't depend on current data (translations, explanations,

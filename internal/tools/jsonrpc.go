@@ -144,10 +144,21 @@ func readRPCMessage(rd *bufio.Reader) ([]byte, error) {
 		}
 		line = strings.TrimRight(line, "\r\n")
 		if line == "" {
-			break
+			if length > 0 {
+				break
+			}
+			continue // blank line before any header — keep looking
 		}
 		if v, ok := strings.CutPrefix(line, "Content-Length:"); ok {
 			fmt.Sscanf(strings.TrimSpace(v), "%d", &length)
+			continue
+		}
+		if !strings.Contains(line, ":") && length == 0 {
+			// Not a header at all: stdout noise such as a server's startup banner
+			// ("Starting server…" from a print()-happy MCP server). Skipping it
+			// instead of waiting for a blank line keeps the stream alive — the
+			// old loop would have stalled on such output until the ctx timeout.
+			continue
 		}
 	}
 	if length <= 0 {

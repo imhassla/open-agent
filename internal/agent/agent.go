@@ -55,6 +55,7 @@ type Agent struct {
 	applyNudges  int           // RequireApply: nudges issued this Send (bounded by maxApplyNudges)
 	repeatMu     sync.Mutex
 	repeats      map[string]repeatRec // (tool+args) → last result fingerprint (loop-wander guard)
+	stuck        map[string]stuckRec  // tool → consecutive identical ERROR text despite CHANGED args
 	streamMu     sync.Mutex           // serializes live tool-output writes (concurrent dispatch)
 	todoMu       sync.Mutex
 	todos        []todoItem // in-task plan (todo_write); surfaced as "remaining plan" on a partial run
@@ -572,7 +573,10 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) llm.Message {
 		// (truncated) so replay shows WHY a worker burned steps.
 		a.emit(event.Event{Kind: "toolres", TaskID: a.Label, Model: a.Model,
 			Text: tc.Function.Name + " ERROR: " + truncate(err.Error(), 160)})
-		return reply(a.noteRepeat(tc.Function.Name, tc.Function.Arguments, fmt.Sprintf("ERROR: %v", err)))
+		// noteStuck sees the RAW error (its fingerprint must not include
+		// noteRepeat's changing "#N suppressed" text); noteRepeat then dedups
+		// byte-identical calls on top.
+		return reply(a.noteRepeat(tc.Function.Name, tc.Function.Arguments, a.noteStuck(tc.Function.Name, fmt.Sprintf("ERROR: %v", err))))
 	}
 	// Result size feeds token-bloat diagnosis (an oversized read shows up here).
 	// Informational web tools also record a short PREVIEW: research-quality
@@ -589,7 +593,7 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) llm.Message {
 	if note := a.postEditVerify(tc.Function.Name, tool, args); note != "" {
 		res += note
 	}
-	return reply(a.noteRepeat(tc.Function.Name, tc.Function.Arguments, res))
+	return reply(a.noteRepeat(tc.Function.Name, tc.Function.Arguments, a.noteStuck(tc.Function.Name, res)))
 }
 
 // repeatRec remembers one (tool, args) call's result fingerprint, the step it
@@ -639,6 +643,53 @@ func (a *Agent) noteRepeat(name, rawArgs, res string) string {
 	}
 	return prefix + fmt.Sprintf("[identical result #%d suppressed — this exact call has returned the same output every time since step %d; NOTHING has changed. Stop repeating it and take a different action toward the goal.]",
 		rec.repeats+1, prev.originStep)
+}
+
+// stuckRec tracks, per tool, how many times in a row the SAME error text came
+// back while the arguments kept changing — the blind spot of noteRepeat, which
+// only sees byte-identical calls.
+type stuckRec struct {
+	sum   uint64
+	count int
+}
+
+// stuckThreshold is how many consecutive identical errors (with differing
+// arguments) trigger the stronger nudge.
+const stuckThreshold = 3
+
+// noteStuck handles the loop noteRepeat cannot: a worker that re-issues a
+// failing call with a DIFFERENT argument each time but gets the identical error
+// back (traced live: a weak model tried doc_split six times varying only
+// max_mb against "pass exactly one of every/before/bookmarks/max_mb"). From the
+// third consecutive identical error the note tells the model to read the error
+// literally instead of trying another value. The ERROR: prefix stays in place
+// — the note is appended, so ToolErrors routing and the apply guard are
+// unaffected. A success or a different error resets the counter.
+func (a *Agent) noteStuck(name, res string) string {
+	a.repeatMu.Lock()
+	defer a.repeatMu.Unlock()
+	if a.stuck == nil {
+		a.stuck = map[string]stuckRec{}
+	}
+	if !strings.HasPrefix(res, "ERROR:") {
+		delete(a.stuck, name)
+		return res
+	}
+	h := fnv.New64a()
+	h.Write([]byte(res))
+	sum := h.Sum64()
+	rec := a.stuck[name]
+	if rec.sum != sum {
+		a.stuck[name] = stuckRec{sum: sum, count: 1}
+		return res
+	}
+	rec.count++
+	a.stuck[name] = rec
+	if rec.count < stuckThreshold {
+		return res
+	}
+	return res + fmt.Sprintf("\n[note: %s has returned this SAME error %d times in a row even though you changed the arguments each time — "+
+		"the error message itself states what is wrong; re-read it literally and change THAT, do not retry with another value]", name, rec.count)
 }
 
 // argDigest compresses a tool call's raw JSON arguments into a short, readable
