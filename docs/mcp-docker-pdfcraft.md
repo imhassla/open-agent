@@ -159,6 +159,15 @@ vectorcraft draws a column chart (`run_command file.new` → `draw_shape` → `c
 deepseek-v4-flash: 20 steps, $0.05 — two servers' tool definitions (~11k tokens) ride every
 request, which is where the cost goes; keep the step budget at the default 50.
 
+The office servers have their own recipe, [`examples/craft-tools/skills/office-docs/SKILL.md`](examples/craft-tools/skills/office-docs/SKILL.md)
+(schemas pulled from `tools/list` and `list_commands`, not guessed): wordcraft builds the
+whole document in one `batch` instead of one `execute` per operation, designcraft formats
+text at the caret (`frame.create caret:true` → `type.char` → `text.insert` — text passed to
+`frame.create` directly stays 12 pt black), deckcraft and gridcraft use their direct tools.
+Verified with deepseek-v4-flash, each run starting only its server (`--mcp-servers`):
+memo.docx 7 steps / $0.0023 (22 steps without the skill), 3-slide deck with a chart 17 steps
+/ $0.0035, A4 poster + PNG 9 steps / $0.0024.
+
 ## 5. What this exercise fixed in open-agent
 
 Wiring a spec-compliant server exposed real bugs that now have tests:
@@ -179,4 +188,12 @@ Wiring a spec-compliant server exposed real bugs that now have tests:
   discovery step at all;
 - results of tools the server annotates `readOnlyHint` are cached per arguments until the
   next mutating call on that server; a repeated large lookup comes back as a short preview
-  plus a pointer to the earlier result instead of re-entering the context in full.
+  plus a pointer to the earlier result instead of re-entering the context in full;
+- a provider that dies mid-generation is no longer taken for an answer. OpenRouter reports
+  it as HTTP 200 with `finish_reason: "error"`, an `error` object on the choice and whatever
+  partial message it had — observed as the tool call `{"arguments":,"name":"batch"` from an
+  upstream with "no capacity available", which the worker then retried for 50 steps. The
+  client now treats it as a retryable failure (stream and non-stream), rebuilds the request
+  with that upstream in `provider.ignore` for ten minutes, and only surfaces the error when
+  text had already streamed to the terminal. `OPEN_AGENT_DUMP_REQUESTS=<dir>` writes every
+  request body and raw response there — it is how this one was found.

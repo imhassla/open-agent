@@ -156,7 +156,7 @@ type lazyExamples struct {
 	mem *memory.Store
 }
 
-const maxExampleArgs = 240
+const maxExampleArgs = 800 // a wordcraft batch of ~14 commands is ~600 bytes and is the example most worth keeping
 
 func (e *lazyExamples) key(tool string) string { return "mcp:" + e.srv + ":" + tool }
 

@@ -12,8 +12,11 @@ import (
 	"math/rand"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -26,6 +29,45 @@ type Client struct {
 	BaseURL string // defaults to endpoint; overridable for tests
 	HTTP    *http.Client
 	sem     chan struct{} // optional global in-flight concurrency cap
+
+	// Providers that failed mid-generation recently (OpenRouter upstream name →
+	// expiry). Every request sends them as provider.ignore so the router picks
+	// another upstream instead of handing the same dead one back on each retry.
+	badMu sync.Mutex
+	bad   map[string]time.Time
+}
+
+// badProviderTTL bounds how long a failed upstream is avoided; capacity comes
+// back, and pinning the ignore list forever would shrink the routing pool.
+const badProviderTTL = 10 * time.Minute
+
+func (c *Client) markBadProvider(name string) {
+	if name == "" {
+		return
+	}
+	c.badMu.Lock()
+	defer c.badMu.Unlock()
+	if c.bad == nil {
+		c.bad = map[string]time.Time{}
+	}
+	c.bad[name] = time.Now().Add(badProviderTTL)
+}
+
+// ignoredProviders returns the live ignore list (sorted, expired entries pruned).
+func (c *Client) ignoredProviders() []string {
+	c.badMu.Lock()
+	defer c.badMu.Unlock()
+	now := time.Now()
+	var out []string
+	for name, until := range c.bad {
+		if now.After(until) {
+			delete(c.bad, name)
+			continue
+		}
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Option configures a Client.
@@ -206,6 +248,9 @@ func (c *Client) body(msgs []Message, opt ChatOptions, stream bool) ([]byte, err
 	if opt.JSONObject {
 		m["response_format"] = map[string]any{"type": "json_object"}
 	}
+	if ign := c.ignoredProviders(); len(ign) > 0 {
+		m["provider"] = map[string]any{"ignore": ign}
+	}
 	if stream {
 		m["stream"] = true
 		m["stream_options"] = map[string]any{"include_usage": true}
@@ -256,17 +301,18 @@ func (c *Client) release() {
 // The concurrency slot is acquired per attempt (inside doChat), not for the whole
 // call, so backoff sleeps don't occupy a slot and starve healthy requests.
 func (c *Client) Chat(ctx context.Context, msgs []Message, opt ChatOptions) (*Response, error) {
-	body, err := c.body(msgs, opt, false)
-	if err != nil {
-		return nil, err
-	}
-
 	var lastErr error
 	for attempt := 0; attempt < maxRetries; attempt++ {
 		if attempt > 0 {
 			if !backoff(ctx, attempt-1, retryAfter(lastErr)) {
 				return nil, ctx.Err()
 			}
+		}
+		// Rebuilt per attempt: a provider marked bad by the previous attempt
+		// must be in this one's ignore list.
+		body, err := c.body(msgs, opt, false)
+		if err != nil {
+			return nil, err
 		}
 		resp, retryable, err := c.doChat(ctx, body, opt.Model)
 		if err == nil {
@@ -296,6 +342,7 @@ func (c *Client) doChat(ctx context.Context, body []byte, model string) (*Respon
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(resp.Body)
+	dumpExchange(body, data)
 
 	if resp.StatusCode != http.StatusOK {
 		ae := classify(resp.StatusCode, resp.Header, data)
@@ -311,15 +358,14 @@ func (c *Client) doChat(ctx context.Context, body []byte, model string) (*Respon
 
 	var cr struct {
 		Choices []struct {
-			Message      Message `json:"message"`
-			FinishReason string  `json:"finish_reason"`
+			Message      Message        `json:"message"`
+			FinishReason string         `json:"finish_reason"`
+			Error        *embeddedError `json:"error"`
 		} `json:"choices"`
-		Usage Usage  `json:"usage"`
-		Model string `json:"model"`
-		Error *struct {
-			Message string          `json:"message"`
-			Code    json.RawMessage `json:"code"` // int or string depending on provider
-		} `json:"error"`
+		Usage    Usage          `json:"usage"`
+		Model    string         `json:"model"`
+		Provider string         `json:"provider"`
+		Error    *embeddedError `json:"error"`
 	}
 	if err := json.Unmarshal(data, &cr); err != nil {
 		return nil, false, fmt.Errorf("%s: decode response: %w (body: %s)", model, err, truncate(string(data), 200))
@@ -327,10 +373,20 @@ func (c *Client) doChat(ctx context.Context, body []byte, model string) (*Respon
 	if cr.Error != nil {
 		ae := classifyEmbedded(rawErrCode(cr.Error.Code), cr.Error.Message)
 		ae.Model = model
+		if ae.Retryable() {
+			c.markBadProvider(cr.Provider)
+		}
 		return nil, ae.Retryable(), ae
 	}
 	if len(cr.Choices) == 0 {
 		return nil, true, fmt.Errorf("%s: response had no choices", model)
+	}
+	if ae := choiceError(cr.Choices[0].FinishReason, cr.Choices[0].Error); ae != nil {
+		ae.Model = model
+		if ae.Retryable() {
+			c.markBadProvider(cr.Provider)
+		}
+		return nil, ae.Retryable(), ae
 	}
 	if cr.Model == "" {
 		cr.Model = model // fall back to the requested slug (streaming path does the same)
@@ -349,8 +405,34 @@ func (c *Client) doChat(ctx context.Context, body []byte, model string) (*Respon
 	}, false, nil
 }
 
+// embeddedError is the error object OpenRouter tunnels inside a 200 body: at
+// the top level, or — for a provider that failed mid-generation — on the choice
+// next to finish_reason "error" and whatever partial message it got that far.
+type embeddedError struct {
+	Message string          `json:"message"`
+	Code    json.RawMessage `json:"code"` // int or string depending on provider
+}
+
+// choiceError turns a failed choice into a typed error. The partial message
+// beside it is garbage, not a response: observed deepseek-v4-flash via a
+// provider with "no capacity available" answering 200 + finish_reason "error"
+// + a truncated tool call `{"arguments":,"name":"batch"` — which the agent
+// then dispatched as a malformed call and the model spent 50 steps retrying.
+func choiceError(finish string, e *embeddedError) *APIError {
+	if e == nil && finish != "error" {
+		return nil
+	}
+	if e == nil {
+		return &APIError{Kind: ErrServer, Status: 200, Body: "finish_reason error without detail"}
+	}
+	return classifyEmbedded(rawErrCode(e.Code), e.Message)
+}
+
 type streamChunk struct {
-	Choices []struct {
+	Error    *embeddedError `json:"error"`
+	Provider string         `json:"provider"`
+	Choices  []struct {
+		Error *embeddedError `json:"error"`
 		Delta struct {
 			Content string `json:"content"`
 			// Interleaved-thinking deltas: `reasoning` text chunks concatenate;
@@ -380,19 +462,17 @@ type streamChunk struct {
 // attempt (inside the retry loop), not for the whole call, so backoff sleeps
 // don't occupy a slot and starve healthy requests.
 func (c *Client) ChatStream(ctx context.Context, msgs []Message, opt ChatOptions, onText StreamHandler) (*Response, error) {
-	body, err := c.body(msgs, opt, true)
-	if err != nil {
-		return nil, err
-	}
-
-	var resp *http.Response
-	var stream io.Reader // buffered reader over resp.Body (first byte already peeked)
+	var stream io.Reader // buffered reader over the response body (first byte already peeked)
 	var lastErr error
 	for attempt := 0; attempt < maxRetries; attempt++ {
 		if attempt > 0 {
 			if !backoff(ctx, attempt-1, retryAfter(lastErr)) {
 				return nil, ctx.Err()
 			}
+		}
+		body, err := c.body(msgs, opt, true) // per attempt: see Chat
+		if err != nil {
+			return nil, err
 		}
 		// Acquire slot per attempt so backoff sleeps don't hold it.
 		if err := c.acquire(ctx); err != nil {
@@ -434,14 +514,31 @@ func (c *Client) ChatStream(ctx context.Context, msgs []Message, opt ChatOptions
 			continue
 		}
 		stream = br
-		resp = r
-		break // slot stays held: like doChat, it covers the attempt's read too
+		// The slot stays held through the read, like doChat. A provider that
+		// fails mid-generation (choice error / finish_reason "error") is a
+		// retryable failure like a 5xx — but only while nothing has been shown
+		// to the user yet; once text has streamed out, a silent retry would
+		// print the answer twice, so that case surfaces as the error.
+		out, emitted, rerr := c.readStream(stream, body, opt, onText)
+		r.Body.Close()
+		c.release()
+		if ae, ok := rerr.(*APIError); ok && ae.Retryable() && !emitted {
+			lastErr = ae
+			continue
+		}
+		return out, rerr
 	}
-	if resp == nil {
-		return nil, fmt.Errorf("%s: stream failed after %d attempts: %w", opt.Model, maxRetries, lastErr)
+	return nil, fmt.Errorf("%s: stream failed after %d attempts: %w", opt.Model, maxRetries, lastErr)
+}
+
+// readStream assembles one SSE response. emitted reports whether any text
+// reached onText (the caller must not retry transparently after that).
+func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onText StreamHandler) (_ *Response, emitted bool, _ error) {
+	var rawStream bytes.Buffer
+	if dumpDir() != "" {
+		stream = io.TeeReader(stream, &rawStream)
+		defer func() { dumpExchange(body, rawStream.Bytes()) }()
 	}
-	defer resp.Body.Close()
-	defer c.release() // the successful attempt's slot, held through the stream read
 
 	var content strings.Builder
 	toolAcc := map[int]*ToolCall{}
@@ -450,6 +547,7 @@ func (c *Client) ChatStream(ctx context.Context, msgs []Message, opt ChatOptions
 	var usage Usage
 	var finish string
 	model := opt.Model // actual model from server (may differ from request due to routing)
+	var provider string
 
 	sc := bufio.NewScanner(stream)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -476,6 +574,17 @@ func (c *Client) ChatStream(ctx context.Context, msgs []Message, opt ChatOptions
 		if chunk.Usage != nil {
 			usage = *chunk.Usage
 		}
+		if chunk.Provider != "" {
+			provider = chunk.Provider
+		}
+		if chunk.Error != nil {
+			ae := classifyEmbedded(rawErrCode(chunk.Error.Code), chunk.Error.Message)
+			ae.Model = model
+			if ae.Retryable() {
+				c.markBadProvider(provider)
+			}
+			return nil, emitted, ae
+		}
 		if len(chunk.Choices) == 0 {
 			continue
 		}
@@ -483,10 +592,19 @@ func (c *Client) ChatStream(ctx context.Context, msgs []Message, opt ChatOptions
 		if ch.FinishReason != nil && *ch.FinishReason != "" {
 			finish = *ch.FinishReason
 		}
+		if ae := choiceError(finish, ch.Error); ae != nil {
+			// The partial assembled so far belongs to a failed generation; drop it.
+			ae.Model = model
+			if ae.Retryable() {
+				c.markBadProvider(provider)
+			}
+			return nil, emitted, ae
+		}
 		if ch.Delta.Content != "" {
 			content.WriteString(ch.Delta.Content)
 			if onText != nil {
 				onText(ch.Delta.Content)
+				emitted = true
 			}
 		}
 		if captureReasoning {
@@ -538,9 +656,32 @@ func (c *Client) ChatStream(ctx context.Context, msgs []Message, opt ChatOptions
 	// On a mid-stream read error, return what was assembled so far alongside the
 	// error rather than discarding it — the caller can salvage the partial content.
 	if err := sc.Err(); err != nil {
-		return resp2, fmt.Errorf("%s: stream read (partial returned): %w", model, err)
+		return resp2, emitted, fmt.Errorf("%s: stream read (partial returned): %w", model, err)
 	}
-	return resp2, nil
+	return resp2, emitted, nil
+}
+
+// dumpDir is OPEN_AGENT_DUMP_REQUESTS: when set to a directory, every request
+// body and the raw response (the SSE stream verbatim for streaming calls) are
+// written there as NNNN.req.json / NNNN.res.txt. Diagnostic only — it is the
+// one way to see what a provider actually streamed when an assembled tool call
+// comes back malformed. The API key is in the header, never in the body.
+func dumpDir() string { return os.Getenv("OPEN_AGENT_DUMP_REQUESTS") }
+
+var dumpSeq atomic.Int64
+
+func dumpExchange(reqBody, res []byte) {
+	dir := dumpDir()
+	if dir == "" {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	n := dumpSeq.Add(1)
+	base := filepath.Join(dir, fmt.Sprintf("%04d", n))
+	_ = os.WriteFile(base+".req.json", reqBody, 0o644)
+	_ = os.WriteFile(base+".res.txt", res, 0o644)
 }
 
 // retryAfter extracts a server-advised wait from a rate-limit error, else 0.

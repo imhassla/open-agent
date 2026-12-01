@@ -103,7 +103,7 @@ func TestLazyExamplesMemory(t *testing.T) {
 	ex.remember("draw_shape", map[string]any{"shape": "rectangle", "x": 0}, nil)
 	ex.remember("draw_shape", map[string]any{"shape": "ellipse"}, nil) // latest wins
 	ex.remember("export", map[string]any{"path": "a.png"}, nil)
-	ex.remember("huge", map[string]any{"blob": strings.Repeat("x", 300)}, nil) // too long to show
+	ex.remember("huge", map[string]any{"blob": strings.Repeat("x", 900)}, nil) // too long to show
 	// A degenerate success (required property missing) is not an example.
 	ex.remember("batch", map[string]any{}, map[string]any{"required": []any{"commands"}})
 	out := ex.render("")

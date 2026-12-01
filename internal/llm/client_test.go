@@ -2,11 +2,13 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -241,5 +243,123 @@ func TestEmptyBodyRetries(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Errorf("expected exactly one retry (2 calls), got %d", calls)
+	}
+}
+
+// A 200 whose choice carries finish_reason "error" (provider failed
+// mid-generation) is a retryable failure, never a response: the partial tool
+// call beside it is garbage.
+func TestChoiceErrorRetried(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.Write([]byte(`{"choices":[{"finish_reason":"error","error":{"code":502,"message":"Upstream error from X: no capacity available"},"message":{"role":"assistant","tool_calls":[{"type":"function","id":"c1","function":{"name":"t","arguments":"{\"arguments\":,\"name\":\"batch\""}}]}}],"usage":{}}`))
+			return
+		}
+		w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{}}`))
+	}))
+	defer srv.Close()
+	c := New("test-key")
+	c.BaseURL = srv.URL
+	resp, err := c.Chat(context.Background(), []Message{{Role: "user", Content: "hi"}}, ChatOptions{Model: "m"})
+	if err != nil || resp.Message.Content != "ok" || len(resp.Message.ToolCalls) != 0 {
+		t.Fatalf("choice error should be retried to success: resp=%+v err=%v", resp, err)
+	}
+	if calls != 2 {
+		t.Errorf("expected one retry, got %d calls", calls)
+	}
+}
+
+func TestStreamChoiceErrorRetried(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "text/event-stream")
+		if calls == 1 {
+			// Partial tool call, then the provider dies: nothing was shown to the user.
+			w.Write([]byte("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"t\",\"arguments\":\"{\\\"a\"}}]}}]}\n\n"))
+			w.Write([]byte("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"error\",\"error\":{\"code\":502,\"message\":\"no capacity available\"}}]}\n\n"))
+			w.Write([]byte("data: [DONE]\n\n"))
+			return
+		}
+		w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+	c := New("test-key")
+	c.BaseURL = srv.URL
+	var seen string
+	resp, err := c.ChatStream(context.Background(), []Message{{Role: "user", Content: "hi"}}, ChatOptions{Model: "m"}, func(s string) { seen += s })
+	if err != nil || resp.Message.Content != "ok" || len(resp.Message.ToolCalls) != 0 || seen != "ok" {
+		t.Fatalf("stream choice error should be retried: resp=%+v seen=%q err=%v", resp, seen, err)
+	}
+	if calls != 2 {
+		t.Errorf("expected one retry, got %d calls", calls)
+	}
+}
+
+// Once text has streamed to the user, a provider failure cannot be retried
+// silently (the answer would print twice): it surfaces as the error.
+func TestStreamChoiceErrorAfterTextNotRetried(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"))
+		w.Write([]byte("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"error\",\"error\":{\"code\":502,\"message\":\"no capacity available\"}}]}\n\n"))
+		w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+	c := New("test-key")
+	c.BaseURL = srv.URL
+	_, err := c.ChatStream(context.Background(), []Message{{Role: "user", Content: "hi"}}, ChatOptions{Model: "m"}, func(string) {})
+	if err == nil || calls != 1 {
+		t.Fatalf("want a surfaced error without retry, got err=%v calls=%d", err, calls)
+	}
+}
+
+// A provider that failed mid-generation is sent back to OpenRouter as
+// provider.ignore on the retry (and on later requests for a while), so the
+// router cannot hand the same dead upstream back again.
+func TestBadProviderIgnoredOnRetry(t *testing.T) {
+	calls := 0
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var b map[string]any
+		data, _ := io.ReadAll(r.Body)
+		json.Unmarshal(data, &b)
+		bodies = append(bodies, b)
+		if calls == 1 {
+			w.Write([]byte(`{"provider":"Sail Research","choices":[{"finish_reason":"error","error":{"code":502,"message":"Upstream error from Sail Research: no capacity available"},"message":{"role":"assistant"}}],"usage":{}}`))
+			return
+		}
+		w.Write([]byte(`{"provider":"Wafer","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{}}`))
+	}))
+	defer srv.Close()
+	c := New("test-key")
+	c.BaseURL = srv.URL
+	msgs := []Message{{Role: "user", Content: "hi"}}
+	if _, err := c.Chat(context.Background(), msgs, ChatOptions{Model: "m"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, has := bodies[0]["provider"]; has {
+		t.Fatalf("first request must not carry an ignore list: %v", bodies[0]["provider"])
+	}
+	want := map[string]any{"ignore": []any{"Sail Research"}}
+	if got := bodies[1]["provider"]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("retry provider = %v, want %v", got, want)
+	}
+	// A fresh call still avoids it (TTL), and expiry drops it.
+	c.Chat(context.Background(), msgs, ChatOptions{Model: "m"})
+	if got := bodies[2]["provider"]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("later request provider = %v, want %v", got, want)
+	}
+	c.badMu.Lock()
+	c.bad["Sail Research"] = time.Now().Add(-time.Second)
+	c.badMu.Unlock()
+	c.Chat(context.Background(), msgs, ChatOptions{Model: "m"})
+	if _, has := bodies[3]["provider"]; has {
+		t.Fatalf("expired provider must not be ignored: %v", bodies[3]["provider"])
 	}
 }

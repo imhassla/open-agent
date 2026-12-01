@@ -365,7 +365,8 @@ the winning diff through the parent's rules, so project-local write rules hold t
 User rules **add to** the built-ins and can never remove them; a malformed line or
 invalid regex is warned to stderr and skipped, never fatal.
 Related switches: `OPEN_AGENT_ADAPTIVE=0` turns off the per-model lab-recommended
-prompting/sampling layer; `OPEN_AGENT_NO_REASONING_REPLAY=1` turns off MiniMax
+prompting/sampling layer; `OPEN_AGENT_DUMP_REQUESTS=<dir>` writes every request body and
+raw provider response there (diagnostics for a malformed answer); `OPEN_AGENT_NO_REASONING_REPLAY=1` turns off MiniMax
 interleaved-thinking replay.
 
 ## The cost-ladder router
