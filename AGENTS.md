@@ -3,11 +3,13 @@
 Guidance for a supervising agent (an LLM, a CI script, another tool) that drives
 open-agent to delegate coding/automation subtasks and review the results.
 
-open-agent is a single-binary agentic CLI over OpenRouter models (kimi / glm / google /
-grok / deepseek / qwen / minimax / mistral / openai / tencent / xiaomi families). Its router climbs a COST LADDER
+open-agent is a single-binary agentic CLI over OpenRouter models. The DEFAULT family is
+lean (gpt-6-luna plans/orchestrates at high reasoning effort, deepseek-v4.1-flash
+executes at low), followed by the kimi / glm / google / grok / deepseek / qwen / minimax /
+mistral / openai / tencent / xiaomi families. Its router climbs a COST LADDER
 per task class, ordered by OBSERVED per-task cost (warm buckets; list price for cold
-rungs — a verbose 'cheap' model gets re-ranked once real costs land): $0 :free models
-and cheap tiers first, escalating only where the learned pass-rate (ratings.json, fed
+rungs — a verbose 'cheap' model gets re-ranked once real costs land): the cheapest paid
+rungs first, escalating only where the learned pass-rate (ratings.json, fed
 by the execution gate) proves a rung inadequate — including mid-run escalation on
 verify retries. Watch it live: `open-agent dashboard` → Router ladder. You usually should NOT pin models or families: the default routing already
 implements "cheapest adequate model". It is ~10–100×
@@ -111,7 +113,7 @@ open-agent ask --json --max-cost 0.01 "…" </dev/null
 open-agent code --json -m deepseek/deepseek-v4-pro --max-cost 0.05 "…" </dev/null
 open-agent -f minimax code --json --max-cost 0.05 "…" </dev/null
 
-# GLM family (z-ai/glm-5.x): solid coding + a very cheap bulk tier (glm-4.7-flash
+# GLM family (z-ai/glm-5.2/5.3): solid coding + a very cheap bulk tier (glm-4.7-flash
 # ≈ $0.06/0.40 per M — good for classify/summarize sweeps)
 open-agent -f glm code --json --max-cost 0.05 "…" </dev/null
 open-agent ask --json -m z-ai/glm-4.7-flash --max-cost 0.01 "…" </dev/null
@@ -120,7 +122,7 @@ open-agent ask --json -m z-ai/glm-4.7-flash --max-cost 0.01 "…" </dev/null
 # default routes; expect upstream 429s while it's fresh)
 open-agent ask --json -m moonshotai/kimi-k3 --max-cost 0.10 "…" </dev/null
 
-# Google: gemini-3.5-flash on code (fast, reliable, ~$0.014/small task);
+# Google: gemini-3.8-flash on code (long-horizon coding at half the price of 3.5-flash);
 # gemini-3.1-flash-lite + gemma-4 for cheap ask/bulk
 open-agent -f google code --json --max-cost 0.05 "…" </dev/null
 
@@ -137,19 +139,17 @@ best worker per task — "cheap brain, strong hands":
 open-agent do --plan-model minimax/minimax-m3.1-flash --json "…" </dev/null
 ```
 
-Bake-off (same multi-step goal, planner pinned, ladder-picked workers): (historical numbers; m2.1 and kimi-k2-thinking left the OpenRouter catalog 2026-12 — the plan prior is now minimax-m3.1-flash)
+The default family **lean** already plans with `openai/gpt-6-luna` at high reasoning
+effort; `--plan-effort <minimal|low|medium|high>` and `--effort <e>` (for workers)
+adjust reasoning effort — models without a reasoning knob ignore them. `--plan-model`
+pins another planner.
 
-| Orchestrator | Cost | Latency | Decomposition |
-|---|---|---|---|
-| **minimax/minimax-m2.1** (recommended) | ~$0.006 | fast | correct 2-task DAG |
-| qwen3-235b-thinking | ~$0.003 | fast | under-decomposed (1 task) |
-| kimi-k2-thinking | ~$0.012 | slow (~150s) | 1 task |
-| deepseek-r1 | — | too slow (>10 min) | disqualified |
+Historical bake-off (2026-07, planner pinned): minimax-m2.1 gave a correct 2-task DAG
+at ~$0.006; kimi-k2-thinking was slow (~150s) and under-decomposed; deepseek-r1 took
+>10 min — models since removed from the OpenRouter catalog; dedicated deep reasoners
+are unsuitable for the planning hot path.
 
-Takeaway: **minimax-m2.1** is the best economical orchestrator — it actually
-decomposed into a dependency-aware DAG at low cost and low latency. Dedicated "deep reasoners" like deepseek-r1 are DISQUALIFIED for orchestration:
->10 min on a trivial plan — unusable latency for the planning hot-path. Absent
-`--plan-model`, the ladder learns the plan bucket over time anyway.
+Absent `--plan-model`, the ladder learns the plan bucket over time anyway.
 
 ## Hardened sandbox (`open-agent sandbox`)
 
@@ -171,7 +171,7 @@ open-agent sandbox ls ; open-agent sandbox rm --env ci
 - Warm-start: a persistent env keeps the agent's ratings/telemetry/memory on its
   volume (HOME=/work), so it warms up across sessions; a fresh env auto-seeds
   from your host ratings (or `sandbox seed --env NAME`) — no cold-start free-rung
-  penalty. Verified: a seeded fresh env picked glm-5.1, not free, on its 1st task.
+  penalty. Verified: a seeded fresh env picked a paid rung, not free, on its 1st task.
 - `--net full` (default) | `none` (fully offline — strongest isolation for
   untrusted execution) | `https` (outbound 443+DNS only — an in-namespace
   iptables firewall blocks raw/ssh/non-standard-port exfil while still reaching
@@ -249,7 +249,10 @@ the worker's diff before accepting it**.
   workhorse tier for real code with logic. Note: surgical edits of large multiline
   strings are hard for ALL cheap models — prefer tasks phrased as "replace whole
   function/section" over character-precise edits.
-- **google/gemini-3.5-flash (~$0.014/task)** — when reliability/latency matter.
+- **google/gemini-3.8-flash** — when reliability/latency matter.
+- **lean (default)** — gpt-6-luna @high plans, deepseek-v4.1-flash @low executes; 7/7
+  fixtures at ~$0.01/matrix in the 2026-12 bench; tencent (hy4-flash) and xiaomi
+  (mimo-v2.6-flash) are the other single-slug cheap families.
 - **kimi-k3, -m pin** — occasional frontier reasoning.
 
 Arbiter protocol that works (from the experiments):
