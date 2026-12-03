@@ -35,8 +35,15 @@ ENTRYPOINT ["/bin/bash"]
 // ssh, and non-standard-port exfil while still letting the agent reach the
 // OpenRouter API and clone/pull over HTTPS. (Per-HOST allowlisting a CDN like
 // OpenRouter by IP is unreliable, so this is deliberately HTTPS-scoped.)
+//
+// The SAME policy is installed for IPv6 when the container has an IPv6 stack:
+// a Docker network (or host) with IPv6 enabled would otherwise let egress slip
+// past the IPv4-only rules entirely, breaking the HTTPS+DNS-only promise. If
+// IPv6 is present but ip6tables cannot be applied, the script fails (and the
+// caller aborts the sandbox) rather than leaving IPv6 unrestricted.
 const lockdownScript = `#!/bin/bash
 set -e
+# ---- IPv4 ----
 iptables -F OUTPUT
 iptables -P OUTPUT DROP
 iptables -A OUTPUT -o lo -j ACCEPT
@@ -44,7 +51,27 @@ iptables -A OUTPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
 iptables -A OUTPUT -p udp --dport 53 -j ACCEPT
 iptables -A OUTPUT -p tcp --dport 53 -j ACCEPT
 iptables -A OUTPUT -p tcp --dport 443 -j ACCEPT
-echo "egress locked: HTTPS(443)+DNS only"
+# ---- IPv6 (mirror of the IPv4 policy; only when the IPv6 stack is active) ----
+# Only non-loopback addresses count: Docker leaves ::1 on lo even with IPv6
+# disabled on the network, and that must not make ip6tables mandatory.
+has_ip6=0
+while read -r _ _ _ _ _ ifname; do
+  [ -n "$ifname" ] && [ "$ifname" != "lo" ] && has_ip6=1
+done < /proc/net/if_inet6 2>/dev/null || true
+if [ "$has_ip6" = 1 ]; then
+  if ! command -v ip6tables >/dev/null 2>&1; then
+    echo "egress lockdown FAILED: IPv6 is enabled but ip6tables is unavailable" >&2
+    exit 1
+  fi
+  ip6tables -F OUTPUT
+  ip6tables -P OUTPUT DROP
+  ip6tables -A OUTPUT -o lo -j ACCEPT
+  ip6tables -A OUTPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
+  ip6tables -A OUTPUT -p udp --dport 53 -j ACCEPT
+  ip6tables -A OUTPUT -p tcp --dport 53 -j ACCEPT
+  ip6tables -A OUTPUT -p tcp --dport 443 -j ACCEPT
+fi
+echo "egress locked: HTTPS(443)+DNS only (IPv4+IPv6)"
 `
 
 // DockerAvailable reports whether a working docker CLI + daemon are present.
@@ -146,7 +173,11 @@ type RunSpec struct {
 // RunArgs assembles the full `docker run` argv (excluding the leading "docker")
 // for a spec — the single place the hardened flags, env isolation, and image
 // come together. Exposed (not just Run) so it is unit-testable without Docker.
-func (s RunSpec) RunArgs() []string {
+//
+// An unrecognized Network value is rejected rather than treated as NetFull: a
+// typo must not silently downgrade the requested egress posture to unrestricted
+// default-bridge networking.
+func (s RunSpec) RunArgs() ([]string, error) {
 	vol := ""
 	if s.Persist {
 		vol = VolumeName(s.Env)
@@ -154,6 +185,9 @@ func (s RunSpec) RunArgs() []string {
 	net := s.Network
 	if net == "" {
 		net = NetFull
+	}
+	if !KnownNetwork(net) {
+		return nil, fmt.Errorf("invalid network %q (use %s|%s|%s)", net, NetFull, NetNone, NetHTTPS)
 	}
 	argv := []string{"run", "--rm"}
 	if s.Interactive {
@@ -176,13 +210,17 @@ func (s RunSpec) RunArgs() []string {
 	} else if len(s.Cmd) > 0 {
 		argv = append(argv, "-lc", inner)
 	}
-	return argv
+	return argv, nil
 }
 
 // Run launches the container, wiring the caller's stdio through (so an
 // interactive shell or a streamed task run behaves normally).
 func (s RunSpec) Run(ctx context.Context) error {
-	cmd := exec.CommandContext(ctx, "docker", s.RunArgs()...)
+	args, err := s.RunArgs()
+	if err != nil {
+		return err
+	}
+	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	return cmd.Run()
 }

@@ -105,7 +105,11 @@ func VolumeName(env string) string    { return "oa-sbx-" + env + "-work" }
 
 // EnvFromContainer inverts ContainerName (for `sandbox ls`); "" if not ours.
 func EnvFromContainer(container string) string {
-	return strings.TrimPrefix(container, "oa-sbx-")
+	const prefix = "oa-sbx-"
+	if !strings.HasPrefix(container, prefix) {
+		return ""
+	}
+	return strings.TrimPrefix(container, prefix)
 }
 
 // SortEnvs returns env names in stable order (for deterministic listing).

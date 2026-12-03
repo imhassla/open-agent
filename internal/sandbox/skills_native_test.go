@@ -82,7 +82,10 @@ func TestNativeWholeAgentSkillDiscoveryUsesGuestFilesOnly(t *testing.T) {
 	t.Cleanup(func() { run("image", "rm", image) })
 	env := "skills-native-fixture"
 	t.Cleanup(func() { run("volume", "rm", VolumeName(env)) })
-	args := RunSpec{Env: env, Persist: true, Network: NetNone, Limits: DefaultLimits(), Cmd: []string{"cd /work/project && /probe -test.v -test.run '^TestNativeGuestSkillProbe$'"}}.RunArgs()
+	args, err := RunSpec{Env: env, Persist: true, Network: NetNone, Limits: DefaultLimits(), Cmd: []string{"cd /work/project && /probe -test.v -test.run '^TestNativeGuestSkillProbe$'"}}.RunArgs()
+	if err != nil {
+		t.Fatal(err)
+	}
 	// Use a static probe image with the production RunSpec isolation flags.
 	// No host paths are mounted; the named work volume starts with image files.
 	for i, arg := range args {
