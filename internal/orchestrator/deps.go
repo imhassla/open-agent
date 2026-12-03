@@ -69,14 +69,6 @@ func (d *Deps) singleFamily() bool {
 	return d.PinFamily
 }
 
-// freeExtras injected $0 ":free" catalog models into the ladder. Removed: field
-// experiments showed the free tier is too weak for real work (it wrote a
-// semantically-wrong test and misread subtle semantics), so the extra ladder
-// width and the cold-start failures it caused were not worth it. The ladder now
-// starts from the paid families' models (a :free slug can still be forced with
-// -m for throwaway/mechanical work). Kept as an empty map so callers are unchanged.
-var freeExtras = map[Role][]string{}
-
 // assumedTaskTokens scales a per-token LIST price into a per-task cost estimate
 // comparable with a bucket's observed AvgCost, for rungs that have never been
 // sampled. A rough constant is fine: it only orders unsampled rungs among
@@ -101,7 +93,7 @@ func (d *Deps) effectiveTaskCost(role Role, m string) float64 {
 }
 
 // candidateModelsForRole returns the distinct model slugs that can serve role —
-// every family's model for the role plus the free extras — sorted by EFFECTIVE
+// every family's model for the role — sorted by EFFECTIVE
 // per-task cost ASCENDING (observed AvgCost when warm, list-price estimate when
 // cold; free first either way). This is the cost ladder PickCostAware climbs:
 // the router defaults to the cheapest candidate and escalates only when the
@@ -115,9 +107,6 @@ func (d *Deps) candidateModelsForRole(role Role) []string {
 		}
 		seen[m] = true
 		out = append(out, m)
-	}
-	for _, m := range freeExtras[role] {
-		add(m)
 	}
 	for _, f := range Families() {
 		add(RoutesFor(f)[role].Model)

@@ -21,15 +21,6 @@ const (
 	IntentOrchestrate Intent = "orchestrate" // a multi-step goal → the planner + DAG
 )
 
-// IntentToRole maps the conversational (ask/code-edit) intents to a worker role.
-// Orchestrate has no single role — it drives the planner — so it is not mapped here.
-func IntentToRole(i Intent) Role {
-	if i == IntentCodeEdit {
-		return RoleCode
-	}
-	return RoleAsk
-}
-
 var (
 	// A leading WH/explain word → a question. (Auxiliary-led questions — "do you…",
 	// "is it…" — are caught by the trailing "?" instead; a bare leading "do"/"is" is

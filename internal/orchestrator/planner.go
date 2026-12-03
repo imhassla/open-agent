@@ -112,13 +112,6 @@ EXAMPLE — goal "Add a rate limiter to the HTTP client and a CLI flag to config
  {"id":"t2","goal":"Add a --rate CLI flag wiring the limiter, with a test","role":"code","deps":["t1"],"acceptance":"go build ./... && go test ./...","output_format":"flag parsing + wiring + test","boundaries":"reuse t1's limiter; no new deps"}]}
 Two tasks because t2 depends on t1's type — not because "code and tests" are separate (they are not).`
 
-// MakePlan asks the active family's planning model to decompose goal into a
-// validated DAG. On any failure it degrades gracefully to a single-task plan
-// (today's single-agent behavior).
-func MakePlan(ctx context.Context, d *Deps, goal string) (*Plan, error) {
-	return MakePlanWithRequest(ctx, d, goal, skills.Request{Instructions: goal})
-}
-
 func MakePlanWithRequest(ctx context.Context, d *Deps, goal string, request skills.Request) (*Plan, error) {
 	request, reference, err := preparePlanningRequest(goal, request, d.Emit)
 	if err != nil {

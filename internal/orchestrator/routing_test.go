@@ -302,7 +302,7 @@ func TestVerifierNoOpCleanTreeRejected(t *testing.T) {
 	chdirTo(t, dir) // clean tree (committed), no change made
 	emit := &captureEmitter{}
 	v := classRouted(dir, emit).Verify(context.Background(),
-		Task{ID: "t", Role: RoleCode, Goal: "implement Mul", Acceptance: wholeSuite, Class: ClassCodegen}, Artifact{Applied: false})
+		Task{ID: "t", Role: RoleCode, Goal: "implement Mul", Acceptance: wholeSuite, Class: ClassCodegen}, Artifact{})
 	if v.Pass || v.Gate != "no-op" {
 		t.Errorf("clean-tree no-op code task must be rejected as no-op, got %+v", v)
 	}
@@ -317,7 +317,7 @@ func TestVerifierNoOpRefactorAlsoRejected(t *testing.T) {
 	dir := seedGoRepoAt(t, greenSeed())
 	chdirTo(t, dir)
 	v := classRouted(dir, nil).Verify(context.Background(),
-		Task{ID: "t", Role: RoleCode, Goal: "refactor Add", Acceptance: wholeSuite, Class: ClassRefactor}, Artifact{Applied: false})
+		Task{ID: "t", Role: RoleCode, Goal: "refactor Add", Acceptance: wholeSuite, Class: ClassRefactor}, Artifact{})
 	if v.Pass || v.Gate != "no-op" {
 		t.Errorf("a refactor-classed no-op must still be caught (guard precedes routing), got %+v", v)
 	}
@@ -330,7 +330,7 @@ func TestVerifierCleanTreeNoOpEvenIfApplied(t *testing.T) {
 	dir := seedGoRepoAt(t, greenSeed())
 	chdirTo(t, dir)
 	v := classRouted(dir, nil).Verify(context.Background(),
-		Task{ID: "t", Role: RoleCode, Goal: "implement Mul", Acceptance: wholeSuite, Class: ClassCodegen}, Artifact{Applied: true})
+		Task{ID: "t", Role: RoleCode, Goal: "implement Mul", Acceptance: wholeSuite, Class: ClassCodegen}, Artifact{})
 	if v.Pass || v.Gate != "no-op" {
 		t.Errorf("a clean tree must be caught as no-op regardless of Applied, got %+v", v)
 	}
@@ -343,7 +343,7 @@ func TestVerifierDirtyTreeNotNoOp(t *testing.T) {
 	chdirTo(t, dir)
 	writeRepoFile(t, dir, "scratch.txt", "dirty") // uncommitted → tree dirty
 	v := classRouted(dir, nil).Verify(context.Background(),
-		Task{ID: "t", Role: RoleCode, Goal: "implement Mul", Acceptance: wholeSuite, Class: ClassCodegen}, Artifact{Applied: false})
+		Task{ID: "t", Role: RoleCode, Goal: "implement Mul", Acceptance: wholeSuite, Class: ClassCodegen}, Artifact{})
 	if v.Gate == "no-op" {
 		t.Errorf("a dirty tree must make the no-op guard inert, got %+v", v)
 	}
@@ -354,7 +354,7 @@ func TestVerifierNoOpExemptNonCode(t *testing.T) {
 	dir := seedGoRepoAt(t, greenSeed())
 	chdirTo(t, dir)
 	v := classRouted(dir, nil).Verify(context.Background(),
-		Task{ID: "t", Role: RoleAsk, Goal: "investigate", Acceptance: "true", Class: ClassSynthesis}, Artifact{Applied: false})
+		Task{ID: "t", Role: RoleAsk, Goal: "investigate", Acceptance: "true", Class: ClassSynthesis}, Artifact{})
 	if v.Gate == "no-op" {
 		t.Errorf("non-code role must be exempt from the no-op guard, got %+v", v)
 	}
@@ -365,7 +365,7 @@ func TestVerifierNoOpUnknownRepoNoFire(t *testing.T) {
 	dir := t.TempDir() // NOT a git repo
 	chdirTo(t, dir)
 	v := classRouted(dir, nil).Verify(context.Background(),
-		Task{ID: "t", Role: RoleCode, Goal: "implement Mul", Acceptance: "true", Class: ClassCodegen}, Artifact{Applied: false})
+		Task{ID: "t", Role: RoleCode, Goal: "implement Mul", Acceptance: "true", Class: ClassCodegen}, Artifact{})
 	if v.Gate == "no-op" {
 		t.Errorf("non-git context must make the no-op guard inert, got %+v", v)
 	}

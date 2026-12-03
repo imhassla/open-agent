@@ -128,7 +128,6 @@ func DefaultRunner(ctx context.Context, d *Deps, t Task, inputs map[string]Artif
 		Summary:         boundedSummary(res.Answer),
 		Tokens:          ag.TotalTokens,
 		Cost:            ag.TotalCost,
-		Applied:         res.Applied, // worker-local "wrote a change" signal (telemetry/inspection; the verifier backstop gates on treeClean, NOT this)
 	}, nil
 }
 

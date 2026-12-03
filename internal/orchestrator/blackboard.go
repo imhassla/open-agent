@@ -4,8 +4,6 @@ import (
 	"encoding/json"
 	"os"
 	"sync"
-
-	"github.com/imhassla/open-agent/internal/agent"
 )
 
 // Artifact is a task's result on the run-scoped Blackboard. Content is the full
@@ -21,16 +19,10 @@ type Artifact struct {
 	Summary         string  `json:"summary,omitempty"`
 	Tokens          int     `json:"tokens"`
 	Cost            float64 `json:"cost"`
-	// Applied is the worker's "I wrote a file change" signal (RequireApply code tasks),
-	// recorded for telemetry/checkpoint inspection — the verifier's no-op backstop gates
-	// on treeClean, NOT this field (nothing reads it in production). omitempty + tolerant
-	// decode → resumed old checkpoints simply get false (harmless: done tasks aren't re-gated).
-	Applied bool `json:"applied,omitempty"`
 }
 
 // Blackboard is the concurrency-safe, run-scoped shared state through which
 // parallel subagents publish results and read their dependencies' outputs.
-// It also satisfies agent.ArtifactStore for oversized-tool-output offload.
 type Blackboard struct {
 	mu   sync.RWMutex
 	vals map[string]Artifact
@@ -80,22 +72,6 @@ func (b *Blackboard) Snapshot() map[string]Artifact {
 	return out
 }
 
-// Put / Get implement agent.ArtifactStore (tool-output offload).
-func (b *Blackboard) Put(key, content string) string {
-	b.mu.Lock()
-	b.vals[key] = Artifact{TaskID: key, Content: content}
-	b.mu.Unlock()
-	b.checkpoint()
-	return "artifact:" + key
-}
-
-func (b *Blackboard) Get(key string) (string, bool) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	a, ok := b.vals[key]
-	return a.Content, ok
-}
-
 func (b *Blackboard) checkpoint() {
 	if b.path == "" {
 		return
@@ -111,5 +87,3 @@ func (b *Blackboard) checkpoint() {
 		os.Rename(tmp, b.path)
 	}
 }
-
-var _ agent.ArtifactStore = (*Blackboard)(nil)
