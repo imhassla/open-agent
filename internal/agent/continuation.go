@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/imhassla/open-agent/internal/llm"
 )
@@ -10,6 +11,40 @@ import (
 // transcript, so the model picks up where it stopped instead of re-surveying.
 const ContinuationNote = "(Continuing the previous turn, which was cut short. Your earlier tool calls and their results are above — " +
 	"do not re-read files you already have unless you changed them since; pick up from the last unfinished step.)\n\n"
+
+// ContinuationNoteFor is the resume prefix for a transcript cut short for
+// reason — a Result.StopReason, or "error: …" for a turn that failed. Only a
+// budget stop (steps, cost, length) means "pick up where you stopped": after a
+// Ctrl-C the user's next message decides what happens (it is often a
+// correction), and after a loop-guard stop resuming the last step is exactly
+// the loop. Telling the model to continue in those cases kept it re-entering
+// the work the user had just interrupted, turn after turn.
+func ContinuationNoteFor(reason string) string {
+	switch {
+	case reason == "interrupted":
+		return "(The user interrupted your previous turn (Ctrl-C) before it finished. Its tool calls and results are above — " +
+			"use them instead of re-reading files you already have. Act on the user's message below: it may continue, change " +
+			"or cancel that work, so resume the earlier work only if the message asks for it, and never re-run a command marked " +
+			"[interrupted] unchanged unless asked.)\n\n"
+	case strings.HasPrefix(reason, "stuck"):
+		return "(Your previous turn was stopped by the loop guard — " + reason + ". Its tool calls and results are above. " +
+			"Do NOT repeat that action: re-read the files involved to see their CURRENT content, then take a different approach.)\n\n"
+	case strings.HasPrefix(reason, "error"):
+		return "(Your previous turn failed (" + reason + "). Its tool calls and results are above; files you edited may have " +
+			"changed since you read them, so re-read a file before editing it again.)\n\n"
+	}
+	return ContinuationNote
+}
+
+// interruptedToolNote is appended to the result of a tool call that was
+// running when the turn was canceled.
+const interruptedToolNote = "[interrupted: the user stopped the turn (Ctrl-C) while this call was running — it may not have finished]"
+
+// guardRecoveryNote is the one recovery round GuardRecovery grants.
+func guardRecoveryNote(reason string) string {
+	return "(loop guard: " + reason + ". Stop repeating it. Re-read the files involved to see their CURRENT content and take a " +
+		"different approach. If something outside your control blocks you, call final_answer and say what blocks you.)"
+}
 
 // MaxCarryBytes bounds a carried-over transcript (see Transcript). Past this a
 // continuation falls back to the folded dialog: re-sending a huge transcript

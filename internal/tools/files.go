@@ -330,15 +330,19 @@ func ReadFileLines(path string, start, end int) (string, error) {
 // editPlan validates an edit and computes (before, after) WITHOUT writing — the
 // single source of truth for both EditFile (write) and EditFilePreview (diff gate),
 // so the four error conditions and the replacement semantics can never drift.
-func editPlan(path, oldStr, newStr string, replaceAll bool) (before, after string, n int, err error) {
+//
+// A search with no exact occurrence goes through looseReplace: a safe
+// normalization (read_file's line-number gutter, trailing whitespace) is
+// applied and reported in note; otherwise the error carries a hint.
+func editPlan(path, oldStr, newStr string, replaceAll bool) (before, after string, n int, note string, err error) {
 	if err := ConfineWrite(path); err != nil {
-		return "", "", 0, err
+		return "", "", 0, "", err
 	}
 	if oldStr == "" {
-		return "", "", 0, fmt.Errorf("old_string must not be empty")
+		return "", "", 0, "", fmt.Errorf("old_string must not be empty")
 	}
 	if oldStr == newStr {
-		return "", "", 0, fmt.Errorf("old_string and new_string are identical")
+		return "", "", 0, "", fmt.Errorf("old_string and new_string are identical")
 	}
 	data, rerr := os.ReadFile(path)
 	if rerr != nil {
@@ -346,34 +350,41 @@ func editPlan(path, oldStr, newStr string, replaceAll bool) (before, after strin
 		// one named — an edit must stay exactly where the model pointed it.
 		if os.IsNotExist(rerr) {
 			if hint := notFoundHint(path, resolveNear(path)); hint != "" {
-				return "", "", 0, fmt.Errorf("%s (pass the correct path explicitly)", hint)
+				return "", "", 0, "", fmt.Errorf("%s (pass the correct path explicitly)", hint)
 			}
 		}
-		return "", "", 0, rerr
+		return "", "", 0, "", rerr
 	}
 	before = string(data)
 	n = strings.Count(before, oldStr)
 	switch {
 	case n == 0:
-		return "", "", 0, fmt.Errorf("old_string not found in %s", path)
+		out, how, ok, hint := looseReplace(before, oldStr, newStr)
+		if !ok {
+			return "", "", 0, "", missError("old_string", path, hint)
+		}
+		return before, out, 1, how, nil
 	case n > 1 && !replaceAll:
-		return "", "", 0, fmt.Errorf("old_string occurs %d times in %s; add surrounding context to make it unique, or set replace_all=true", n, path)
+		return "", "", 0, "", fmt.Errorf("old_string occurs %d times in %s; add surrounding context to make it unique, or set replace_all=true", n, path)
 	}
 	if replaceAll {
 		after = strings.ReplaceAll(before, oldStr, newStr)
 	} else {
 		after = strings.Replace(before, oldStr, newStr, 1)
 	}
-	return before, after, n, nil
+	return before, after, n, "", nil
 }
 
 func EditFile(path, oldStr, newStr string, replaceAll bool) (string, error) {
-	_, after, n, err := editPlan(path, oldStr, newStr, replaceAll)
+	_, after, n, note, err := editPlan(path, oldStr, newStr, replaceAll)
 	if err != nil {
 		return "", err
 	}
 	if err := os.WriteFile(path, []byte(after), 0o644); err != nil {
 		return "", err
+	}
+	if note != "" {
+		return fmt.Sprintf("edited %s (%d replacement(s); %s)", path, n, note), nil
 	}
 	return fmt.Sprintf("edited %s (%d replacement(s))", path, n), nil
 }
@@ -382,7 +393,7 @@ func EditFile(path, oldStr, newStr string, replaceAll bool) (string, error) {
 // EditFile but writes nothing — the diff-preview gate uses it to show, then faithfully
 // apply (via EditFile) the identical change.
 func EditFilePreview(path, oldStr, newStr string, replaceAll bool) (before, after string, err error) {
-	before, after, _, err = editPlan(path, oldStr, newStr, replaceAll)
+	before, after, _, _, err = editPlan(path, oldStr, newStr, replaceAll)
 	return before, after, err
 }
 

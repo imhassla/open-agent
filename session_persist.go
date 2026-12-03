@@ -28,13 +28,15 @@ type sessionState struct {
 	// --continue after a restart still resumes it without re-reading files.
 	Carry     []llm.Message `json:"carry,omitempty"`
 	CarryRole string        `json:"carry_role,omitempty"`
+	// CarryReason is why that turn stopped (see agent.ContinuationNoteFor).
+	CarryReason string `json:"carry_reason,omitempty"`
 }
 
 // saveSession atomically writes the session transcript. Best-effort: a persist
 // failure must never break the live session, so the error is returned for the
 // caller to ignore (or log) rather than surfaced to the user mid-turn.
 func saveSession(s *session) error {
-	st := sessionState{History: s.history, Tokens: s.tokens, Cost: s.cost, Carry: s.carry, CarryRole: string(s.carryRole)}
+	st := sessionState{History: s.history, Tokens: s.tokens, Cost: s.cost, Carry: s.carry, CarryRole: string(s.carryRole), CarryReason: s.carryReason}
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err

@@ -1,0 +1,191 @@
+package tools
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+)
+
+// Recovery for an edit whose search text has no exact occurrence. Cheap workers
+// miss for a handful of mechanical reasons — read_file's "    12\t" line-number
+// gutter copied into old_string, trailing whitespace, tabs re-typed as spaces —
+// and each miss used to cost a blind retry (often several, ending in the
+// stuck-guard abort). Two tiers:
+//
+//   - safe normalizations are APPLIED: a stripped line-number gutter, and a
+//     line-for-line match that differs only in trailing whitespace. The model's
+//     intent is unambiguous and the replacement text needs no rewriting.
+//   - an indentation-only match is NOT applied (re-indenting the replacement is
+//     a guess that can break Python/YAML); instead the error quotes the file's
+//     exact lines so the next attempt can copy them verbatim.
+
+var gutterRe = regexp.MustCompile(`^ *\d+\t`)
+
+// stripGutter removes read_file's line-number gutter when EVERY non-blank line
+// of s carries one; otherwise s is returned unchanged (ok=false).
+func stripGutter(s string) (string, bool) {
+	lines := strings.Split(s, "\n")
+	seen := false
+	for _, l := range lines {
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
+		if !gutterRe.MatchString(l) {
+			return s, false
+		}
+		seen = true
+	}
+	if !seen {
+		return s, false
+	}
+	for i, l := range lines {
+		lines[i] = gutterRe.ReplaceAllString(l, "")
+	}
+	return strings.Join(lines, "\n"), true
+}
+
+// lineMatch finds whole-line windows of content equal to old's lines under
+// norm. It returns the byte span [start,end) of each window (the last line's
+// line ending excluded).
+func lineMatch(content string, oldLines []string, norm func(string) string) [][2]int {
+	file := strings.SplitAfter(content, "\n")
+	offs := make([]int, len(file)+1)
+	for i, l := range file {
+		offs[i+1] = offs[i] + len(l)
+	}
+	want := make([]string, len(oldLines))
+	for i, l := range oldLines {
+		want[i] = norm(l)
+	}
+	var hits [][2]int
+	for i := 0; i+len(want) <= len(file); i++ {
+		ok := true
+		for j, w := range want {
+			if norm(strings.TrimSuffix(file[i+j], "\n")) != w {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			end := offs[i+len(want)]
+			if last := file[i+len(want)-1]; strings.HasSuffix(last, "\r\n") {
+				end -= 2
+			} else if strings.HasSuffix(last, "\n") {
+				end--
+			}
+			hits = append(hits, [2]int{offs[i], end})
+		}
+	}
+	return hits
+}
+
+func trimRightWS(s string) string { return strings.TrimRight(s, " \t\r") }
+
+// splitBody drops one trailing newline shared by old and repl, so a line-span
+// replacement (which excludes the last line's newline) keeps the file's.
+func splitBody(old, repl string) (oldBody, replBody string) {
+	if strings.HasSuffix(old, "\n") && strings.HasSuffix(repl, "\n") {
+		return strings.TrimSuffix(old, "\n"), strings.TrimSuffix(repl, "\n")
+	}
+	return strings.TrimSuffix(old, "\n"), repl
+}
+
+// looseReplace retries a search that has no exact occurrence in content. When
+// one safe normalization yields exactly one occurrence it returns the edited
+// content and a short note on what was tolerated. Otherwise it returns
+// ok=false and a hint for the error message ("" when it has none).
+func looseReplace(content, old, repl string) (out, note string, ok bool, hint string) {
+	if o, stripped := stripGutter(old); stripped {
+		r, _ := stripGutter(repl)
+		if n := strings.Count(content, o); n == 1 {
+			return strings.Replace(content, o, r, 1), "ignored the line-number prefixes copied from read_file", true, ""
+		}
+		old, repl = o, r
+	}
+	oldBody, replBody := splitBody(old, repl)
+	oldLines := strings.Split(oldBody, "\n")
+	if strings.TrimSpace(oldBody) == "" {
+		return "", "", false, ""
+	}
+	switch hits := lineMatch(content, oldLines, trimRightWS); len(hits) {
+	case 1:
+		h := hits[0]
+		if strings.Contains(content[h[0]:h[1]], "\r\n") && !strings.Contains(replBody, "\r\n") {
+			replBody = strings.ReplaceAll(replBody, "\n", "\r\n") // keep a CRLF file CRLF
+		}
+		return content[:h[0]] + replBody + content[h[1]:], "matched ignoring trailing whitespace", true, ""
+	case 0:
+	default:
+		return "", "", false, fmt.Sprintf("ignoring whitespace it matches %d places — add surrounding lines to make it unique", len(hits))
+	}
+	hits := lineMatch(content, oldLines, strings.TrimSpace)
+	if len(hits) == 1 {
+		h := hits[0]
+		line := strings.Count(content[:h[0]], "\n") + 1
+		exact := content[h[0]:h[1]]
+		if len(exact) > 2000 {
+			exact = exact[:2000] + "\n…"
+		}
+		return "", "", false, fmt.Sprintf("the same lines exist at line %d with DIFFERENT indentation — copy them exactly as they are in the file:\n%s", line, exact)
+	}
+	if len(hits) > 1 {
+		return "", "", false, fmt.Sprintf("ignoring indentation it matches %d places — add surrounding lines to make it unique", len(hits))
+	}
+	return "", "", false, closestLineHint(content, oldLines)
+}
+
+// closestLineHint points at the file line most similar to the search's first
+// non-blank line (word overlap), so a stale or misremembered search gets a
+// concrete anchor instead of a bare "not found".
+func closestLineHint(content string, oldLines []string) string {
+	first := ""
+	for _, l := range oldLines {
+		if strings.TrimSpace(l) != "" {
+			first = strings.TrimSpace(l)
+			break
+		}
+	}
+	want := strings.Fields(first)
+	if len(want) == 0 {
+		return ""
+	}
+	set := make(map[string]bool, len(want))
+	for _, w := range want {
+		set[w] = true
+	}
+	best, bestLine, bestText := 0.0, 0, ""
+	for i, l := range strings.Split(content, "\n") {
+		got := strings.Fields(l)
+		if len(got) == 0 {
+			continue
+		}
+		common := 0
+		for _, w := range got {
+			if set[w] {
+				common++
+			}
+		}
+		score := float64(common) / float64(max(len(got), len(want)))
+		if score > best {
+			best, bestLine, bestText = score, i+1, strings.TrimSpace(l)
+		}
+	}
+	if best < 0.5 {
+		return ""
+	}
+	if len(bestText) > 200 {
+		bestText = bestText[:200] + "…"
+	}
+	return fmt.Sprintf("closest line is %d: %s", bestLine, bestText)
+}
+
+// missError formats a not-found edit error. The "not found in" wording is what
+// the fault profile (telemetry/faults.go) classifies edit misses by.
+func missError(prefix, path, hint string) error {
+	msg := prefix + " not found in " + path +
+		" — the file may have changed since you read it: read_file it again and copy the text exactly, including indentation"
+	if hint != "" {
+		msg += "; " + hint
+	}
+	return fmt.Errorf("%s", msg)
+}

@@ -68,7 +68,12 @@ func planPatch(edits []PatchEdit) (order []string, before, after map[string]stri
 		}
 		switch n := strings.Count(cur, e.Search); {
 		case n == 0:
-			return nil, nil, nil, fmt.Errorf("edit %d: search text not found in %s (nothing was written — copy the text verbatim from the file)", i+1, e.Path)
+			out, _, ok, hint := looseReplace(cur, e.Search, e.Replace)
+			if !ok {
+				return nil, nil, nil, fmt.Errorf("edit %d: %w (nothing was written)", i+1, missError("search text", e.Path, hint))
+			}
+			after[e.Path] = out
+			continue
 		case n > 1:
 			return nil, nil, nil, fmt.Errorf("edit %d: search text occurs %d times in %s; add surrounding context to make it unique (nothing was written)", i+1, n, e.Path)
 		}

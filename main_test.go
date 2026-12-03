@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"io"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/imhassla/open-agent/internal/orchestrator"
 )
@@ -16,6 +18,21 @@ func linesFrom(texts ...string) <-chan inputLine {
 		ch <- inputLine{text: t}
 	}
 	close(ch)
+	return ch
+}
+
+// answersLater mimics a person answering a prompt: the lines arrive only
+// after the prompt is shown (anything already queued when it appears is
+// type-ahead, which holdTypeahead keeps for the prompt loop instead).
+func answersLater(texts ...string) <-chan inputLine {
+	ch := make(chan inputLine)
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		for _, t := range texts {
+			ch <- inputLine{text: t}
+		}
+		close(ch)
+	}()
 	return ch
 }
 
@@ -194,7 +211,7 @@ func TestEditApproverGating(t *testing.T) {
 // AND flips the session out of manual (hands-off for the rest of the session).
 func TestEditApproverDecisions(t *testing.T) {
 	t.Run("reject", func(t *testing.T) {
-		s := &session{manual: true, lines: linesFrom("r\n")}
+		s := &session{manual: true, lines: answersLater("r\n")}
 		if s.editApprover(context.Background(), orchestrator.RoleCode)("f.go", "--- diff ---") {
 			t.Fatal("reject should return false")
 		}
@@ -203,7 +220,7 @@ func TestEditApproverDecisions(t *testing.T) {
 		}
 	})
 	t.Run("apply", func(t *testing.T) {
-		s := &session{manual: true, lines: linesFrom("a\n")}
+		s := &session{manual: true, lines: answersLater("a\n")}
 		if !s.editApprover(context.Background(), orchestrator.RoleCode)("f.go", "--- diff ---") {
 			t.Fatal("apply should return true")
 		}
@@ -213,7 +230,7 @@ func TestEditApproverDecisions(t *testing.T) {
 	})
 	t.Run("all-then-hands-off", func(t *testing.T) {
 		// One "all", then a "reject" line that must be IGNORED (autoAll short-circuits).
-		s := &session{manual: true, lines: linesFrom("l\n", "r\n")}
+		s := &session{manual: true, lines: answersLater("l\n", "r\n")}
 		approve := s.editApprover(context.Background(), orchestrator.RoleCode)
 		if !approve("a.go", "d1") {
 			t.Fatal("all should approve the first edit")
@@ -225,6 +242,23 @@ func TestEditApproverDecisions(t *testing.T) {
 			t.Fatal("after all, subsequent edits auto-approve without reading input")
 		}
 	})
+	t.Run("typeahead-is-not-an-answer", func(t *testing.T) {
+		// A line typed while the agent worked (already queued when the prompt
+		// appears) must not reject the edit — it is kept for the prompt loop.
+		ch := make(chan inputLine, 2)
+		ch <- inputLine{text: "also add tests\n"}
+		s := &session{manual: true, lines: ch}
+		go func() { time.Sleep(100 * time.Millisecond); ch <- inputLine{text: "a\n"} }()
+		if !s.editApprover(context.Background(), orchestrator.RoleCode)("f.go", "--- diff ---") {
+			t.Fatal("the typed-ahead line must not answer the prompt")
+		}
+		if len(s.pending) != 1 || s.pending[0].text != "also add tests\n" {
+			t.Fatalf("type-ahead must be kept for the prompt loop, got %+v", s.pending)
+		}
+		if in, _ := s.nextLine(); in.text != "also add tests\n" {
+			t.Fatalf("prompt loop must run the kept line first, got %q", in.text)
+		}
+	})
 	t.Run("ctx-cancel-rejects", func(t *testing.T) {
 		// M1: Ctrl-C mid-prompt must reject (not apply) and not hang.
 		ctx, cancel := context.WithCancel(context.Background())
@@ -234,4 +268,26 @@ func TestEditApproverDecisions(t *testing.T) {
 			t.Fatal("a canceled turn must reject the edit (Ctrl-C must never apply)")
 		}
 	})
+}
+
+func TestCoalescePasteMergesBurstButNotTyping(t *testing.T) {
+	raw := make(chan inputLine, 8)
+	out := coalescePaste(raw, 20*time.Millisecond)
+	raw <- inputLine{text: "fix this:\n"}
+	raw <- inputLine{text: "panic: boom\n"}
+	raw <- inputLine{text: "main.go:12\n"}
+	if in := <-out; in.text != "fix this:\npanic: boom\nmain.go:12\n" || in.pasted != 3 {
+		t.Fatalf("a burst must arrive as one input, got %q (%d)", in.text, in.pasted)
+	}
+	raw <- inputLine{text: "next\n"}
+	if in := <-out; in.text != "next\n" || in.pasted != 1 {
+		t.Fatalf("a typed line stays its own input, got %q", in.text)
+	}
+	raw <- inputLine{text: "tail", err: io.EOF}
+	if in := <-out; in.text != "tail" || in.err == nil {
+		t.Fatalf("EOF must pass through, got %+v", in)
+	}
+	if _, ok := <-out; ok {
+		t.Fatal("output must close after EOF")
+	}
 }

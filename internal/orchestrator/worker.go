@@ -42,6 +42,9 @@ type Options struct {
 	// batch and a summary without re-pasted output — for a person watching the
 	// interactive terminal UI only.
 	ProgressNotes bool
+	// GuardRecovery grants a tripped loop guard one recovery round before the
+	// turn ends (agent.Agent.GuardRecovery) — for runs a person watches.
+	GuardRecovery bool
 
 	// ApproveEdit gates each write_file/edit_file through a diff-preview approval (P2).
 	// Set ONLY by the interactive session in manual mode (single-threaded console).
@@ -258,6 +261,7 @@ func BuildWorker(role Role, d *Deps, o Options) (*agent.Agent, error) {
 		// leave it false so read-only/conversational turns are never nudged. Gated on
 		// RoleCode too, so a non-code role (which lacks write tools) is never trapped.
 		RequireApply:    o.RequireApply && role == RoleCode,
+		GuardRecovery:   o.GuardRecovery,
 		Model:           model,
 		CompactModel:    compactModel,
 		System:          system,

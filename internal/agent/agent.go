@@ -47,6 +47,13 @@ type Agent struct {
 	// role, so prose-answering ask/synthesizer tasks are untouched.
 	RequireApply bool
 
+	// GuardRecovery gives a tripped loop guard ONE recovery round per Send: the
+	// model is told which loop it is in and the guard state is reset, and only a
+	// second trip ends the turn. Set for runs a person watches (session turns,
+	// non-JSON one-shots), where an abort means "the work just stopped"; scripted
+	// and DAG workers keep the immediate abort, whose caller retries another model.
+	GuardRecovery bool
+
 	TotalCost         float64
 	TotalTokens       int
 	TotalCachedTokens int      // prompt tokens served from the provider cache (cost visibility)
@@ -73,6 +80,7 @@ type Agent struct {
 	todos               []todoItem // in-task plan (todo_write); surfaced as "remaining plan" on a partial run
 	emptyNudges         int        // empty-answer re-prompts issued this Send (bounded to 1)
 	poisonNudges        int        // poisoned-tool-call recoveries this Send (bounded to 1)
+	guardRecoveries     int        // GuardRecovery rounds used this Send (bounded to 1)
 	lengthRetries       int        // max_tokens-truncation retries this Send (bounded by maxLengthRetries)
 	editsApplied        int        // successful mutating tool calls this Send (envelope observability)
 
@@ -268,6 +276,7 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 	a.applyNudges = 0
 	a.emptyNudges = 0
 	a.poisonNudges = 0
+	a.guardRecoveries = 0
 	a.lengthRetries = 0
 	a.editsApplied = 0
 	a.StepsTaken = 0
@@ -503,6 +512,15 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 		abort := a.abortReason
 		a.repeatMu.Unlock()
 		if abort != "" {
+			if a.GuardRecovery && a.guardRecoveries < 1 {
+				a.guardRecoveries++
+				a.repeatMu.Lock()
+				a.abortReason, a.repeats, a.stuck, a.noopEdits = "", nil, nil, 0
+				a.repeatMu.Unlock()
+				a.emit(event.Event{Kind: "task", TaskID: a.Label, Model: a.Model, Text: "loop guard: " + abort + " — asking the model to change approach"})
+				a.msgs = append(a.msgs, llm.Message{Role: "user", Content: guardRecoveryNote(abort)})
+				continue
+			}
 			a.emit(event.Event{Kind: "task", TaskID: a.Label, Model: a.Model, Text: "aborting: " + abort})
 			return a.partial(abort, step), nil
 		}
@@ -513,6 +531,12 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 // salvaging the best available text so work is never silently discarded.
 func (a *Agent) partial(reason string, steps int) *Result {
 	ans, fromAssistant := a.bestPartialAnswer()
+	if reason == "interrupted" && !fromAssistant {
+		// The person who pressed Ctrl-C watched the last tool run; echoing its
+		// output (a whole file, a test log) back as the "answer" is noise — and
+		// it would be folded into the session transcript as one.
+		ans = "(interrupted before a final answer)"
+	}
 	// Surface what's left of the in-task plan so an interrupted/budget-exhausted
 	// run tells the operator (and the next --continue turn) what remains. This is
 	// appended text, so it is NOT the streamed content — reprint is fine.
@@ -689,6 +713,11 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) llm.Message {
 	snaps := a.snapshotEditTargets(tc)
 	var run toolRun
 	msg := a.dispatchCall(ctx, tc, &run)
+	if errors.Is(ctx.Err(), context.Canceled) {
+		// Without this a command killed by Ctrl-C reads like any failure, and a
+		// continued turn re-runs it — straight back into what the user stopped.
+		msg.Content += "\n" + interruptedToolNote
+	}
 	det := &event.ToolDetail{CallID: tc.ID, Name: tc.Function.Name, Output: capDetail(run.output, maxDetailOutput),
 		Err: run.err, DurMS: time.Since(start).Milliseconds()}
 	if strings.HasPrefix(run.output, "exit error:") && tc.Function.Name == "bash" {

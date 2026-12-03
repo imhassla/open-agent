@@ -405,6 +405,7 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 		// tasks — a prose 'success' with zero edits was observed in the field.
 		RequireApply:  role == orchestrator.RoleCode,
 		ProgressNotes: pres.Interactive(),
+		GuardRecovery: pres != nil, // a person watches; --json callers retry another model instead
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -416,7 +417,7 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 	prompt := task
 	if carry != nil {
 		ag.LoadHistory(carry.Messages)
-		prompt = agent.ContinuationNote + task
+		prompt = agent.ContinuationNoteFor(carry.Reason) + task
 		fmt.Fprintf(os.Stderr, "resuming run %s (%d messages of context)\n", opts.resume, len(carry.Messages))
 	}
 	if pres != nil {
@@ -427,7 +428,13 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 	// transcript so `--resume <run-id>` continues it instead of restarting.
 	resumable := false
 	if runErr != nil || (res != nil && res.Stopped) {
-		resumable = saveOneShotTranscript(runDir, role, goal, ag) == nil
+		reason := ""
+		if runErr != nil {
+			reason = "error: " + truncate(runErr.Error(), 160)
+		} else {
+			reason = res.StopReason
+		}
+		resumable = saveOneShotTranscript(runDir, role, goal, reason, ag) == nil
 	}
 	// An empty answer is a failure, not a success with nothing in it (mirrors the
 	// do-path's empty-terminal-artifact rule) — recorded as such so the #17 router

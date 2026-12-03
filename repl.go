@@ -3,16 +3,20 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/imhassla/open-agent/internal/agent"
+	"github.com/imhassla/open-agent/internal/event"
 	"github.com/imhassla/open-agent/internal/llm"
 	"github.com/imhassla/open-agent/internal/orchestrator"
 	"github.com/imhassla/open-agent/internal/skills"
@@ -39,17 +43,30 @@ type session struct {
 	// it was cut short (step/cost cap, error, Ctrl-C); the next turn of the same
 	// role continues from it instead of from the folded dialog, so it does not
 	// re-read every file. Any other turn, /reset or /rewind drops it.
-	carry     []llm.Message
-	carryRole orchestrator.Role
-	pin       orchestrator.Role // "" = auto-classify each turn; else force this role
-	manual    bool              // manual-first plan-approval gate (orchestrate turns)
-	model     string            // model override ("" = #17 router / family default)
-	tokens    int
-	cost      float64
-	lastRun   string
+	carry       []llm.Message
+	carryRole   orchestrator.Role
+	carryReason string            // why the carried turn stopped (agent.ContinuationNoteFor)
+	pin         orchestrator.Role // "" = auto-classify each turn; else force this role
+	manual      bool              // manual-first plan-approval gate (orchestrate turns)
+	model       string            // model override ("" = #17 router / family default)
+	tokens      int
+	cost        float64
+	lastRun     string
 
 	cpStore     *checkpointStore // shadow-git working-tree snapshots (nil until runSession inits it)
 	checkpoints []checkpoint     // per-turn snapshots, for /rewind
+
+	// pending holds lines typed while a turn was running that an approval
+	// prompt drained (holdTypeahead): they are the user's next requests, not
+	// answers to a prompt they had not seen yet. The prompt loop runs them first.
+	pending []inputLine
+
+	intMu      sync.Mutex
+	cancelTurn context.CancelFunc // the running turn's cancel (nil when idle)
+	canceledAt time.Time          // when Ctrl-C canceled the running turn
+	idleIntAt  time.Time          // last Ctrl-C at the idle prompt
+
+	traceID string // run id of this session's events.jsonl trace
 }
 
 // dim wraps s with the ANSI dim sequence only when color is enabled (interactive
@@ -64,8 +81,97 @@ func (s *session) dim(text string) string {
 // inputLine is one line read by the stdin pump (ReadString keeps the trailing "\n";
 // callers TrimSpace). err is set (and the channel then closed) on EOF/read error.
 type inputLine struct {
-	text string
-	err  error
+	text   string
+	err    error
+	pasted int // lines merged into this input (coalescePaste); 0/1 = typed
+}
+
+// holdTypeahead moves lines the user typed while the turn was running out of
+// the input pump before a prompt reads its answer. Without it the first such
+// line ("and add tests too") became the answer to the next "apply this
+// edit?" prompt — anything but "a"/Enter REJECTS — so typing ahead silently
+// rejected the agent's edits and stopped the work, and the line was lost.
+func (s *session) holdTypeahead() {
+	for {
+		select {
+		case in, ok := <-s.lines:
+			if !ok {
+				return
+			}
+			s.pending = append(s.pending, in)
+			if in.err != nil {
+				return
+			}
+			if t := strings.TrimSpace(in.text); t != "" {
+				fmt.Fprintf(os.Stderr, "%s\n", s.dim("(kept for after this turn: "+truncate(t, 60)+")"))
+			}
+		case <-time.After(30 * time.Millisecond):
+			return
+		}
+	}
+}
+
+// nextLine is the prompt loop's read: held type-ahead first, then the pump.
+func (s *session) nextLine() (inputLine, bool) {
+	if len(s.pending) > 0 {
+		in := s.pending[0]
+		s.pending = s.pending[1:]
+		if in.err == nil {
+			fmt.Fprintln(os.Stderr, strings.TrimSpace(in.text))
+		}
+		return in, true
+	}
+	in, ok := <-s.lines
+	return in, ok
+}
+
+// turnContext returns the context for one turn, canceled by Ctrl-C (see
+// handleInterrupts), and the func that ends the turn.
+func (s *session) turnContext() (context.Context, func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	s.intMu.Lock()
+	s.cancelTurn, s.canceledAt = cancel, time.Time{}
+	s.intMu.Unlock()
+	return ctx, func() {
+		s.intMu.Lock()
+		s.cancelTurn = nil
+		s.intMu.Unlock()
+		cancel()
+	}
+}
+
+// handleInterrupts owns SIGINT for the whole session. During a turn Ctrl-C
+// cancels it; if the turn is still running 3s after that (a tool that ignores
+// cancellation), another Ctrl-C quits. At the idle prompt the first Ctrl-C
+// only explains how to quit and a second within 2s quits — before, a Ctrl-C
+// that landed just after the turn it was meant for had already ended (users
+// press it repeatedly) killed the whole session.
+func (s *session) handleInterrupts() {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, os.Interrupt)
+	go func() {
+		for range ch {
+			now := time.Now()
+			s.intMu.Lock()
+			switch {
+			case s.cancelTurn != nil && s.canceledAt.IsZero():
+				s.canceledAt = now
+				s.cancelTurn()
+			case s.cancelTurn != nil && now.Sub(s.canceledAt) > 3*time.Second:
+				fmt.Fprintln(os.Stderr, "\n(the turn did not stop — quitting)")
+				os.Exit(130)
+			case s.cancelTurn != nil:
+				// still stopping: the first Ctrl-C is being handled
+			case now.Sub(s.idleIntAt) < 2*time.Second:
+				fmt.Fprintf(os.Stderr, "\nbye — session used %d tokens (~$%.4f)\n", s.tokens, s.cost)
+				os.Exit(130)
+			default:
+				s.idleIntAt = now
+				fmt.Fprint(os.Stderr, "\n"+s.dim("(Ctrl-C again to quit, or /exit)")+"\n› ")
+			}
+			s.intMu.Unlock()
+		}
+	}()
 }
 
 // startInputPump launches the SINGLE goroutine that owns os.Stdin, emitting one
@@ -75,19 +181,70 @@ type inputLine struct {
 // a ctx-canceled (Ctrl-C) approval read safe: it just stops selecting on the channel;
 // no orphaned reader survives to steal bytes from the next prompt.
 func startInputPump() <-chan inputLine {
-	ch := make(chan inputLine)
+	raw := make(chan inputLine, 256)
 	go func() {
 		r := bufio.NewReader(os.Stdin)
 		for {
 			text, err := r.ReadString('\n')
-			ch <- inputLine{text: text, err: err}
+			raw <- inputLine{text: text, err: err}
 			if err != nil {
-				close(ch)
+				close(raw)
 				return
 			}
 		}
 	}()
-	return ch
+	if !stdinIsTTY() {
+		return raw // piped input is line-oriented by design: one line, one request
+	}
+	return coalescePaste(raw, pasteGap)
+}
+
+// pasteGap: lines arriving closer together than this are one paste. A person
+// cannot press Enter twice within it; a terminal paste delivers every line at
+// once.
+const pasteGap = 25 * time.Millisecond
+
+// coalescePaste merges lines that arrive within gap of each other into ONE
+// input. Without it a pasted multi-line block (a stack trace, a spec) became
+// one request PER LINE: each ran as its own turn after the current one
+// finished, re-entering the work again and again — which looked like the agent
+// looping on its own.
+func coalescePaste(raw <-chan inputLine, gap time.Duration) <-chan inputLine {
+	out := make(chan inputLine)
+	go func() {
+		defer close(out)
+		for {
+			in, ok := <-raw
+			if !ok {
+				return
+			}
+			if in.err != nil {
+				out <- in
+				return
+			}
+			text, n := in.text, 1
+		merge:
+			for {
+				select {
+				case nx, ok := <-raw:
+					if !ok {
+						break merge
+					}
+					text += nx.text
+					n++
+					if nx.err != nil {
+						out <- inputLine{text: text, pasted: n}
+						out <- inputLine{err: nx.err}
+						return
+					}
+				case <-time.After(gap):
+					break merge
+				}
+			}
+			out <- inputLine{text: text, pasted: n}
+		}
+	}()
+	return out
 }
 
 // runSession enters the unified session. pin pre-selects a role (legacy `code`/
@@ -106,6 +263,16 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 	// The session's renderer must be live BEFORE the first worker is built (BuildWorker
 	// captures deps.Emit); orchestrate turns swap in a JSONL-teeing bus for the run.
 	deps.Emit = s.render
+	// Every session leaves a trace, like one-shot runs: the tool calls, results
+	// and loop-guard events of a misbehaving long session are otherwise gone
+	// when it ends. `open-agent show <id>` replays it.
+	if id, dir := ensureRunDir(newRunID("session")); dir != "" {
+		if meta, err := json.Marshal(runMeta{Goal: "interactive session", Kind: "session"}); err == nil {
+			_ = os.WriteFile(filepath.Join(dir, "meta.json"), meta, 0o644)
+		}
+		deps.Emit = event.NewBus(event.StampRunID(id, event.JSONLSink(filepath.Join(dir, "events.jsonl"))), s.render.Emit)
+		s.traceID = id
+	}
 
 	// --continue resumes the previous dialog: the transcript and running spend are
 	// restored from ./.open-agent/session.json in the CURRENT directory (written
@@ -115,7 +282,7 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 		if st, ok := loadSession(); ok {
 			s.history = st.History
 			s.tokens, s.cost = st.Tokens, st.Cost
-			s.carry, s.carryRole = st.Carry, orchestrator.Role(st.CarryRole)
+			s.carry, s.carryRole, s.carryReason = st.Carry, orchestrator.Role(st.CarryRole), st.CarryReason
 			fmt.Fprintf(os.Stderr, "continuing previous session (%d exchange(s), ~$%.4f so far)\n", len(st.History)/2, st.Cost)
 		} else {
 			fmt.Fprintln(os.Stderr, "--continue: no previous session found; starting fresh")
@@ -130,6 +297,7 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 	sweepOldCheckpoints(14*24*time.Hour, time.Now())
 	s.cpStore = newCheckpointStore()
 	s.snapshotBaseline()
+	s.handleInterrupts()
 
 	// Chrome (banner, status prompt, announce, bye) goes to STDERR so stdout carries
 	// only the answer — a piped `open-agent "<prose>"` is then a clean one-shot.
@@ -142,7 +310,7 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 	}
 	for {
 		fmt.Fprintf(os.Stderr, "\n%s\n› ", s.dim(statusLine(deps, s.pin, s.manual, s.model, s.tokens, s.cost)))
-		in, ok := <-s.lines
+		in, ok := s.nextLine()
 		if !ok || in.err != nil { // EOF / Ctrl-D / read error → end the session
 			fmt.Println()
 			break
@@ -150,6 +318,9 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 		line := strings.TrimSpace(in.text)
 		if line == "" {
 			continue
+		}
+		if in.pasted > 1 {
+			fmt.Fprintln(os.Stderr, s.dim(fmt.Sprintf("(pasted %d lines — sent as one message)", in.pasted)))
 		}
 		if strings.HasPrefix(line, "/") {
 			if s.slash(line) {
@@ -161,6 +332,9 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 		s.turn(line)
 	}
 	fmt.Fprintf(os.Stderr, "\nbye — session used %d tokens (~$%.4f)\n", s.tokens, s.cost)
+	if s.traceID != "" {
+		fmt.Fprintf(os.Stderr, "%s\n", s.dim("trace: open-agent show "+s.traceID))
+	}
 }
 
 // foldHistory appends a turn's exchange and bounds the transcript: when it exceeds a
@@ -409,7 +583,7 @@ func (s *session) rewind(arg string) {
 		s.tokens, s.cost = cp.tokens, cp.cost
 	}
 	// A carried transcript describes files and dialog that were just rewound.
-	s.carry, s.carryRole = nil, ""
+	s.dropCarry()
 	_ = saveSession(s)
 	if axis == "code" || axis == "chat" || axis == "both" {
 		s.reconcileSkillMounts()
@@ -430,6 +604,18 @@ func (s *session) rewind(arg string) {
 	}
 }
 
+// traceUser records the user's message in the session trace (the UI ignores
+// the event), so a replay shows what each run of tool calls was answering.
+func (s *session) traceUser(line string) {
+	if s.deps.Emit != nil {
+		s.deps.Emit.Emit(event.Event{Kind: "user", Text: truncate(line, 500)})
+	}
+}
+
+// dropCarry forgets a cut-short turn's transcript (the next turn starts from
+// the folded dialog).
+func (s *session) dropCarry() { s.carry, s.carryRole, s.carryReason = nil, "", "" }
+
 // beginTurn starts the UI's turn (status line) and returns the func that ends
 // it with this turn's spend in the footer.
 func (s *session) beginTurn() func() {
@@ -444,8 +630,9 @@ func (s *session) beginTurn() func() {
 // turn routes one user message: resolve intent (pin or classify) → converse (ask/code)
 // or orchestrate. A per-turn Ctrl-C aborts just this turn.
 func (s *session) turn(line string) {
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer cancel()
+	s.traceUser(line)
+	ctx, done := s.turnContext()
+	defer done()
 	defer s.beginTurn()()
 	if s.pin != "" {
 		s.converse(ctx, s.pin, line)
@@ -479,6 +666,7 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 		ApproveEdit:   s.editApprover(ctx, role), // P2 diff-preview gate (manual code-edit turns only)
 		Class:         orchestrator.ClassifyGoal(role, line),
 		ProgressNotes: s.render.Interactive(),
+		GuardRecovery: true,
 	})
 	if err != nil {
 		s.render.Printf("error: %v", err)
@@ -488,12 +676,12 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 	prompt := line
 	if len(s.carry) > 0 && s.carryRole == role {
 		w.LoadHistory(s.carry)
-		prompt = agent.ContinuationNote + line
-		s.render.Printf("%s", s.dim("(continuing the interrupted turn with its full context)"))
+		prompt = agent.ContinuationNoteFor(s.carryReason) + line
+		s.render.Printf("%s", s.dim("(keeping the previous turn's full context)"))
 	} else {
 		w.LoadHistory(s.history)
 	}
-	s.carry, s.carryRole = nil, ""
+	s.dropCarry()
 	if s.opts.verbose {
 		s.render.Printf("%s", s.dim(fmt.Sprintf("[%s · %s]", role, w.Model)))
 	}
@@ -503,6 +691,11 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 	if role != orchestrator.RoleAsk && (rerr != nil || (res != nil && res.Stopped)) {
 		if t := w.Transcript(); len(t) > 0 {
 			s.carry, s.carryRole = t, role
+			if rerr != nil {
+				s.carryReason = "error: " + truncate(rerr.Error(), 160)
+			} else {
+				s.carryReason = res.StopReason
+			}
 		}
 	}
 	if rerr != nil {
@@ -534,8 +727,16 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 		if reason == "" {
 			reason = "stopped"
 		}
-		s.render.Printf("%s", s.dim(fmt.Sprintf("(turn %s — partial; type a follow-up (e.g. \"continue\") to resume with its full context)", reason)))
-		answer += fmt.Sprintf("\n\n(note: this turn was cut short: %s — continue from here)", reason)
+		// The folded note is history every later turn reads: a standing "continue
+		// from here" kept pulling the model back into work the user had
+		// interrupted or moved on from. It states what happened, nothing more.
+		if reason == "interrupted" {
+			s.render.Printf("%s", s.dim("(turn interrupted — your next message keeps its context; say \"continue\" to resume it)"))
+			answer += "\n\n(note: the user interrupted this turn before it finished)"
+		} else {
+			s.render.Printf("%s", s.dim(fmt.Sprintf("(turn stopped: %s — partial; type a follow-up (e.g. \"continue\") to resume with its full context)", reason)))
+			answer += fmt.Sprintf("\n\n(note: this turn stopped early (%s); its work may be incomplete)", reason)
+		}
 	}
 	// Charge the turn's spend BEFORE folding: foldHistory persists the session,
 	// so a restart with --continue must restore this turn's cost (and /cost must
@@ -552,7 +753,7 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 // orchestrate runs a multi-step goal as one super-turn: plan → (manual gate) → execute
 // → fold the terminal deliverable back into the conversation as one assistant turn.
 func (s *session) orchestrate(ctx context.Context, line string) {
-	s.carry, s.carryRole = nil, "" // a planned run starts from the dialog, not a cut-short worker
+	s.dropCarry() // a planned run starts from the dialog, not a cut-short worker
 	s.reconcileSkillMounts()
 	var references strings.Builder
 	for _, message := range s.history {
@@ -581,6 +782,7 @@ func (s *session) orchestrate(ctx context.Context, line string) {
 
 	printPlan(os.Stderr, plan)
 	if s.manual {
+		s.holdTypeahead()
 		switch askApproval(ctx, s.lines) {
 		case approveReject:
 			fmt.Fprintln(os.Stderr, "(skipped)")
@@ -651,6 +853,7 @@ func (s *session) editApprover(ctx context.Context, role orchestrator.Role) orch
 		if autoAll {
 			return true
 		}
+		s.holdTypeahead()
 		switch askEditApproval(ctx, s.lines) {
 		case approveReject:
 			return false
@@ -732,7 +935,7 @@ func (s *session) slash(line string) bool {
 		runSkillInventory(fields[1:], os.Stdout, os.Stderr, false)
 	case "/reset":
 		s.history = nil
-		s.carry, s.carryRole = nil, ""
+		s.dropCarry()
 		s.reconcileSkillMounts()
 		_ = saveSession(s)
 		fmt.Println("(conversation history cleared)")
@@ -809,11 +1012,12 @@ func (s *session) slash(line string) bool {
 		if arg == "" {
 			fmt.Println("usage: /do <goal>")
 		} else {
-			ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+			s.traceUser(line)
+			ctx, done := s.turnContext()
 			end := s.beginTurn()
 			s.orchestrate(ctx, arg)
 			end()
-			cancel()
+			done()
 		}
 	default:
 		// A single bare /token that names no known skill is almost certainly a

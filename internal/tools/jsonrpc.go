@@ -34,8 +34,14 @@ type rpcConn struct {
 
 // dialRPC spawns the server. env (nil = inherit) sets the child environment —
 // MCP servers often need credentials/PATH entries passed through.
+//
+// The server runs in its own process group (groupCmd): the terminal delivers
+// Ctrl-C to the whole FOREGROUND group, so a server sharing ours died with the
+// first interrupt of an interactive session, and every later call to its tools
+// failed on a closed pipe. Its lifetime is ours to end (shutdown → ctx cancel →
+// group kill), not the terminal's.
 func dialRPC(ctx context.Context, env []string, name string, args ...string) (*rpcConn, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
+	cmd := groupCmd(ctx, "", name, args...)
 	if env != nil {
 		cmd.Env = env
 	}

@@ -204,3 +204,83 @@ func TestResetClearsStuckCounters(t *testing.T) {
 		t.Fatalf("Reset left abortReason set: %q", a.abortReason)
 	}
 }
+
+// GuardRecovery (runs a person watches): the first trip injects one recovery
+// note and resets the guards; a model that changes approach finishes normally,
+// one that keeps looping is aborted on the second trip.
+func TestGuardRecoveryOneRound(t *testing.T) {
+	newReg := func() *Registry {
+		r := NewRegistry()
+		r.Register(Tool{
+			Def:     llm.Tool{Type: "function", Function: llm.ToolFunction{Name: "doc_open", Parameters: obj(props{"path": str("")})}},
+			Handler: func(context.Context, map[string]any) (string, error) { return "", fmt.Errorf("not a readable PDF") },
+		})
+		return r
+	}
+	loop := func() *llm.Response {
+		return &llm.Response{Message: llm.Message{Role: "assistant",
+			ToolCalls: []llm.ToolCall{{ID: "c", Type: "function", Function: llm.FunctionCall{Name: "doc_open", Arguments: `{"path":"report.pdf"}`}}}}}
+	}
+
+	// Recovers: after the note it answers instead of repeating.
+	var a *Agent
+	a = &Agent{Client: &scriptDoer{fn: func(int) (*llm.Response, error) {
+		for _, m := range a.msgs {
+			if m.Role == "user" && strings.HasPrefix(m.Content, "(loop guard:") {
+				return &llm.Response{Message: llm.Message{Role: "assistant", Content: "the PDF is unreadable; stopping"}}, nil
+			}
+		}
+		return loop(), nil
+	}}, Registry: newReg(), MaxSteps: 50, GuardRecovery: true}
+	res, err := a.Run(context.Background(), "open the report")
+	if err != nil || res.Stopped || res.Answer != "the PDF is unreadable; stopping" {
+		t.Fatalf("one recovery round should let the model finish: res=%+v err=%v", res, err)
+	}
+
+	// Keeps looping: aborted on the second trip, after one recovery round.
+	b := &Agent{Client: &scriptDoer{fn: func(int) (*llm.Response, error) { return loop(), nil }}, Registry: newReg(), MaxSteps: 50, GuardRecovery: true}
+	res, err = b.Run(context.Background(), "open the report")
+	if err != nil || !res.Stopped || !strings.Contains(res.StopReason, "stuck") || res.Steps != 2*repeatAbortCalls {
+		t.Fatalf("want a stuck partial after %d steps, got %+v err=%v", 2*repeatAbortCalls, res, err)
+	}
+}
+
+// A tool still running when the turn is canceled says so in its result, and
+// the partial does not pass the last tool's output off as the answer.
+func TestInterruptedToolIsMarked(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	r := NewRegistry()
+	r.Register(Tool{
+		Def: llm.Tool{Type: "function", Function: llm.ToolFunction{Name: "slow", Parameters: obj(props{})}},
+		Handler: func(ctx context.Context, _ map[string]any) (string, error) {
+			cancel() // the user presses Ctrl-C while it runs
+			<-ctx.Done()
+			return "partial output", nil
+		},
+	})
+	a := &Agent{Client: &scriptDoer{fn: func(n int) (*llm.Response, error) {
+		if n > 1 {
+			return nil, context.Canceled
+		}
+		return &llm.Response{Message: llm.Message{Role: "assistant",
+			ToolCalls: []llm.ToolCall{{ID: "c", Type: "function", Function: llm.FunctionCall{Name: "slow", Arguments: `{}`}}}}}, nil
+	}}, Registry: r, MaxSteps: 10}
+	res, err := a.Run(ctx, "run it")
+	if err != nil || !res.Stopped || res.StopReason != "interrupted" {
+		t.Fatalf("want an interrupted partial, got %+v err=%v", res, err)
+	}
+	if res.Answer != "(interrupted before a final answer)" {
+		t.Fatalf("the tool output must not become the answer: %q", res.Answer)
+	}
+	tr := a.Transcript()
+	last := tr[len(tr)-1]
+	if last.Role != "tool" || !strings.Contains(last.Content, "[interrupted:") {
+		t.Fatalf("the killed call's result must carry the interrupt marker: %+v", last)
+	}
+	if note := ContinuationNoteFor("interrupted"); !strings.Contains(note, "resume the earlier work only if") {
+		t.Fatalf("an interrupted turn must not be resumed blindly: %q", note)
+	}
+	if note := ContinuationNoteFor("max_steps"); note != ContinuationNote {
+		t.Fatalf("a budget stop keeps the plain continue note")
+	}
+}

@@ -119,11 +119,11 @@ func TestOneShotTranscriptRoundTrip(t *testing.T) {
 	if res == nil || !res.Stopped {
 		t.Fatal("expected a cut-short run")
 	}
-	if err := saveOneShotTranscript(dir, orchestrator.RoleCode, "survey", ag); err != nil {
+	if err := saveOneShotTranscript(dir, orchestrator.RoleCode, "survey", res.StopReason, ag); err != nil {
 		t.Fatal(err)
 	}
 	tr, err := loadOneShotTranscript("20261203-0000-x")
-	if err != nil || tr.Role != "code" || tr.Goal != "survey" || !hasToolResult(tr.Messages, "c1") {
+	if err != nil || tr.Role != "code" || tr.Goal != "survey" || tr.Reason != res.StopReason || !hasToolResult(tr.Messages, "c1") {
 		t.Fatalf("round trip: %v %+v", err, tr.Role)
 	}
 	if _, err := loadOneShotTranscript("../etc"); err == nil {
