@@ -609,6 +609,10 @@
             return '$0.0000';
         }
         
+        function escapeHTML(v) {
+            return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+        }
+
         function truncateText(text, maxLength = 80) {
             // Truncate text to maxLength characters, adding ellipsis if truncated
             if (!text) return '';
@@ -788,22 +792,44 @@
                     return;
                 }
                 const logs = data.logs || {};
+                // Build every cell from DOM nodes + textContent so values from
+                // schedule.json / schedule logs (ids, tasks, notes, timestamps)
+                // are treated as text, never parsed as markup (stored XSS).
+                const makeCell = (text, className) => {
+                    const td = document.createElement('td');
+                    if (className) td.className = className;
+                    td.textContent = text == null ? '' : String(text);
+                    return td;
+                };
                 for (const j of jobs) {
-                    const trigger = j.after ? ('after ' + j.after.slice(0, 16)) : ('every ' + j.every);
+                    const trigger = j.after ? ('after ' + String(j.after).slice(0, 16)) : ('every ' + (j.every == null ? '' : j.every));
                     const state = j.enabled ? 'enabled' : 'paused';
-                    let outcome = '—';
-                    if (j.last_ok === true) outcome = '<span style="color:#56d364">✓ ' + (j.last_note || 'ok') + '</span>';
-                    else if (j.last_ok === false) outcome = '<span style="color:#ff7b72">✗ ' + (j.last_note || 'failed') + '</span>';
                     const jobLogs = logs[j.id] || [];
                     const row = document.createElement('tr');
-                    row.innerHTML = `
-                        <td class="id-cell">${j.id}</td>
-                        <td>${trigger}</td>
-                        <td>${state}</td>
-                        <td>${j.runs || 0}</td>
-                        <td title="${(j.last_note || '').replace(/"/g, '&quot;')}">${outcome}</td>
-                        <td class="goal-cell" title="${(j.task || '').replace(/"/g, '&quot;')}">${truncateText(j.task || '')}</td>
-                    `;
+
+                    row.appendChild(makeCell(j.id, 'id-cell'));
+                    row.appendChild(makeCell(trigger));
+                    row.appendChild(makeCell(state));
+                    row.appendChild(makeCell(j.runs || 0));
+
+                    // Outcome cell: colored ✓/✗ span whose text is the note.
+                    const outcomeCell = document.createElement('td');
+                    outcomeCell.title = j.last_note || '';
+                    if (j.last_ok === true || j.last_ok === false) {
+                        const span = document.createElement('span');
+                        span.style.color = j.last_ok ? '#56d364' : '#ff7b72';
+                        span.textContent = (j.last_ok ? '✓ ' : '✗ ') + (j.last_note || (j.last_ok ? 'ok' : 'failed'));
+                        outcomeCell.appendChild(span);
+                    } else {
+                        outcomeCell.textContent = '—';
+                    }
+                    row.appendChild(outcomeCell);
+
+                    // Task cell: full task in the title, truncated text in the cell.
+                    const taskCell = makeCell(truncateText(j.task || ''), 'goal-cell');
+                    taskCell.title = j.task || '';
+                    row.appendChild(taskCell);
+
                     tbody.appendChild(row);
 
                     // A detail row (hidden until the job row is clicked) with the
@@ -813,12 +839,28 @@
                     const cell = document.createElement('td');
                     cell.colSpan = 6;
                     if (jobLogs.length === 0) {
-                        cell.innerHTML = '<div class="timeline-item">no runs logged yet</div>';
+                        const empty = document.createElement('div');
+                        empty.className = 'timeline-item';
+                        empty.textContent = 'no runs logged yet';
+                        cell.appendChild(empty);
                     } else {
-                        cell.innerHTML = '<div class="timeline">' + jobLogs.slice().reverse().map(l => {
-                            const cls = l.ok ? 'timeline-text' : 'timeline-text-error';
-                            return `<div class="timeline-item"><span class="timeline-other">${l.ts || ''}</span> <span class="${cls}">${(l.note || '').replace(/</g,'&lt;')}</span></div>`;
-                        }).join('') + '</div>';
+                        const timeline = document.createElement('div');
+                        timeline.className = 'timeline';
+                        jobLogs.slice().reverse().forEach(l => {
+                            const item = document.createElement('div');
+                            item.className = 'timeline-item';
+                            const ts = document.createElement('span');
+                            ts.className = 'timeline-other';
+                            ts.textContent = l.ts || '';
+                            const note = document.createElement('span');
+                            note.className = l.ok ? 'timeline-text' : 'timeline-text-error';
+                            note.textContent = l.note || '';
+                            item.appendChild(ts);
+                            item.appendChild(document.createTextNode(' '));
+                            item.appendChild(note);
+                            timeline.appendChild(item);
+                        });
+                        cell.appendChild(timeline);
                     }
                     detail.appendChild(cell);
                     tbody.appendChild(detail);
@@ -848,17 +890,31 @@
                 // Render runs data to the table
                 this.elements.runsTableBody.innerHTML = '';
                 
+                // Build every cell from DOM nodes + textContent so run ids and
+                // goals (which come from run directories and plan/meta files)
+                // are treated as text, never parsed as markup (stored XSS).
+                const makeCell = (text, className) => {
+                    const td = document.createElement('td');
+                    if (className) td.className = className;
+                    td.textContent = text == null ? '' : String(text);
+                    return td;
+                };
+
                 // Iterate through each run and create table row
                 for (const run of runs) {
                     const row = document.createElement('tr');
-                    row.innerHTML = `
-                        <td class="id-cell">${run.id}</td>
-                        <td class="goal-cell" title="${run.goal || ''}">${truncateText(run.goal || '')}</td>
-                        <td>${run.tasks}</td>
-                        <td class="tokens-cell">${run.tokens.toLocaleString()}</td>
-                        <td class="cost-cell">${formatCurrency(run.cost)}</td>
-                    `;
-                    
+
+                    row.appendChild(makeCell(run.id, 'id-cell'));
+
+                    // Goal cell: full goal in the title, truncated text in the cell.
+                    const goalCell = makeCell(truncateText(run.goal || ''), 'goal-cell');
+                    goalCell.title = run.goal || '';
+                    row.appendChild(goalCell);
+
+                    row.appendChild(makeCell(run.tasks));
+                    row.appendChild(makeCell((run.tokens || 0).toLocaleString(), 'tokens-cell'));
+                    row.appendChild(makeCell(formatCurrency(run.cost), 'cost-cell'));
+
                     // Add click handler for row to show details
                     row.addEventListener('click', () => this.loadRunDetails(run.id));
                     row.title = 'Click to view details';
@@ -885,7 +941,7 @@
                     </div>
                 `);
                 
-                const runData = await this.fetchAPI(`/api/run?id=${runId}`, 'detail');
+                const runData = await this.fetchAPI(`/api/run?id=${encodeURIComponent(runId)}`, 'detail');
                 
                 // Remove loading if present
                 const loadingDiv = this.elements.detailPanel.querySelector('.loading');
@@ -937,7 +993,11 @@
             },
 
             renderRunDetails(data, runId) {
-                // Render detailed run information including tasks and timeline
+                // Render detailed run information including tasks and timeline.
+                // Every value here comes from persisted run data (plan files and
+                // event logs), so it is untrusted: build nodes with textContent /
+                // setAttribute instead of interpolating into innerHTML, otherwise
+                // a crafted run can inject markup (stored XSS).
                 if (!data) {
                     this.elements.detailTasksContainer.innerHTML = `
                         <div class="error-message">
@@ -947,35 +1007,52 @@
                     `;
                     return;
                 }
-                
+
                 // Run status badge + cost (estimate vs actual), derived from events.
                 this.renderRunStatus(data);
 
                 // Render tasks from plan
+                const tasksContainer = this.elements.detailTasksContainer;
+                tasksContainer.innerHTML = '';
                 if (data.plan && data.plan.tasks && data.plan.tasks.length > 0) {
                     for (const task of data.plan.tasks) {
                         const taskElement = document.createElement('div');
                         taskElement.className = 'task-item';
-                        taskElement.innerHTML = `
-                            <span class="task-id">${task.id}</span>
-                            <span class="task-role">${task.role}</span>
-                            <span class="task-goal" title="${task.goal || ''}">${truncateText(task.goal || '', 60)}</span>
-                        `;
-                        this.elements.detailTasksContainer.appendChild(taskElement);
+
+                        const idSpan = document.createElement('span');
+                        idSpan.className = 'task-id';
+                        idSpan.textContent = task.id == null ? '' : String(task.id);
+
+                        const roleSpan = document.createElement('span');
+                        roleSpan.className = 'task-role';
+                        roleSpan.textContent = task.role == null ? '' : String(task.role);
+
+                        const goal = task.goal == null ? '' : String(task.goal);
+                        const goalSpan = document.createElement('span');
+                        goalSpan.className = 'task-goal';
+                        goalSpan.title = goal;
+                        goalSpan.textContent = truncateText(goal, 60);
+
+                        taskElement.appendChild(idSpan);
+                        taskElement.appendChild(roleSpan);
+                        taskElement.appendChild(goalSpan);
+                        tasksContainer.appendChild(taskElement);
                     }
                 } else {
-                    this.elements.detailTasksContainer.innerHTML = '<div class="empty-state">No tasks in this run</div>';
+                    tasksContainer.innerHTML = '<div class="empty-state">No tasks in this run</div>';
                 }
-                
+
                 // Render timeline events
+                const timelineContainer = this.elements.detailTimelineContainer;
+                timelineContainer.innerHTML = '';
                 if (data.events && data.events.length > 0) {
                     // Group events by type for rendering
                     const modelGroups = {};
-                    
+
                     for (const event of data.events) {
                         const item = document.createElement('div');
                         item.className = 'timeline-item';
-                        
+
                         if (event.Kind === 'task') {
                             const text = event.Text || '';
                             let textClass = 'timeline-text', icon = '';
@@ -985,40 +1062,65 @@
                                 else if (/fail|error/i.test(text)) { textClass = 'timeline-text-error'; icon = '✗ '; }
                                 else { textClass = 'timeline-text-warn'; }
                             }
-                            item.innerHTML = `
-                                <span class="timeline-task">[TASK ${event.TaskID || '—'}]</span>
-                                <span class="${textClass}">${icon}${text} ${event.Model ? `(${event.Model})` : ''}</span>
-                            `;
+
+                            const taskSpan = document.createElement('span');
+                            taskSpan.className = 'timeline-task';
+                            taskSpan.textContent = '[TASK ' + (event.TaskID || '—') + ']';
+
+                            const textSpan = document.createElement('span');
+                            textSpan.className = textClass;
+                            textSpan.textContent = icon + text + (event.Model ? ` (${event.Model})` : '');
+
+                            item.appendChild(taskSpan);
+                            item.appendChild(document.createTextNode(' '));
+                            item.appendChild(textSpan);
                         } else if (event.Kind === 'step') {
-                            item.innerHTML = `
-                                <span class="timeline-step">● ${event.Model}</span>
-                                <span class="timeline-text">${event.Tokens.toLocaleString()} tok · ${formatCurrency(event.Cost)} ${event.Text ? '(' + event.Text + ')' : ''}</span>
-                            `;
-                            
+                            const model = event.Model == null ? '' : String(event.Model);
+
+                            const modelSpan = document.createElement('span');
+                            modelSpan.className = 'timeline-step';
+                            modelSpan.textContent = '● ' + model;
+
+                            const textSpan = document.createElement('span');
+                            textSpan.className = 'timeline-text';
+                            textSpan.textContent = (event.Tokens || 0).toLocaleString() + ' tok · ' +
+                                formatCurrency(event.Cost) + (event.Text ? ' (' + event.Text + ')' : '');
+
+                            item.appendChild(modelSpan);
+                            item.appendChild(document.createTextNode(' '));
+                            item.appendChild(textSpan);
+
                             // Track for model summary
-                            if (!modelGroups[event.Model]) {
-                                modelGroups[event.Model] = { tokens: 0, cost: 0, steps: 0 };
+                            if (!modelGroups[model]) {
+                                modelGroups[model] = { tokens: 0, cost: 0, steps: 0 };
                             }
-                            modelGroups[event.Model].tokens += event.Tokens || 0;
-                            modelGroups[event.Model].cost += event.Cost || 0;
-                            modelGroups[event.Model].steps += 1;
+                            modelGroups[model].tokens += event.Tokens || 0;
+                            modelGroups[model].cost += event.Cost || 0;
+                            modelGroups[model].steps += 1;
                         } else {
-                            item.innerHTML = `
-                                <span class="timeline-other">[${event.Kind}]</span>
-                                <span class="timeline-text">${event.Text}</span>
-                            `;
+                            const kindSpan = document.createElement('span');
+                            kindSpan.className = 'timeline-other';
+                            kindSpan.textContent = '[' + (event.Kind == null ? '' : String(event.Kind)) + ']';
+
+                            const textSpan = document.createElement('span');
+                            textSpan.className = 'timeline-text';
+                            textSpan.textContent = event.Text == null ? '' : String(event.Text);
+
+                            item.appendChild(kindSpan);
+                            item.appendChild(document.createTextNode(' '));
+                            item.appendChild(textSpan);
                         }
-                        
-                        this.elements.detailTimelineContainer.appendChild(item);
+
+                        timelineContainer.appendChild(item);
                     }
-                    
+
                     // Render model summary table
                     this.renderDetailModelSummary(modelGroups);
                 } else {
-                    this.elements.detailTimelineContainer.innerHTML = '<div class="empty-state">No events in timeline</div>';
+                    timelineContainer.innerHTML = '<div class="empty-state">No events in timeline</div>';
                 }
             },
-            
+
             renderDetailModelSummary(modelGroups) {
                 // Render the model summary table with aggregated step data
                 this.elements.detailModelSummaryBody.innerHTML = '';
@@ -1034,12 +1136,17 @@
                 for (const model of sortedModels) {
                     const group = modelGroups[model];
                     const row = document.createElement('tr');
-                    row.innerHTML = `
-                        <td>${model}</td>
-                        <td>${group.steps}</td>
-                        <td>${group.tokens.toLocaleString()}</td>
-                        <td>${formatCurrency(group.cost)}</td>
-                    `;
+                    // Model names come from event logs (untrusted): build cells
+                    // with textContent so they can never be parsed as markup.
+                    const makeCell = (text) => {
+                        const td = document.createElement('td');
+                        td.textContent = text == null ? '' : String(text);
+                        return td;
+                    };
+                    row.appendChild(makeCell(model));
+                    row.appendChild(makeCell(group.steps));
+                    row.appendChild(makeCell(group.tokens.toLocaleString()));
+                    row.appendChild(makeCell(formatCurrency(group.cost)));
                     this.elements.detailModelSummaryBody.appendChild(row);
                 }
             },
@@ -1086,7 +1193,7 @@
                     
                     const row = document.createElement('tr');
                     row.innerHTML = `
-                        <td>${model}</td>
+                        <td>${escapeHTML(model)}</td>
                         <td>${group.runs}</td>
                         <td>${okRate.toFixed(2)}%</td>
                         <td>${formatCurrency(group.cost)}</td>
@@ -1138,8 +1245,8 @@
                 for (const row of rows) {
                     const tr = document.createElement('tr');
                     tr.innerHTML = `
-                        <td>${row.bucket}</td>
-                        <td class="model-cell">${row.model}</td>
+                        <td>${escapeHTML(row.bucket)}</td>
+                        <td class="model-cell">${escapeHTML(row.model)}</td>
                         <td>${formatPassRate(row.passRate)}</td>
                         <td>${row.samples}</td>
                         <td>${formatCurrency(row.avgCost)}</td>
@@ -1183,7 +1290,7 @@
                         const passPct = ((rung.pass_rate || 0) * 100).toFixed(1) + '%';
                         const currentMarker = rung.picked ? ' <span class="ladder-current">◀ current</span>' : '';
                         tr.innerHTML = `
-                        <td class="model-cell">${rung.model}${currentMarker}</td>
+                        <td class="model-cell">${escapeHTML(rung.model)}${currentMarker}</td>
                         <td>${priceLabel}</td>
                         <td>${rung.samples}</td>
                         <td>${passPct}</td>
