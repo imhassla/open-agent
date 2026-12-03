@@ -35,7 +35,8 @@ func TestRemoveScratchFiles(t *testing.T) {
 	}
 	changed := []string{"scratch-note-json-report.md", "sub/tmp_debug.py", "wc.py.orig", "wc.py", "notes.md", "tmp_report.md", "scratch-committed.md"}
 	got := removeScratchFiles("write the summary to tmp_report.md", changed)
-	want := map[string]bool{"scratch-note-json-report.md": true, "sub/tmp_debug.py": true, "wc.py.orig": true}
+	// tmp_* is kept: it may be a real output the goal did not name.
+	want := map[string]bool{"scratch-note-json-report.md": true, "wc.py.orig": true}
 	if len(got) != len(want) {
 		t.Fatalf("removed %v", got)
 	}
@@ -47,7 +48,7 @@ func TestRemoveScratchFiles(t *testing.T) {
 			t.Errorf("%s still exists", p)
 		}
 	}
-	for _, keep := range []string{"wc.py", "notes.md", "tmp_report.md", "scratch-committed.md"} {
+	for _, keep := range []string{"wc.py", "notes.md", "tmp_report.md", "scratch-committed.md", "sub/tmp_debug.py"} {
 		if _, err := os.Stat(keep); err != nil {
 			t.Errorf("%s was removed", keep)
 		}

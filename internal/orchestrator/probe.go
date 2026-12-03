@@ -210,8 +210,9 @@ func ProbeProject(root string) ProjectProfile {
 // *_test.py file in the tree with the standard library only — the pytest-style
 // suite runner for a machine WITHOUT pytest (plain-assert functions; fixtures
 // are not supported). It exits non-zero on the first failing test and prints a
-// summary line, so it is a faithful acceptance gate.
-const pyFuncRunner = `python3 -c "import glob,importlib.util,os,sys,traceback;sys.path.insert(0,os.getcwd());fs=sorted(set(glob.glob('**/test_*.py',recursive=True)+glob.glob('**/*_test.py',recursive=True)));n=0
+// summary line, so it is a faithful acceptance gate. Virtualenvs, vendored and
+// build trees are skipped (a venv/ would otherwise run its libraries' tests).
+const pyFuncRunner = `python3 -c "import glob,importlib.util,os,sys,traceback;sys.path.insert(0,os.getcwd());fs=sorted(set(glob.glob('**/test_*.py',recursive=True)+glob.glob('**/*_test.py',recursive=True)));fs=[f for f in fs if not (set(f.split(os.sep)[:-1])&{'node_modules','vendor','venv','env','site-packages','dist','build','target','__pycache__'} or any(d.startswith('.') for d in f.split(os.sep)[:-1]))];n=0
 for f in fs:
  s=importlib.util.spec_from_file_location(os.path.splitext(os.path.basename(f))[0],f);m=importlib.util.module_from_spec(s);sys.path.insert(0,os.path.dirname(os.path.abspath(f)));s.loader.exec_module(m)
  for k in sorted(vars(m)):

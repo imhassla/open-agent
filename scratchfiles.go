@@ -9,8 +9,12 @@ import (
 )
 
 // reScratchFile matches worker scratch artifacts: scratch-note-json-report.md,
-// tmp_debug.py, notes.scratch.txt, x.orig / x.rej leftovers of a failed patch.
-var reScratchFile = regexp.MustCompile(`(?i)(^(scratch|tmp|temp)[-_.]|[-_.]scratch([-_.]|$)|\.(orig|rej)$)`)
+// notes.scratch.txt, x.orig / x.rej leftovers of a failed patch.
+//
+// Only "scratch" names and patch leftovers: a tmp_/temp prefix is also how a
+// task may legitimately name a real output, and deleting a deliverable is far
+// worse than leaving a note behind.
+var reScratchFile = regexp.MustCompile(`(?i)(^scratch[-_.]|[-_.]scratch([-_.]|$)|\.(orig|rej)$)`)
 
 // removeScratchFiles deletes worker scratch files that THIS run created: the
 // path must be among the run's changed paths, untracked in git (never a file the
