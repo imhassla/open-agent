@@ -27,6 +27,14 @@ const stubPrefix = "[earlier "
 // break costs more than the bytes saved. Since transcripts only grow, once the
 // gate is crossed it stays open. It is a var (not a const) so tests can lower
 // it.
+//
+// Evidence for 160 KB (2026-12-03): live A/B runs showed elision making medium
+// sessions MORE expensive, while an offline billing replay of 1038 traced
+// sessions under a perfect prefix cache showed at most ~2% token savings even
+// with no gate (cache at 10% of input price) — so the live loss is behavioral
+// (stubbed results get re-read), not billing. No traced session reached 160 KB
+// (3 reached 80 KB): the gate keeps elision as a safety valve for rare huge
+// transcripts and out of ordinary runs.
 var elideMinContext = 160 * 1024
 
 // contextBytes returns the total number of bytes of message Content in msgs.

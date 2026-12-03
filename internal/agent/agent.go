@@ -847,6 +847,12 @@ func (a *Agent) noteRepeat(name, rawArgs, res string) (string, bool) {
 // byte-identical result after which the loop gives up on the task. With 4: call
 // 1 runs normally, call 2 gets the advisory note, call 3 is suppressed, call 4
 // aborts the task as a partial (the advisory nudge still comes first).
+//
+// Replayed offline over 946 traced task attempts (2026-12-03): 4 fires on 5
+// attempts — 3 that never finished (saving 126 calls, incl. the 113-call
+// doc_open loop at its 6th call) and 2 that recovered late from a genuine loop
+// (identical glob / identical write_file error 4×). 3 fires 13× (9 recovered);
+// 6 fires 3× but lets the loops run 2 calls longer.
 const repeatAbortCalls = 4
 
 // stuckRec tracks, per tool, how many times in a row the SAME error text came
@@ -865,7 +871,9 @@ const stuckThreshold = 3
 // ends the task as a partial — the nudge did not land, and a worker was seen
 // burning 103 steps on gridcraft set_cell/format_range argument errors. With 6
 // the stuckThreshold (3) nudge still comes first, three more identical failures
-// later the run is aborted.
+// later the run is aborted. The same offline replay found no traced attempt
+// where any value from 5 to 8 changes the outcome, so 6 stays the conservative
+// choice until field data says otherwise.
 const stuckAbortCount = 6
 
 // noteStuck handles the loop noteRepeat cannot: a worker that re-issues a
