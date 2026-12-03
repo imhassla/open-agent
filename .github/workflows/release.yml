@@ -10,10 +10,14 @@
 # Release, and bump the Homebrew tap formula (imhassla/homebrew-tap) so
 # `brew upgrade open-agent` tracks it.
 #
-# One-time setup for the brew bump: a PAT with contents:write on
-# imhassla/homebrew-tap stored as the secret HOMEBREW_TAP_TOKEN in this repo
-# (gh secret set HOMEBREW_TAP_TOKEN). Without it, the release still publishes;
-# only the tap bump is skipped (with a notice).
+# One-time setup for the brew bump: a write deploy key on imhassla/homebrew-tap
+# whose private half is the secret HOMEBREW_TAP_DEPLOY_KEY in this repo (scoped
+# to the tap, never expires):
+#   ssh-keygen -t ed25519 -N '' -f k && gh repo deploy-key add k.pub \
+#     --repo imhassla/homebrew-tap --allow-write && \
+#   gh secret set HOMEBREW_TAP_DEPLOY_KEY < k && rm k k.pub
+# A PAT in HOMEBREW_TAP_TOKEN is the legacy fallback. With neither, the release
+# still publishes; only the tap bump is skipped (with a notice).
 
 name: Release
 
@@ -117,12 +121,21 @@ jobs:
       - name: Bump Homebrew tap formula
         if: steps.ver.outputs.release == 'true'
         env:
+          TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
           set -euo pipefail
-          if [[ -z "${TAP_TOKEN}" ]]; then
-            echo "::notice::HOMEBREW_TAP_TOKEN not set — skipping tap bump. Set it to auto-update brew."
+          if [[ -n "${TAP_DEPLOY_KEY}" ]]; then
+            key="${RUNNER_TEMP}/tap_key"
+            printf '%s\n' "${TAP_DEPLOY_KEY}" > "${key}"
+            chmod 600 "${key}"
+            export GIT_SSH_COMMAND="ssh -i ${key} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+            tap_url="git@github.com:imhassla/homebrew-tap.git"
+          elif [[ -n "${TAP_TOKEN}" ]]; then
+            tap_url="https://x-access-token:${TAP_TOKEN}@github.com/imhassla/homebrew-tap.git"
+          else
+            echo "::notice::HOMEBREW_TAP_DEPLOY_KEY not set — skipping tap bump. Set it to auto-update brew."
             exit 0
           fi
           darwin_sha="$(awk '/darwin_arm64/ {print $1}' dist/checksums.txt)"
@@ -131,7 +144,7 @@ jobs:
             echo "::error::could not read checksums" && exit 1
           fi
 
-          git clone "https://x-access-token:${TAP_TOKEN}@github.com/imhassla/homebrew-tap.git" tap
+          git clone "${tap_url}" tap
           cat > tap/Formula/open-agent.rb <<EOF
           class OpenAgent < Formula
             desc "Cost-ladder agentic CLI over OpenRouter"
