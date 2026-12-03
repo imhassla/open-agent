@@ -360,6 +360,7 @@ func (c *Client) doChat(ctx context.Context, body []byte, model string) (*Respon
 		Choices []struct {
 			Message      Message        `json:"message"`
 			FinishReason string         `json:"finish_reason"`
+			NativeFinish string         `json:"native_finish_reason"`
 			Error        *embeddedError `json:"error"`
 		} `json:"choices"`
 		Usage    Usage          `json:"usage"`
@@ -399,7 +400,7 @@ func (c *Client) doChat(ctx context.Context, body []byte, model string) (*Respon
 	}
 	return &Response{
 		Message:      cr.Choices[0].Message,
-		FinishReason: cr.Choices[0].FinishReason,
+		FinishReason: normalizeFinish(cr.Choices[0].FinishReason, cr.Choices[0].NativeFinish),
 		Usage:        cr.Usage,
 		Model:        cr.Model,
 	}, false, nil
@@ -411,6 +412,19 @@ func (c *Client) doChat(ctx context.Context, body []byte, model string) (*Respon
 type embeddedError struct {
 	Message string          `json:"message"`
 	Code    json.RawMessage `json:"code"` // int or string depending on provider
+}
+
+// normalizeFinish reports "length" whenever the PROVIDER cut the completion at
+// max_tokens, even if OpenRouter's normalized finish_reason says otherwise:
+// amazon/ergo-1.0 spent its whole budget reasoning and came back as
+// finish_reason "tool_calls" with native_finish_reason "length" and the call's
+// arguments truncated to "{}" — which the agent then executed as a real call.
+func normalizeFinish(finish, native string) string {
+	switch strings.ToLower(native) {
+	case "length", "max_tokens", "max_output_tokens":
+		return "length"
+	}
+	return finish
 }
 
 // choiceError turns a failed choice into a typed error. The partial message
@@ -451,6 +465,7 @@ type streamChunk struct {
 			} `json:"tool_calls"`
 		} `json:"delta"`
 		FinishReason *string `json:"finish_reason"`
+		NativeFinish *string `json:"native_finish_reason"`
 	} `json:"choices"`
 	Usage *Usage `json:"usage"`
 	Model string `json:"model"` // actual model from server (OpenRouter may route differently)
@@ -545,7 +560,7 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 	var rAcc reasoningAcc
 	captureReasoning := !reasoningReplayDisabled() // kill-switch stops capture too
 	var usage Usage
-	var finish string
+	var finish, native string
 	model := opt.Model // actual model from server (may differ from request due to routing)
 	var provider string
 
@@ -591,6 +606,9 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 		ch := chunk.Choices[0]
 		if ch.FinishReason != nil && *ch.FinishReason != "" {
 			finish = *ch.FinishReason
+		}
+		if ch.NativeFinish != nil && *ch.NativeFinish != "" {
+			native = *ch.NativeFinish
 		}
 		if ae := choiceError(finish, ch.Error); ae != nil {
 			// The partial assembled so far belongs to a failed generation; drop it.
@@ -645,7 +663,7 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 
 	resp2 := &Response{
 		Message:      Message{Role: "assistant", Content: content.String(), ToolCalls: toolCalls},
-		FinishReason: finish,
+		FinishReason: normalizeFinish(finish, native),
 		Usage:        usage,
 		Model:        model,
 	}

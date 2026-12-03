@@ -50,19 +50,20 @@ type Agent struct {
 	TotalCachedTokens int      // prompt tokens served from the provider cache (cost visibility)
 	ToolErrors        []string // tool results that came back as errors, for telemetry
 
-	msgs         []llm.Message // persistent conversation history (multi-turn)
-	applied      bool          // RequireApply: a mutating tool succeeded this Send (per-worker, unambiguous)
-	applyNudges  int           // RequireApply: nudges issued this Send (bounded by maxApplyNudges)
-	repeatMu     sync.Mutex
-	repeats      map[string]repeatRec // (tool+args) → last result fingerprint (loop-wander guard)
-	abortReason  string               // set by the repeat guard when a loop is beyond nudging; the step loop returns a partial
-	stuck        map[string]stuckRec  // tool → consecutive identical ERROR text despite CHANGED args
-	streamMu     sync.Mutex           // serializes live tool-output writes (concurrent dispatch)
-	todoMu       sync.Mutex
-	todos        []todoItem // in-task plan (todo_write); surfaced as "remaining plan" on a partial run
-	emptyNudges  int        // empty-answer re-prompts issued this Send (bounded to 1)
-	poisonNudges int        // poisoned-tool-call recoveries this Send (bounded to 1)
-	editsApplied int        // successful mutating tool calls this Send (envelope observability)
+	msgs          []llm.Message // persistent conversation history (multi-turn)
+	applied       bool          // RequireApply: a mutating tool succeeded this Send (per-worker, unambiguous)
+	applyNudges   int           // RequireApply: nudges issued this Send (bounded by maxApplyNudges)
+	repeatMu      sync.Mutex
+	repeats       map[string]repeatRec // (tool+args) → last result fingerprint (loop-wander guard)
+	abortReason   string               // set by the repeat guard when a loop is beyond nudging; the step loop returns a partial
+	stuck         map[string]stuckRec  // tool → consecutive identical ERROR text despite CHANGED args
+	streamMu      sync.Mutex           // serializes live tool-output writes (concurrent dispatch)
+	todoMu        sync.Mutex
+	todos         []todoItem // in-task plan (todo_write); surfaced as "remaining plan" on a partial run
+	emptyNudges   int        // empty-answer re-prompts issued this Send (bounded to 1)
+	poisonNudges  int        // poisoned-tool-call recoveries this Send (bounded to 1)
+	lengthRetries int        // max_tokens-truncation retries this Send (bounded by maxLengthRetries)
+	editsApplied  int        // successful mutating tool calls this Send (envelope observability)
 
 	skillMu        sync.Mutex
 	skillMemory    skillMemory   // reference context mirrored from the transcript, never an activation database
@@ -78,6 +79,23 @@ type Agent struct {
 // maxApplyNudges bounds the apply reminder so a genuine no-change code task is
 // never trapped: after this many nudges the loop completes normally.
 const maxApplyNudges = 1
+
+// maxLengthRetries bounds how often one Send re-issues a step whose completion
+// was truncated at max_tokens; maxCompletionTokens caps the doubled allowance.
+const (
+	maxLengthRetries    = 2
+	maxCompletionTokens = 32768
+)
+
+// truncatedUnusable reports a completion cut at max_tokens that carries nothing
+// the loop can act on: tool calls (their arguments may be cut mid-JSON) or an
+// empty answer. Truncated non-empty TEXT is kept — it is a real, partial answer.
+func truncatedUnusable(finish string, msg llm.Message) bool {
+	if finish != "length" {
+		return false
+	}
+	return len(msg.ToolCalls) > 0 || strings.TrimSpace(stripThink(msg.Content)) == ""
+}
 
 // DefaultMaxSteps bounds a single-role run when neither --steps nor a shared
 // budget sets a step cap. Was 12: a real document/MCP workflow needs ~3-4 tool
@@ -217,6 +235,7 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 	a.applyNudges = 0
 	a.emptyNudges = 0
 	a.poisonNudges = 0
+	a.lengthRetries = 0
 	a.editsApplied = 0
 	a.StepsTaken = 0
 
@@ -315,6 +334,20 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 
 		msg := resp.Message
 		msg.Role = "assistant"
+
+		// Cut at max_tokens with nothing usable: tool calls whose arguments are
+		// truncated, or no text at all (a reasoning model that spent the whole
+		// allowance thinking). Executing a truncated call is worse than useless,
+		// so drop the message and retry the step with a doubled allowance — it
+		// persists for the rest of the Send, since this model evidently needs it.
+		// The cost clamp above still bounds every call.
+		if truncatedUnusable(resp.FinishReason, msg) && a.lengthRetries < maxLengthRetries && opts.MaxTokens < maxCompletionTokens {
+			a.lengthRetries++
+			opts.MaxTokens = min(opts.MaxTokens*2, maxCompletionTokens)
+			a.msgs = append(a.msgs, llm.Message{Role: "user", Content: "(your previous reply was cut off at the output limit before it finished and has been discarded — keep your reasoning brief and write large files in parts, at most ~150 lines per tool call)"})
+			continue
+		}
+
 		sanitizeToolCallArgs(&msg)
 		a.msgs = append(a.msgs, msg)
 
