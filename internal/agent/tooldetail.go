@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/imhassla/open-agent/internal/llm"
 	"github.com/imhassla/open-agent/internal/tools"
@@ -19,11 +20,21 @@ const (
 	maxSnapshotFile = 2 << 20 // files larger than this are not diffed for display
 )
 
+// capDetail cuts s to about n bytes on a line boundary (never mid-rune), so a
+// capped diff stays parseable and a capped output stays valid UTF-8.
 func capDetail(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "\n…[truncated]"
+	cut := s[:n]
+	if i := strings.LastIndexByte(cut, '\n'); i > n/2 {
+		cut = cut[:i]
+	} else {
+		for len(cut) > 0 && !utf8.ValidString(cut) {
+			cut = cut[:len(cut)-1]
+		}
+	}
+	return cut + "\n~"
 }
 
 var exitStatusRe = regexp.MustCompile(`^exit error: exit status (\d+)`)
@@ -98,6 +109,11 @@ func diffSnapshots(snaps []fileSnap) (diff string, added, removed int, newFile b
 		if s.existed && after == s.before {
 			continue
 		}
+		if isBinary(s.before) || isBinary(after) {
+			sb.WriteString("F " + s.path + "\n!binary\n")
+			allNew = allNew && !s.existed
+			continue
+		}
 		body, add, rem := tools.NumberedDiff(s.before, after)
 		sb.WriteString("F " + s.path + "\n" + body)
 		added += add
@@ -108,4 +124,9 @@ func diffSnapshots(snaps []fileSnap) (diff string, added, removed int, newFile b
 		return "", 0, 0, false
 	}
 	return capDetail(sb.String(), maxDetailOutput), added, removed, allNew
+}
+
+// isBinary: a NUL byte in the first 8 KB (git's heuristic).
+func isBinary(s string) bool {
+	return strings.IndexByte(s[:min(len(s), 8<<10)], 0) >= 0
 }

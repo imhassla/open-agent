@@ -430,17 +430,23 @@ func (s *session) rewind(arg string) {
 	}
 }
 
+// beginTurn starts the UI's turn (status line) and returns the func that ends
+// it with this turn's spend in the footer.
+func (s *session) beginTurn() func() {
+	tok0, cost0 := s.tokens, s.cost
+	s.lastModel = ""
+	s.render.BeginTurn()
+	return func() {
+		s.render.EndTurn(ui.Stats{Tokens: s.tokens - tok0, Cost: s.cost - cost0, Model: s.lastModel})
+	}
+}
+
 // turn routes one user message: resolve intent (pin or classify) → converse (ask/code)
 // or orchestrate. A per-turn Ctrl-C aborts just this turn.
 func (s *session) turn(line string) {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
-	tok0, cost0 := s.tokens, s.cost
-	s.lastModel = ""
-	s.render.BeginTurn()
-	defer func() {
-		s.render.EndTurn(ui.Stats{Tokens: s.tokens - tok0, Cost: s.cost - cost0, Model: s.lastModel})
-	}()
+	defer s.beginTurn()()
 	if s.pin != "" {
 		s.converse(ctx, s.pin, line)
 		return
@@ -470,8 +476,9 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 	w, err := orchestrator.BuildWorker(role, s.deps, orchestrator.Options{
 		ModelOverride: s.model, MaxSteps: s.opts.maxSteps,
 		Streaming: !s.opts.noStream, StreamOut: s.render.TextWriter(), Budget: oneShotBudgetFor(s.opts, role),
-		ApproveEdit: s.editApprover(ctx, role), // P2 diff-preview gate (manual code-edit turns only)
-		Class:       orchestrator.ClassifyGoal(role, line),
+		ApproveEdit:   s.editApprover(ctx, role), // P2 diff-preview gate (manual code-edit turns only)
+		Class:         orchestrator.ClassifyGoal(role, line),
+		ProgressNotes: s.render.Interactive(),
 	})
 	if err != nil {
 		s.render.Printf("error: %v", err)
@@ -584,8 +591,12 @@ func (s *session) orchestrate(ctx context.Context, line string) {
 			s.manual = false // hands-off for the rest of the session
 		}
 	}
+	// The run prints its own progress, heartbeat and rollup to stderr: cells
+	// keep flowing, the live status line stays off until it is done.
+	s.render.StatusOff()
 	s.render.Resume()
 	terminal, runErr := executePlan(ctx, s.deps, plan, bb, dir, runID, bud, s.render)
+	s.render.StatusOn()
 	var folded string
 	switch {
 	case runErr != nil:
@@ -736,8 +747,10 @@ func (s *session) slash(line string) bool {
 		}
 		full, ok := s.render.Cell(n)
 		switch {
+		case s.render.LastCell() == 0:
+			fmt.Fprintln(os.Stderr, "/show: no cells yet")
 		case err != nil || !ok:
-			fmt.Fprintf(os.Stderr, "/show <#>: cells #1–#%d this session\n", s.render.LastCell())
+			fmt.Fprintf(os.Stderr, "/show <#>: cells #1–#%d this session (older ones are not kept)\n", s.render.LastCell())
 		default:
 			fmt.Println(full)
 		}
@@ -797,7 +810,9 @@ func (s *session) slash(line string) bool {
 			fmt.Println("usage: /do <goal>")
 		} else {
 			ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+			end := s.beginTurn()
 			s.orchestrate(ctx, arg)
+			end()
 			cancel()
 		}
 	default:

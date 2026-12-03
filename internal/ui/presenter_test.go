@@ -147,3 +147,132 @@ func TestRejectedEditIsNotShownAsSuccess(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+// Replay (events only) must number cells exactly like the live run, where
+// streamed text also ends an Explored batch: the agent's "say" marker carries
+// that boundary into the trace.
+func TestReplayNumberingMatchesLive(t *testing.T) {
+	script := func(r *rig, withText bool) {
+		r.tool("bash", map[string]any{"command": "ls"}, event.ToolDetail{Output: "a\nb\nc\nd\ne"})
+		r.tool("read_file", map[string]any{"path": "a.go"}, event.ToolDetail{Output: "x"})
+		if withText {
+			r.p.TextWriter().Write([]byte("Now look at b."))
+		}
+		r.p.Emit(event.Event{Kind: "say"})
+		r.tool("read_file", map[string]any{"path": "b.go"}, event.ToolDetail{Output: "y"})
+		r.tool("bash", map[string]any{"command": "go test"}, event.ToolDetail{Output: "1\n2\n3\n4\n5"})
+		r.p.Flush()
+	}
+	live, replay := newRig(true, false), newRig(false, false)
+	live.p.BeginTurn()
+	script(live, true)
+	script(replay, false)
+	if live.p.LastCell() != 4 || replay.p.LastCell() != 4 {
+		t.Fatalf("cells live=%d replay=%d, want 4 each", live.p.LastCell(), replay.p.LastCell())
+	}
+	for i := 1; i <= 4; i++ {
+		a, _ := live.p.Cell(i)
+		b, _ := replay.p.Cell(i)
+		if a != b {
+			t.Fatalf("cell #%d differs:\nlive   %q\nreplay %q", i, a, b)
+		}
+	}
+	live.p.EndTurn(Stats{})
+}
+
+// A note streamed before a tool batch must not suppress the status line for
+// the whole batch.
+func TestStatusLineReturnsAfterNote(t *testing.T) {
+	r := newRig(true, false)
+	r.p.BeginTurn()
+	r.p.TextWriter().Write([]byte("I'll run the tests."))
+	raw, _ := json.Marshal(map[string]any{"command": "go test ./..."})
+	r.p.Emit(event.Event{Kind: "tool", Tool: &event.ToolDetail{CallID: "x", Name: "bash", Args: string(raw)}})
+	if !strings.Contains(ansiRe.ReplaceAllString(r.err.String(), ""), "Running go test ./...") {
+		t.Fatalf("no status line after the note: %q", r.err.String())
+	}
+	r.p.EndTurn(Stats{})
+}
+
+func TestArgumentsAreSanitized(t *testing.T) {
+	r := newRig(true, false)
+	r.p.BeginTurn()
+	r.tool("read_file", map[string]any{"path": "a\x1b]52;c;cHduZWQ=\x07.go"}, event.ToolDetail{Output: "x"})
+	r.tool("edit_file", map[string]any{"path": "b\x1b[2J.go"}, event.ToolDetail{Added: 1,
+		Diff: "F b\x1b[2J.go\n+1 x\n"})
+	r.p.EndTurn(Stats{})
+	plain := ansiRe.ReplaceAllString(r.err.String(), "")
+	for _, bad := range []string{"\x1b", "\x07", "]52;"} {
+		if strings.Contains(plain, bad) || strings.Contains(r.err.String(), "]52;") {
+			t.Fatalf("unsanitized %q in output: %q", bad, r.err.String())
+		}
+	}
+	for i := 1; i <= r.p.LastCell(); i++ {
+		if full, _ := r.p.Cell(i); strings.ContainsAny(full, "\x1b\x07") {
+			t.Fatalf("cell #%d expansion unsanitized: %q", i, full)
+		}
+	}
+}
+
+func TestLiveOutputIsBoundedAndHandlesCR(t *testing.T) {
+	c := &call{}
+	c.addOutput(strings.Repeat("x", 1<<20))
+	if len(c.partial) > maxPartial {
+		t.Fatalf("partial grew to %d bytes", len(c.partial))
+	}
+	c.addOutput("\r 10%\r 50%\r 90%")
+	if got := strings.TrimSpace(c.partial); got != "90%" {
+		t.Fatalf("progress-bar tail = %q, want the latest frame", got)
+	}
+}
+
+func TestStatusLineNeverWiderThanTerminal(t *testing.T) {
+	r := newRig(true, false)
+	r.p.o.Width = func() int { return 60 }
+	r.p.BeginTurn()
+	r.clock = r.clock.Add(2 * time.Hour)
+	raw, _ := json.Marshal(map[string]any{"command": "make " + strings.Repeat("全", 40)})
+	r.p.Emit(event.Event{Kind: "tool", Tool: &event.ToolDetail{CallID: "x", Name: "bash", Args: string(raw)}})
+	r.p.Emit(event.Event{Kind: "toolout", Tool: &event.ToolDetail{CallID: "x", Output: strings.Repeat("y", 200) + "\n"}})
+	r.p.mu.Lock()
+	r.p.redraw()
+	r.p.mu.Unlock()
+	for _, frame := range strings.Split(r.err.String(), "\r\x1b[K") {
+		if w := displayWidth(ansiRe.ReplaceAllString(frame, "")); w > 59 {
+			t.Fatalf("status frame is %d columns on a 60-column terminal: %q", w, frame)
+		}
+	}
+	r.p.EndTurn(Stats{})
+}
+
+func TestPausedCellsWaitForResume(t *testing.T) {
+	r := newRig(false, false)
+	r.p.Pause()
+	r.tool("bash", map[string]any{"command": "true"}, event.ToolDetail{})
+	if r.err.Len() != 0 {
+		t.Fatalf("cell printed into a prompt: %q", r.err.String())
+	}
+	r.p.Resume()
+	if !strings.Contains(r.err.String(), "• Ran true") {
+		t.Fatalf("queued cell not printed on resume: %q", r.err.String())
+	}
+}
+
+func TestSignalKilledCommandIsAFailure(t *testing.T) {
+	r := newRig(false, false)
+	r.tool("bash", map[string]any{"command": "sleep 100"}, event.ToolDetail{Err: true,
+		Output: "exit error: signal: killed\n--- output ---\n"})
+	if !strings.Contains(r.err.String(), "• Ran sleep 100 ✗ killed") {
+		t.Fatalf("got %q", r.err.String())
+	}
+}
+
+func TestBinaryAndTruncatedDiff(t *testing.T) {
+	r := newRig(false, false)
+	r.tool("write_file", map[string]any{"path": "out.pdf"}, event.ToolDetail{Diff: "F out.pdf\n!binary\n"})
+	r.tool("edit_file", map[string]any{"path": "a.go"}, event.ToolDetail{Added: 1, Diff: "F a.go\n+1 x\n~\n…[truncated]\n"})
+	got := r.err.String()
+	if !strings.Contains(got, "• Edited out.pdf (binary)") || strings.Contains(got, "â") || strings.Contains(got, "truncated") {
+		t.Fatalf("got %q", got)
+	}
+}

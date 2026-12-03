@@ -403,7 +403,8 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 		// One-shot code runs are scripted (often --json): a worker that only
 		// DESCRIBES a change must be nudged to apply it, exactly like DAG code
 		// tasks — a prose 'success' with zero edits was observed in the field.
-		RequireApply: role == orchestrator.RoleCode,
+		RequireApply:  role == orchestrator.RoleCode,
+		ProgressNotes: pres.Interactive(),
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -472,8 +473,8 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 		io.WriteString(stream, strings.TrimRight(res.Answer, "\n")+"\n") // not live-streamed (--no-stream / salvaged partial)
 	}
 	stats := ui.Stats{Tokens: totalTokens, Cost: totalCost, Model: ag.Model}
-	if res != nil && res.StopReason != "" {
-		stats.Note = "partial: " + res.StopReason
+	if res != nil && res.Stopped {
+		stats.Note = strings.TrimSuffix("partial: "+res.StopReason, ": ")
 	}
 	pres.EndTurn(stats)
 	if runErr != nil {

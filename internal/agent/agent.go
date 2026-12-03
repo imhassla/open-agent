@@ -395,6 +395,12 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 
 		sanitizeToolCallArgs(&msg)
 		a.msgs = append(a.msgs, msg)
+		if strings.TrimSpace(msg.Content) != "" {
+			// Display marker: the model said something here. The terminal UI
+			// ends an "Explored" batch at it, and a replay of the trace must see
+			// it to number cells like the live run (the text itself isn't traced).
+			a.emit(event.Event{Kind: "say", TaskID: a.Label, Model: a.Model})
+		}
 
 		// Direct textual answer (no tool calls). finish_reason "length" means the
 		// provider cut the completion at max_tokens (incl. our budget clamp) — the
@@ -685,8 +691,10 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) llm.Message {
 	msg := a.dispatchCall(ctx, tc, &run)
 	det := &event.ToolDetail{CallID: tc.ID, Name: tc.Function.Name, Output: capDetail(run.output, maxDetailOutput),
 		Err: run.err, DurMS: time.Since(start).Milliseconds()}
-	if exit, ok := commandExit(run.output); ok {
-		det.Exit, det.Err = exit, true
+	if strings.HasPrefix(run.output, "exit error:") && tc.Function.Name == "bash" {
+		// Non-zero exit, or killed by a signal (cancel, OOM, segfault).
+		det.Err = true
+		det.Exit, _ = commandExit(run.output)
 	}
 	if len(snaps) > 0 && !run.err {
 		det.Diff, det.Added, det.Removed, det.NewFile = diffSnapshots(snaps)

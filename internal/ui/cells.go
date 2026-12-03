@@ -55,12 +55,31 @@ func argString(args map[string]any, keys ...string) string {
 	return ""
 }
 
+// parseArgs decodes a call's arguments with every string sanitized: they come
+// from the model (steerable by injected content) and end up in cell headers,
+// the status line and expansions.
 func parseArgs(raw string) map[string]any {
 	var m map[string]any
-	if json.Unmarshal([]byte(raw), &m) != nil {
+	if json.Unmarshal([]byte(raw), &m) != nil || m == nil {
 		return map[string]any{}
 	}
-	return m
+	return cleanValue(m).(map[string]any)
+}
+
+func cleanValue(v any) any {
+	switch t := v.(type) {
+	case string:
+		return clean(t)
+	case map[string]any:
+		for k, x := range t {
+			t[k] = cleanValue(x)
+		}
+	case []any:
+		for i, x := range t {
+			t[i] = cleanValue(x)
+		}
+	}
+	return v
 }
 
 // cellOut is a rendered cell: the collapsed preview lines, the full expansion,
@@ -144,6 +163,8 @@ func renderRan(st style, c *call, d *event.ToolDetail, width int, verbose bool) 
 			why = fmt.Sprintf("exit %d", d.Exit)
 		case strings.Contains(d.Output, "timed out"):
 			why = "timed out"
+		case strings.HasPrefix(d.Output, "exit error: signal: "):
+			why = clip(clean(strings.SplitN(strings.TrimPrefix(d.Output, "exit error: signal: "), "\n", 2)[0]), 24)
 		}
 		meta = st.red(" ✗ "+why) + meta
 		if strings.HasPrefix(out, "ERROR: ") {
@@ -191,19 +212,27 @@ type fileDiff struct {
 	path     string
 	lines    []string
 	add, rem int
+	binary   bool
 }
 
 func parseDiff(diff string) []fileDiff {
 	var files []fileDiff
 	for _, l := range strings.Split(strings.TrimRight(diff, "\n"), "\n") {
 		if strings.HasPrefix(l, "F ") {
-			files = append(files, fileDiff{path: l[2:]})
+			files = append(files, fileDiff{path: clean(l[2:])})
 			continue
 		}
 		if len(files) == 0 || l == "" {
 			continue
 		}
 		f := &files[len(files)-1]
+		if l == "!binary" {
+			f.binary = true
+			continue
+		}
+		if l[0] != '+' && l[0] != '-' && l[0] != ' ' && l != "~" {
+			continue // a truncation marker or anything unexpected
+		}
 		f.lines = append(f.lines, l)
 		switch l[0] {
 		case '+':
@@ -216,6 +245,9 @@ func parseDiff(diff string) []fileDiff {
 }
 
 func counts(st style, add, rem int) string {
+	if add < 0 {
+		return st.dim("(binary)")
+	}
 	parts := []string{}
 	if add > 0 || rem == 0 {
 		parts = append(parts, st.green(fmt.Sprintf("+%d", add)))
@@ -286,7 +318,11 @@ func renderEdited(st style, c *call, d *event.ToolDetail, width int, verbose boo
 	var out cellOut
 	var head string
 	if len(files) == 1 {
-		head = st.green("•") + " " + st.bold(verb) + " " + clip(files[0].path, width-20) + " " + counts(st, d.Added, d.Removed)
+		add := d.Added
+		if files[0].binary {
+			add = -1
+		}
+		head = st.green("•") + " " + st.bold(verb) + " " + clip(files[0].path, width-20) + " " + counts(st, add, d.Removed)
 	} else {
 		head = st.green("•") + " " + st.bold(verb) + fmt.Sprintf(" %d files ", len(files)) + counts(st, d.Added, d.Removed)
 	}
@@ -294,12 +330,16 @@ func renderEdited(st style, c *call, d *event.ToolDetail, width int, verbose boo
 	var shown []string
 	budget := previewDiff
 	for i, f := range files {
-		fmt.Fprintf(&full, "%s %s\n", f.path, counts(style{}, f.add, f.rem))
+		fa := f.add
+		if f.binary {
+			fa = -1
+		}
+		fmt.Fprintf(&full, "%s %s\n", f.path, counts(style{}, fa, f.rem))
 		if len(files) > 1 {
 			if i > 0 {
 				shown = append(shown, "")
 			}
-			shown = append(shown, clip(f.path, width-16)+" "+counts(st, f.add, f.rem))
+			shown = append(shown, clip(f.path, width-16)+" "+counts(st, fa, f.rem))
 		}
 		hidden := 0
 		for _, l := range f.lines {
@@ -410,7 +450,7 @@ func renderExplored(st style, items []exploreItem, width int, verbose bool) cell
 // clipStyled clips a row that may contain ANSI codes by its visible text.
 func clipStyled(s string, n int) string {
 	plain := ansiRe.ReplaceAllString(s, "")
-	if len([]rune(plain)) <= n {
+	if displayWidth(plain) <= n {
 		return s
 	}
 	return clip(plain, n)
@@ -455,7 +495,7 @@ func renderPlan(st style, c *call, width int) cellOut {
 
 // renderGeneric covers every other tool (MCP servers, memory, consensus…).
 func renderGeneric(st style, c *call, d *event.ToolDetail, digest string, width int, verbose bool) cellOut {
-	name := c.name
+	name := clean(c.name)
 	if s, ok := c.args["name"].(string); ok && strings.HasSuffix(name, "call") {
 		name = strings.TrimSuffix(strings.TrimSuffix(name, "call"), "_") + "." + s // pdfcraft__call(name=x) → pdfcraft.x
 	}
@@ -465,7 +505,7 @@ func renderGeneric(st style, c *call, d *event.ToolDetail, digest string, width 
 	}
 	head := bullet + " " + st.bold("Called") + " " + clip(name, width/2)
 	if digest != "" {
-		head += st.dim(" " + clip(digest, width-len([]rune(name))-12))
+		head += st.dim(" " + clip(digest, width-displayWidth(name)-12))
 	}
 	ls := lines(strings.TrimPrefix(d.Output, "ERROR: "))
 	o := cellOut{full: clean(c.name + " " + c.rawArgs + "\n" + d.Output)}

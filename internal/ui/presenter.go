@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/imhassla/open-agent/internal/event"
 )
@@ -26,10 +27,20 @@ type Options struct {
 	now  func() time.Time
 }
 
-// A nil *Presenter is a valid "no UI": every method is a no-op.
-//
+// maxKeptCells bounds the full expansions a long session keeps for /show.
+const maxKeptCells = 500
+
+// maxPartial bounds the live output kept per running command (status tail).
+const maxPartial = 1024
+
 // Presenter turns agent events and streamed text into terminal cells. It is
 // safe for concurrent use (parallel tool calls and DAG workers emit at once).
+// A nil *Presenter is a valid "no UI": every method is a no-op.
+//
+// Cell numbering is a pure function of the event stream (tool events plus the
+// "say" marker the agent emits for every model message with text), so
+// `open-agent show` replaying events.jsonl numbers cells exactly as the live
+// run did.
 type Presenter struct {
 	o  Options
 	st style
@@ -50,7 +61,9 @@ type Presenter struct {
 	// status line
 	turnStart time.Time
 	active    bool
-	paused    bool
+	paused    bool     // an interactive prompt owns the terminal: no status, cells queued
+	statusOff bool     // someone else prints freely (a planned run): no status line
+	queued    []string // cell lines printed while paused
 	drawn     bool
 	frame     int
 	stop      chan struct{}
@@ -66,6 +79,9 @@ func New(o Options) *Presenter {
 		groups: map[string][]exploreItem{}, cells: map[int]string{}}
 }
 
+// Interactive reports whether the presenter drives a terminal (TTY mode).
+func (p *Presenter) Interactive() bool { return p != nil && p.o.TTY }
+
 func (p *Presenter) width() int {
 	w := 100
 	if p.o.Width != nil {
@@ -74,6 +90,17 @@ func (p *Presenter) width() int {
 		}
 	}
 	return max(w, 40)
+}
+
+// rawWidth is the real terminal width (no floor) for the status line, which
+// must never wrap.
+func (p *Presenter) rawWidth() int {
+	if p.o.Width != nil {
+		if n := p.o.Width(); n > 0 {
+			return n
+		}
+	}
+	return 100
 }
 
 // SetVerbose switches between collapsed and fully expanded cells.
@@ -117,7 +144,8 @@ func (p *Presenter) LastCell() int {
 	return p.nextID
 }
 
-// Emit is the event sink: tool start/output/end, DAG task and skill events.
+// Emit is the event sink: tool start/output/end, message markers, DAG task
+// and skill events.
 func (p *Presenter) Emit(e event.Event) {
 	if p == nil {
 		return
@@ -125,11 +153,17 @@ func (p *Presenter) Emit(e event.Event) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	switch e.Kind {
+	case "say":
+		// The model said something: an Explored batch before it is complete.
+		// (Live, streamed text already flushed it; this keeps replay identical
+		// and covers non-streamed turns.)
+		p.flushAll()
 	case "tool":
 		if e.Tool == nil {
 			return
 		}
-		p.calls[e.Tool.CallID] = &call{id: e.Tool.CallID, name: e.Tool.Name, task: e.TaskID,
+		p.closeText() // the note before a tool batch is done; the status line returns
+		p.calls[e.Tool.CallID] = &call{id: e.Tool.CallID, name: clean(e.Tool.Name), task: clean(e.TaskID),
 			args: parseArgs(e.Tool.Args), rawArgs: e.Tool.Args, start: p.o.now()}
 		p.redraw()
 	case "toolout":
@@ -137,17 +171,7 @@ func (p *Presenter) Emit(e event.Event) {
 			return
 		}
 		if c := p.calls[e.Tool.CallID]; c != nil {
-			c.partial += e.Tool.Output
-			if i := strings.LastIndexByte(c.partial, '\n'); i >= 0 {
-				done := strings.TrimRight(c.partial[:i], "\n")
-				if j := strings.LastIndexByte(done, '\n'); j >= 0 {
-					done = done[j+1:]
-				}
-				if t := strings.TrimSpace(clean(done)); t != "" {
-					c.tail = t
-				}
-				c.partial = c.partial[i+1:]
-			}
+			c.addOutput(e.Tool.Output)
 		}
 	case "toolres":
 		if e.Tool == nil {
@@ -156,22 +180,56 @@ func (p *Presenter) Emit(e event.Event) {
 		c := p.calls[e.Tool.CallID]
 		delete(p.calls, e.Tool.CallID)
 		if c == nil {
-			c = &call{id: e.Tool.CallID, name: e.Tool.Name, task: e.TaskID, args: map[string]any{}}
+			c = &call{id: e.Tool.CallID, name: clean(e.Tool.Name), task: clean(e.TaskID), args: map[string]any{}}
 		}
 		p.finish(c, e.Tool)
 	case "task":
-		p.flushGroup(e.TaskID)
+		task := clean(e.TaskID)
+		p.flushGroup(task)
 		switch e.Text {
 		case "start":
-			p.printLines(p.st.dim(fmt.Sprintf("▶ %s (%s)", e.TaskID, e.Model)))
+			p.printLines(p.st.dim(fmt.Sprintf("▶ %s (%s)", task, clean(e.Model))))
 		case "done":
-			p.printLines(p.st.dim(fmt.Sprintf("✓ %s · %d tok · $%.4f", e.TaskID, e.Tokens, e.Cost)))
+			p.printLines(p.st.dim(fmt.Sprintf("✓ %s · %d tok · $%.4f", task, e.Tokens, e.Cost)))
 		default:
-			p.printLines(p.st.dim("· " + e.TaskID + ": " + clip(clean(e.Text), p.width()-6)))
+			p.printLines(p.st.dim("· " + task + ": " + clip(clean(e.Text), p.width()-6)))
 		}
 	case "skill_load", "skill_read":
 		p.printLines(p.st.dim("✓ " + clip(clean(e.Text), p.width()-4)))
 	}
+}
+
+// addOutput keeps the newest line of a running command's live output for the
+// status line. A carriage return (progress bars) counts as a line break, and
+// at most maxPartial bytes of an unterminated line are kept, so output without
+// newlines can't grow this without bound.
+func (c *call) addOutput(chunk string) {
+	c.partial += strings.ReplaceAll(chunk, "\r", "\n")
+	if i := strings.LastIndexByte(c.partial, '\n'); i >= 0 {
+		done := strings.TrimRight(c.partial[:i], "\n")
+		if j := strings.LastIndexByte(done, '\n'); j >= 0 {
+			done = done[j+1:]
+		}
+		if t := strings.TrimSpace(clean(tailBytes(done, maxPartial))); t != "" {
+			c.tail = t
+		}
+		c.partial = c.partial[i+1:]
+	}
+	c.partial = tailBytes(c.partial, maxPartial)
+}
+
+// tailBytes keeps the last n bytes of s, starting on a rune boundary.
+func tailBytes(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	s = s[len(s)-n:]
+	for i := 0; i < len(s) && i < 4; i++ {
+		if s[i]&0xC0 != 0x80 {
+			return s[i:]
+		}
+	}
+	return s
 }
 
 // finish renders a completed tool call: lookups join the open Explored batch,
@@ -187,7 +245,7 @@ func (p *Presenter) finish(c *call, d *event.ToolDetail) {
 		return
 	}
 	p.flushGroup(c.task)
-	w := p.width() - len(taskTag(c.task))
+	w := p.width() - displayWidth(taskTag(c.task))
 	var o cellOut
 	switch {
 	case c.name == "bash":
@@ -243,6 +301,7 @@ func (p *Presenter) emitCell(task string, o cellOut) {
 	p.nextID++
 	id := p.nextID
 	p.cells[id] = o.full
+	delete(p.cells, id-maxKeptCells)
 	pre := o.preview
 	if o.truncated && !p.o.Verbose && len(pre) > 0 {
 		pre = append([]string{}, pre...)
@@ -264,7 +323,7 @@ func (p *Presenter) flushGroup(task string) {
 		return
 	}
 	delete(p.groups, task)
-	p.emitCell(task, renderExplored(p.st, items, p.width()-len(taskTag(task)), p.o.Verbose))
+	p.emitCell(task, renderExplored(p.st, items, p.width()-displayWidth(taskTag(task)), p.o.Verbose))
 }
 
 func (p *Presenter) flushAll() {
@@ -279,8 +338,13 @@ func (p *Presenter) flushAll() {
 }
 
 // printLines writes whole lines to Err, closing any open text message and
-// keeping the status line below them.
+// keeping the status line below them. While an interactive prompt owns the
+// terminal (paused) the lines are queued and printed on Resume.
 func (p *Presenter) printLines(ls ...string) {
+	if p.paused {
+		p.queued = append(p.queued, ls...)
+		return
+	}
 	p.closeText()
 	p.clearStatus()
 	for _, l := range ls {
@@ -307,18 +371,24 @@ func (t textWriter) Write(b []byte) (int, error) {
 	p := t.p
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.o.TTY {
-		if !p.textOpen {
-			p.flushAll()
-			p.textOpen = true
+	if !p.textOpen {
+		if strings.TrimSpace(string(b)) == "" && !p.o.TTY {
+			_, err := p.o.Out.Write(b)
+			return len(b), err
 		}
+		if strings.TrimSpace(string(b)) != "" {
+			// Visible text starts a message: what was explored before it is done.
+			p.flushAll()
+			p.clearStatus()
+			p.textOpen, p.atLineStart, p.pendingNL, p.wroteText = true, true, 0, false
+		}
+	}
+	if !p.o.TTY {
 		_, err := p.o.Out.Write(b)
 		return len(b), err
 	}
 	if !p.textOpen {
-		p.flushAll()
-		p.clearStatus()
-		p.textOpen, p.atLineStart, p.pendingNL, p.wroteText = true, true, 0, false
+		return len(b), nil // leading whitespace of a message not yet started
 	}
 	var sb strings.Builder
 	for _, r := range string(b) {
@@ -329,6 +399,9 @@ func (t textWriter) Write(b []byte) (int, error) {
 			continue
 		}
 		if r == '\r' {
+			continue
+		}
+		if !p.wroteText && unicode.IsSpace(r) {
 			continue
 		}
 		if p.pendingNL > 0 {
@@ -375,8 +448,9 @@ func (p *Presenter) BeginTurn() {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.closeText()
 	p.turnStart, p.active, p.tools, p.hidden = p.o.now(), true, 0, false
-	p.paused = false // a turn that ended inside a prompt must not stay paused
+	p.paused, p.statusOff = false, false // a turn that ended inside a prompt must not stay paused
 	if p.o.TTY && p.stop == nil {
 		p.stop = make(chan struct{})
 		go p.tick(p.stop)
@@ -415,6 +489,8 @@ func (p *Presenter) EndTurn(s Stats) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.paused = false
+	p.flushQueued()
 	p.flushAll()
 	p.closeText()
 	p.clearStatus()
@@ -458,7 +534,8 @@ func shortModel(m string) string {
 	return m
 }
 
-// Flush prints any pending Explored batch (end of a replayed trace).
+// Flush prints any pending Explored batch and closes open text (the end of a
+// replayed trace, or of a turn driven outside BeginTurn/EndTurn).
 func (p *Presenter) Flush() {
 	if p == nil {
 		return
@@ -469,7 +546,9 @@ func (p *Presenter) Flush() {
 	p.closeText()
 }
 
-// Pause hides the status line for an interactive prompt; Resume restores it.
+// Pause hands the terminal to an interactive prompt: the status line is
+// cleared and cells finishing meanwhile (parallel tool calls) are queued
+// instead of printed into the prompt. Resume prints them and restores the line.
 func (p *Presenter) Pause() {
 	if p == nil {
 		return
@@ -489,6 +568,39 @@ func (p *Presenter) Resume() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.paused = false
+	p.flushQueued()
+	p.redraw()
+}
+
+func (p *Presenter) flushQueued() {
+	if len(p.queued) == 0 {
+		return
+	}
+	q := p.queued
+	p.queued = nil
+	p.printLines(q...)
+}
+
+// StatusOff hides the live status line while other code prints to the
+// terminal directly (a planned run's progress and rollup); cells still print.
+// StatusOn brings it back.
+func (p *Presenter) StatusOff() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.clearStatus()
+	p.statusOff = true
+}
+
+func (p *Presenter) StatusOn() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.statusOff = false
 	p.redraw()
 }
 
@@ -513,20 +625,27 @@ func (p *Presenter) clearStatus() {
 
 // redraw repaints the status line in place: spinner, what is happening now,
 // elapsed time and the interrupt hint, then the newest line of a running
-// command's output. Never while text is mid-stream or a prompt is open.
+// command's output. Never while text is mid-stream, a prompt is open or
+// someone else owns the terminal; never wider than the terminal (a wrapped
+// status line can't be cleared with \r and would spam the scrollback).
 func (p *Presenter) redraw() {
-	if !p.o.TTY || !p.active || p.paused || p.textOpen {
+	if !p.o.TTY || !p.active || p.paused || p.statusOff || p.textOpen {
 		return
 	}
-	label := p.activity()
+	avail := p.rawWidth() - 1
 	elapsed := fmtElapsed(p.o.now().Sub(p.turnStart))
-	line := p.st.accent(spinner[p.frame%len(spinner)]) + " " + label + p.st.dim(" ("+elapsed+" · ctrl+c to interrupt)")
-	plainLen := len([]rune(label)) + len(elapsed) + 26
-	if tail := p.runningTail(); tail != "" && p.width()-plainLen > 12 {
-		line += p.st.dim("  │ " + clip(tail, p.width()-plainLen-5))
+	hint := " (" + elapsed + " · ctrl+c to interrupt)"
+	if displayWidth(hint)+12 > avail {
+		hint = " (" + elapsed + ")"
 	}
-	if !p.st.color {
-		line = clip(ansiRe.ReplaceAllString(line, ""), p.width()-1)
+	label := clip(p.activity(), avail-2-displayWidth(hint))
+	used := 2 + displayWidth(label) + displayWidth(hint)
+	if used > avail {
+		return // too narrow to say anything useful
+	}
+	line := p.st.accent(spinner[p.frame%len(spinner)]) + " " + label + p.st.dim(hint)
+	if tail := p.runningTail(); tail != "" && avail-used > 12 {
+		line += p.st.dim("  │ " + clip(tail, avail-used-4))
 	}
 	io.WriteString(p.o.Err, "\r\x1b[K"+line)
 	p.drawn = true
@@ -541,7 +660,6 @@ func (p *Presenter) activity() string {
 		}
 	}
 	sort.Slice(running, func(i, j int) bool { return running[i].start.Before(running[j].start) })
-	w := p.width() / 2
 	// Name the one real action; lookups running beside it are just "exploring".
 	var acting []*call
 	for _, c := range running {
@@ -551,7 +669,7 @@ func (p *Presenter) activity() string {
 	}
 	switch {
 	case len(acting) == 1:
-		return clip(taskTag(acting[0].task)+describeRunning(acting[0]), w)
+		return taskTag(acting[0].task) + describeRunning(acting[0])
 	case len(acting) > 1:
 		return fmt.Sprintf("Running %d tools", len(acting))
 	case len(running) > 0 || len(p.groups) > 0:

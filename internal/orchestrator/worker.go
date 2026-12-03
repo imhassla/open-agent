@@ -38,6 +38,10 @@ type Options struct {
 	// orchestrator code tasks — NOT by the multi-turn REPL (where read-only/question
 	// turns must not be nudged) nor by spawned/exploratory subagents.
 	RequireApply bool
+	// ProgressNotes asks a code worker for a one-line note before each tool
+	// batch and a summary without re-pasted output — for a person watching the
+	// interactive terminal UI only.
+	ProgressNotes bool
 
 	// ApproveEdit gates each write_file/edit_file through a diff-preview approval (P2).
 	// Set ONLY by the interactive session in manual mode (single-threaded console).
@@ -238,6 +242,9 @@ func BuildWorker(role Role, d *Deps, o Options) (*agent.Agent, error) {
 	// 57/57 runs). Only entries relevant to the task cost prompt space; an empty
 	// store gets a one-liner so the model still knows memory_store exists.
 	system := rt.System + addendum
+	if o.ProgressNotes && role == RoleCode {
+		system += progressNotes
+	}
 	if d.Mem != nil {
 		if note := memoryPrompt(d.Mem, workerTask(o)); note != "" {
 			system += "\n\n" + note
