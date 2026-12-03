@@ -9,16 +9,15 @@ import (
 
 func TestAdaptiveForModel(t *testing.T) {
 	// Qwen: coder params family-wide, any role.
-	if _, p := adaptiveForModel("qwen/qwen3-coder-next", RoleCode); p.Temp != 0.7 || p.TopP != 0.8 || p.TopK != 20 {
+	if _, p := adaptiveForModel(llm.QwenCoder, RoleCode); p.Temp != 0.7 || p.TopP != 0.8 || p.TopK != 20 {
 		t.Fatalf("qwen = %+v", p)
 	}
-	// Qwen thinking variant: the thinking card's values, not the coder card's
-	// (regression: plan/research route qwen3-max-thinking).
-	if _, p := adaptiveForModel("qwen/qwen3-max-thinking", RolePlan); p.Temp != 0.6 || p.TopP != 0.95 {
+	// Qwen thinking card: the thinking card's values, not the coder card's.
+	if _, p := adaptiveForModel(llm.QwenReason, RolePlan); p.Temp != 0.6 || p.TopP != 0.95 {
 		t.Fatalf("qwen thinking = %+v", p)
 	}
 	// GLM: temperature ONLY (their docs: set one of temp/top_p, not both).
-	if _, p := adaptiveForModel("z-ai/glm-5.1", RoleCode); p.Temp != 1.0 || p.TopP != 0 {
+	if _, p := adaptiveForModel(llm.GLMCoder, RoleCode); p.Temp != 1.0 || p.TopP != 0 {
 		t.Fatalf("glm = %+v", p)
 	}
 	// MiniMax: full triple + the tool-discipline addendum on CODE only.
@@ -33,18 +32,15 @@ func TestAdaptiveForModel(t *testing.T) {
 		t.Fatalf("minimax ask should have no addendum, got %q", add)
 	}
 	// DeepSeek: explicit-greedy sentinel for CODE only.
-	if _, p := adaptiveForModel("deepseek/deepseek-chat-v3.2", RoleCode); p.Temp != -1 {
+	if _, p := adaptiveForModel(llm.DeepSeekCoder, RoleCode); p.Temp != -1 {
 		t.Fatalf("deepseek code = %+v", p)
 	}
-	if _, p := adaptiveForModel("deepseek/deepseek-chat-v3.2", RoleAsk); p != (sampling{}) {
+	if _, p := adaptiveForModel(llm.DeepSeekCoder, RoleAsk); p != (sampling{}) {
 		t.Fatalf("deepseek ask should be provider default, got %+v", p)
 	}
-	// Moonshot: 0.6 instruct, 1.0 thinking.
+	// Moonshot: 0.6 (K2 cards).
 	if _, p := adaptiveForModel("moonshotai/kimi-k2.6", RoleCode); p.Temp != 0.6 {
 		t.Fatalf("kimi instruct = %+v", p)
-	}
-	if _, p := adaptiveForModel("moonshotai/kimi-k2-thinking", RoleResearch); p.Temp != 1.0 {
-		t.Fatalf("kimi thinking = %+v", p)
 	}
 	// Mistral: 0.15.
 	if _, p := adaptiveForModel("mistralai/codestral-2508", RoleCode); p.Temp != 0.15 {
@@ -67,15 +63,12 @@ func TestAdaptiveForModel(t *testing.T) {
 			}
 		}
 	}
-	// Google: gemini-3 forbidden to override (the gemini-2.5 branch is gone).
-	if _, p := adaptiveForModel("google/gemini-2.5-pro", RoleCode); p != (sampling{}) {
-		t.Fatalf("gemini-2.5 branch should be removed, got %+v", p)
-	}
-	if _, p := adaptiveForModel("google/gemini-3-pro", RoleCode); p != (sampling{}) {
+	// Google: gemini-3 forbidden to override.
+	if _, p := adaptiveForModel("google/gemini-3.8-flash", RoleCode); p != (sampling{}) {
 		t.Fatalf("gemini-3 must keep provider defaults, got %+v", p)
 	}
 	// Unknown provider: untouched.
-	if add, p := adaptiveForModel("openai/gpt-5.2", RoleCode); add != "" || p != (sampling{}) {
+	if add, p := adaptiveForModel("unknown/some-model", RoleCode); add != "" || p != (sampling{}) {
 		t.Fatalf("unknown provider must get no overrides: %q %+v", add, p)
 	}
 

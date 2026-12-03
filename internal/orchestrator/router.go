@@ -90,7 +90,7 @@ var adaptiveOff = os.Getenv("OPEN_AGENT_ADAPTIVE") == "0"
 //     platform guide adds the tool-discipline + long-task pacing lines.
 //   - DeepSeek API parameter table: coding 0.0 (explicit greedy — the <0
 //     sentinel); non-coding recommendations are ~1.0+, so only code overrides.
-//   - Moonshot K2 cards: temp 0.6 for Instruct; 1.0 for the Thinking variant.
+//   - Moonshot K2 cards: temp 0.6.
 //   - Mistral Devstral cards: temp 0.15 in every official example.
 //   - xAI grok-code guide: reasoning model — send NO sampling overrides.
 //   - Google: Gemini 3 docs FORBID overriding sampling — no entry (the
@@ -107,7 +107,7 @@ func adaptiveForModel(model string, role Role) (addendum string, p sampling) {
 	}
 	switch provider := strings.SplitN(model, "/", 2)[0]; provider {
 	case "qwen":
-		if strings.Contains(model, "thinking") || model == llm.QwenReason {
+		if model == llm.QwenReason {
 			// Qwen3 thinking-mode card: 0.6 / top_p 0.95 (and never greedy) —
 			// distinct from the non-thinking/Coder card below.
 			p = sampling{Temp: 0.6, TopP: 0.95, TopK: 20}
@@ -126,11 +126,7 @@ func adaptiveForModel(model string, role Role) (addendum string, p sampling) {
 			p = sampling{Temp: -1} // their own table: coding = 0.0
 		}
 	case "moonshotai":
-		if strings.Contains(model, "thinking") {
-			p = sampling{Temp: 1.0}
-		} else {
-			p = sampling{Temp: 0.6}
-		}
+		p = sampling{Temp: 0.6}
 	case "mistralai":
 		p = sampling{Temp: 0.15}
 	}
