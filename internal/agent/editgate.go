@@ -103,6 +103,9 @@ func previewEdit(name string, args map[string]any) (path, before, after string, 
 	switch name {
 	case "write_file":
 		before, after, isNew, err = tools.WriteFilePreview(path, argStr(args, "content"))
+		if err == nil && argBool(args, "append") {
+			after = before + argStr(args, "content")
+		}
 	case "edit_file":
 		before, after, err = tools.EditFilePreview(path, argStr(args, "old_string"), argStr(args, "new_string"), argBool(args, "replace_all"))
 	case "go_fmt":

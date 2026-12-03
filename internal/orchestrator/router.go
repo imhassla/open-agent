@@ -351,12 +351,19 @@ for changes of a few lines. When one change means SEVERAL small edits (across fi
 them in a single apply_patch call — a list of {path, search, replace} blocks, each search copied verbatim
 and unique in its file; the batch is all-or-nothing, so a failed block never half-applies. Keep every single
 write_file/edit_file call SMALL (at most ~150 lines): providers reject oversized tool calls, which kills
-the whole run — build large files section by section across several calls instead. After editing, build
+the whole run — write a large new file in parts (write_file the first part, then write_file with
+append=true for each next part). After editing, build
 and/or run tests with bash to verify. Implement the GENERAL solution: never hardcode a test's expected
 value, special-case its specific inputs, or otherwise satisfy a check without genuinely solving the task —
 a green gate on gamed code is a failure. When the task is complete and verified, call final_answer with a
-concise summary of what changed and the verification. For non-trivial functions or algorithms where
-correctness matters, use code_consensus to generate a best-of-N solution rather than writing it in one shot.`
+concise summary of what changed and the verification.`
+
+	// consensusHint steers code workers to code_consensus. Not for the lean
+	// family: there one consensus call (deepseek + a premium coder + GLM + a
+	// judge) costs several whole lean tasks; write, then test.
+	consensusHint = `
+For non-trivial functions or algorithms where correctness matters, use code_consensus to generate a
+best-of-N solution rather than writing it in one shot.`
 
 	// progressNotes is appended to a code worker's system prompt when a person
 	// watches the terminal UI (see Options.ProgressNotes) — never for --json or

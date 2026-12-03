@@ -100,10 +100,16 @@ func CoreTools() *Registry {
 		Applies: true,
 		Def: schema("write_file",
 			"Write content to a file (creates parent dirs, overwrites if present). For an existing "+
-				"file prefer edit_file unless you intend a full rewrite.",
-			obj(props{"path": str("Path to write"), "content": str("Full file content")}, "path", "content")),
+				"file prefer edit_file unless you intend a full rewrite. With append=true the content is added "+
+				"to the end of the file instead — write a large new file in parts: the first part, then appends.",
+			obj(props{"path": str("Path to write"), "content": str("Full file content (or the part to append)"),
+				"append": boolean("Append to the end of the file instead of overwriting (default false)")}, "path", "content")),
 		Handler: func(ctx context.Context, a map[string]any) (string, error) {
-			return tools.WriteFile(argPath(a, "path", "file", "filename", "filepath"), argStr(a, "content"))
+			path, content := argPath(a, "path", "file", "filename", "filepath"), argStr(a, "content")
+			if argBool(a, "append") {
+				return tools.AppendFile(path, content)
+			}
+			return tools.WriteFile(path, content)
 		},
 	})
 
@@ -374,8 +380,9 @@ func CoreTools() *Registry {
 		Def: schema("todo_write",
 			"Maintain a short PLAN for a multi-step task: pass the full todo list each time (it replaces the "+
 				"previous one). Mark exactly one item in_progress as you work and flip items to done when finished. "+
-				"Use it at the start of any task that takes several steps, and update it as you go — it keeps you on "+
-				"track across a long task and lets a resumed session see what's left. Skip it for trivial one-step work.",
+				"Use it at the start of any task that takes several steps; update it only ALONGSIDE other tool calls — "+
+				"never as a call of its own, and never just to mark items done before final_answer (each lone update "+
+				"costs a full step). It lets a resumed session see what's left. Skip it for trivial one-step work.",
 			obj(props{"todos": objArr("The full ordered list of steps",
 				props{"content": str("What the step does"), "status": str("pending | in_progress | done")},
 				"content", "status")}, "todos")),

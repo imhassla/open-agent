@@ -24,11 +24,20 @@ func TestHeuristicIntent(t *testing.T) {
 		{"add a --json flag to the scanner package", IntentCodeEdit, true},
 		{"rename Foo to Bar in selector.go", IntentCodeEdit, true},
 		{"implement the `Reverse` function", IntentCodeEdit, true},
-		// confident orchestrate (multi-step / whole-system)
-		{"rewrite the scanner as a worker pool", IntentOrchestrate, true},
-		{"add a socks relay and then build a port scanner", IntentOrchestrate, true},
-		{"migrate the service to gRPC", IntentOrchestrate, true},
-		{"1. add config 2. add db 3. add api", IntentOrchestrate, true},
+		// multi-step signals only LEAN orchestrate — the model decides (a pasted
+		// traceback or "…, and add a test" is usually one code turn)
+		{"rewrite the scanner as a worker pool", IntentOrchestrate, false},
+		{"add a socks relay and then build a port scanner", IntentOrchestrate, false},
+		{"migrate the service to gRPC", IntentOrchestrate, false},
+		{"1. add config 2. add db 3. add api", IntentOrchestrate, false},
+		{"fix this:\npanic: boom\nmain.go:12", IntentOrchestrate, false},
+		{"fix the off-by-one in sum.go, and add a test", IntentOrchestrate, false},
+		// a polite request is a request, not a question
+		{"can you make the script in cli.py faster?", IntentCodeEdit, true},
+		{"could you please add a --verbose flag to cli.py?", IntentCodeEdit, true},
+		// Russian change verbs
+		{"добавь в calc.go функцию Sub", IntentCodeEdit, true},
+		{"можешь исправить тест в sum_test.go?", IntentCodeEdit, true},
 		// non-confident leans (verb w/o referent → code lean; vague → ask lean)
 		{"add a note about the limitation", IntentCodeEdit, false},
 		{"the timeout handling", IntentAsk, false},

@@ -54,6 +54,11 @@ type Agent struct {
 	// and DAG workers keep the immediate abort, whose caller retries another model.
 	GuardRecovery bool
 
+	// TreeChanged, when set, reports whether the working tree changed during
+	// the run by any means — the apply guard then counts a change made through
+	// bash (which it cannot attribute to a mutating tool) as applied.
+	TreeChanged func() bool
+
 	TotalCost         float64
 	TotalTokens       int
 	TotalCachedTokens int      // prompt tokens served from the provider cache (cost visibility)
@@ -468,7 +473,8 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 		// final_answer ends the loop. Answer every tool call in this message so
 		// the history stays valid (each tool_call needs a tool result) for the
 		// next turn.
-		if final, ok := finalAnswer(msg.ToolCalls); ok {
+		final, isFinal := finalAnswer(msg.ToolCalls)
+		if isFinal && !batchedWithWork(msg.ToolCalls) {
 			// A final_answer with an empty answer (missing/mistyped key, empty string)
 			// is a malformed finish, not a result: answer the tool call with an error
 			// and keep looping (once) so the model can re-emit its actual answer.
@@ -505,7 +511,16 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 			return r, nil
 		}
 
-		results := a.dispatchAll(ctx, msg.ToolCalls)
+		var results []llm.Message
+		if isFinal {
+			// final_answer batched with real work (a write, a test run): the
+			// finish used to answer every call "ok" WITHOUT running them, so the
+			// turn ended claiming a file was written that never was. Run the
+			// work; the finish waits until the model has seen its results.
+			results = a.dispatchExceptFinal(ctx, msg.ToolCalls)
+		} else {
+			results = a.dispatchAll(ctx, msg.ToolCalls)
+		}
 
 		for i, res := range results {
 			if strings.HasPrefix(res.Content, "ERROR:") {
@@ -721,6 +736,41 @@ func (a *Agent) dispatchAll(ctx context.Context, calls []llm.ToolCall) []llm.Mes
 			r.ToolCallID = calls[i].ID
 			results[i] = r
 		}
+	}
+	return results
+}
+
+// batchedWithWork reports whether a step that calls final_answer also makes
+// calls other than bookkeeping (todo_write).
+func batchedWithWork(calls []llm.ToolCall) bool {
+	for _, tc := range calls {
+		if n := tc.Function.Name; n != "final_answer" && n != "todo_write" {
+			return true
+		}
+	}
+	return false
+}
+
+// premature is the reply to a final_answer that came in the same step as
+// other work, which has just been run.
+const premature = "not accepted yet: the other tool calls in this step were run just now — check their results above, " +
+	"then call final_answer again on its own"
+
+// dispatchExceptFinal runs every call but final_answer (answered with
+// premature), keeping results aligned with calls.
+func (a *Agent) dispatchExceptFinal(ctx context.Context, calls []llm.ToolCall) []llm.Message {
+	var work []llm.ToolCall
+	var idx []int
+	results := make([]llm.Message, len(calls))
+	for i, tc := range calls {
+		if tc.Function.Name == "final_answer" {
+			results[i] = llm.Message{Role: "tool", ToolCallID: tc.ID, Name: tc.Function.Name, Content: premature}
+			continue
+		}
+		work, idx = append(work, tc), append(idx, i)
+	}
+	for j, r := range a.dispatchAll(ctx, work) {
+		results[idx[j]] = r
 	}
 	return results
 }
@@ -1135,7 +1185,14 @@ func argDigest(rawJSON string) string {
 // needApplyNudge reports whether the worker is trying to complete a code task
 // without having written any change, and still has a nudge left. Pure + bounded.
 func (a *Agent) needApplyNudge() bool {
-	return a.RequireApply && !a.applied && a.applyNudges < maxApplyNudges
+	if !a.RequireApply || a.applied || a.applyNudges >= maxApplyNudges {
+		return false
+	}
+	if a.TreeChanged != nil && a.TreeChanged() {
+		a.applied = true
+		return false
+	}
+	return true
 }
 
 // nudgeApply re-prompts the worker to APPLY its change (rather than just describe

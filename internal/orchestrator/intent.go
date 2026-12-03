@@ -27,7 +27,13 @@ var (
 	// usually imperative, e.g. "do the thing", so it must NOT read as interrogative.)
 	reInterrogative = regexp.MustCompile(`^\s*(what|why|how|where|when|who|which|explain|describe|summar|tell me|show me)`)
 	// Mutation verbs that signal a code CHANGE (vs. a question about code).
-	reMutationVerb = regexp.MustCompile(`\b(add|implement|fix|refactor|rename|edit|write|create|delete|remove|update|patch|wire|rewrite|change|replace|introduce)\b`)
+	reMutationVerb = regexp.MustCompile(`\b(add|implement|fix|refactor|rename|edit|write|create|delete|remove|update|patch|wire|rewrite|change|replace|introduce|make|use|convert|handle|support|move|optimize|split|extract)\b`)
+	// Russian change verbs (imperative/infinitive stems; RE2's \b is ASCII-only,
+	// so these match as word prefixes after a space or line start).
+	reMutationVerbRu = regexp.MustCompile(`(^|[\s,.;:])(добав|исправ|почин|напиш|написа|созда|удали|удал|измен|перепиш|переписа|сделай|сделат|переимен|реализ|замени|замен|обнов|допиш|вынес|раздел|оптимиз|перенес|поправ)`)
+	// A polite lead ("can you …", "could you please …", "можешь …") makes a
+	// REQUEST look like a question; it is stripped before the question check.
+	rePoliteLead = regexp.MustCompile(`^\s*((can|could|would|will) you( please)?|please|pls|можешь|можете|пожалуйста|будь добр)[\s,]+`)
 	// A code REFERENT — a path/extension/structural noun/backticked symbol — so a bare
 	// verb ("add a note") isn't mistaken for a code edit.
 	reCodeReferent = regexp.MustCompile("\\.(go|py|ts|js|rs|java|c|cpp|h|md|json|ya?ml|toml|mod|sum)\\b|/|`[^`]+`|\\b(func|function|method|package|class|struct|interface|module|test|file|handler|endpoint)\\b")
@@ -47,15 +53,22 @@ func heuristicIntent(msg string) (Intent, bool) {
 	// turn writes to disk (ungated in P1) and orchestrate runs a DAG, so a misrouted
 	// QUESTION must not trigger either. When a question also carries action signals
 	// ("should I add X to foo.go?"), demote to non-confident so the model adjudicates.
-	question := reInterrogative.MatchString(g) || strings.HasSuffix(g, "?")
+	polite := rePoliteLead.MatchString(g)
+	if polite {
+		g = rePoliteLead.ReplaceAllString(g, "")
+	}
+	mutates := reMutationVerb.MatchString(g) || reMutationVerbRu.MatchString(g)
+	question := reInterrogative.MatchString(g) || (strings.HasSuffix(g, "?") && !(polite && mutates))
 	multi := strings.Contains(g, "\n") || hasMultiDeliverableSignal(g)
-	mutates := reMutationVerb.MatchString(g)
 	refersCode := reCodeReferent.MatchString(g)
 
 	switch {
-	case multi && !question:
-		return IntentOrchestrate, true // a clear multi-step / whole-system goal
-	case multi: // a question that also mentions multi-step work — let the model decide
+	case multi:
+		// Never CONFIDENTLY orchestrate: a newline (a pasted traceback or
+		// spec), "then", ", and", "rewrite" are just as typical of one bounded
+		// script change, and a misroute costs a 3-planner consensus plus a plan
+		// approval instead of one cheap code turn. Lean orchestrate; the model
+		// decides.
 		return IntentOrchestrate, false
 	case mutates && refersCode && !question:
 		return IntentCodeEdit, true // a concrete code change
@@ -90,13 +103,20 @@ func ClassifyIntent(ctx context.Context, d *Deps, msg string, history []llm.Mess
 		model = r.Model
 	}
 	sys := "Classify the user's latest message into exactly one label: " +
-		"`ask` (a question or request for explanation/information), " +
-		"`code-edit` (a single, bounded change to existing code/files), or " +
-		"`orchestrate` (a large multi-step goal needing several tasks). " +
-		"Reply with ONLY the label."
+		"`ask` (a question or request for explanation/information — nothing is changed), " +
+		"`code-edit` (create or change code/files/scripts, including fixing an error the user pasted, " +
+		"even if it takes a few steps), or " +
+		"`orchestrate` (a large goal with several independent deliverables that need separate planned tasks). " +
+		"When unsure between code-edit and orchestrate, choose code-edit. Reply with ONLY the label."
+	user := truncate(msg, 1000)
+	// A short follow-up ("use pathlib instead", "и тесты тоже") only makes sense
+	// against the previous exchange.
+	if prev := lastExchange(history); prev != "" {
+		user = "Previous exchange (context only):\n" + prev + "\n\nLatest message to classify:\n" + user
+	}
 	resp, err := d.Client.Chat(ctx, []llm.Message{
 		{Role: "system", Content: sys},
-		{Role: "user", Content: truncate(msg, 1000)},
+		{Role: "user", Content: user},
 	}, llm.ChatOptions{Model: model, JSONObject: false,
 		// A reasoning model (the lean family's cheap tier, deepseek) spends a
 		// 16-token cap entirely on thinking and returns no label — so this
@@ -124,4 +144,30 @@ func ClassifyIntent(ctx context.Context, d *Deps, msg string, history []llm.Mess
 		// usage so the REPL still charges the session for it.
 		return lean, resp.Usage
 	}
+}
+
+// lastExchange renders the last user message and assistant reply of history,
+// truncated, for the intent classifier's context.
+func lastExchange(history []llm.Message) string {
+	var u, a string
+	for i := len(history) - 1; i >= 0 && (u == "" || a == ""); i-- {
+		m := history[i]
+		if m.Name != "" {
+			continue // skill context blocks, not dialog
+		}
+		switch {
+		case m.Role == "assistant" && a == "" && u == "":
+			a = m.Content
+		case m.Role == "user" && u == "":
+			u = m.Content
+		}
+	}
+	if u == "" {
+		return ""
+	}
+	out := "user: " + truncate(u, 300)
+	if a != "" {
+		out += "\nassistant: " + truncate(a, 300)
+	}
+	return out
 }

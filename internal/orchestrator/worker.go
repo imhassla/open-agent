@@ -42,6 +42,9 @@ type Options struct {
 	// batch and a summary without re-pasted output — for a person watching the
 	// interactive terminal UI only.
 	ProgressNotes bool
+	// Task is the turn's text when there is no skills Request (session turns):
+	// memory recall uses it to inject relevant entries up front.
+	Task string
 	// GuardRecovery grants a tripped loop guard one recovery round before the
 	// turn ends (agent.Agent.GuardRecovery) — for runs a person watches.
 	GuardRecovery bool
@@ -250,6 +253,9 @@ func BuildWorker(role Role, d *Deps, o Options) (*agent.Agent, error) {
 	// 57/57 runs). Only entries relevant to the task cost prompt space; an empty
 	// store gets a one-liner so the model still knows memory_store exists.
 	system := rt.System + addendum
+	if role == RoleCode && d.Family != FamilyLean {
+		system += consensusHint
+	}
 	if o.ProgressNotes && role == RoleCode {
 		system += progressNotes
 	}
@@ -296,7 +302,7 @@ func workerTask(o Options) string {
 	if o.Request != nil {
 		return o.Request.Instructions
 	}
-	return ""
+	return o.Task
 }
 
 // memoryPrompt renders the memory section appended to a worker's system prompt.

@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -229,7 +230,10 @@ func notFoundHint(path string, matches []string) string {
 // subsequent agent step, so an unbounded read multiplies its token cost by the
 // steps remaining.
 const (
-	readFileDefaultChars = 30000
+	// 12k, not 30k: traces showed two ~24k whole-file reads making up ~74% of a
+	// one-function fix (re-sent every later step). A truncated read carries an
+	// outline of the rest, so the model can range-read exactly what it needs.
+	readFileDefaultChars = 12000
 	rangeMaxChars        = 60000
 )
 
@@ -273,8 +277,37 @@ func ReadFile(path string, maxChars int) (string, error) {
 	if len(s) > 0 && !strings.HasSuffix(s, "\n") {
 		totalLines++
 	}
-	return fmt.Sprintf("%s%s\n…[truncated: %d of %d chars (lines 1-%d of %d). Continue with read_file start=%d]",
-		note, shown, len(shown), len(s), shownLines, totalLines, shownLines+1), nil
+	return fmt.Sprintf("%s%s\n…[truncated: %d of %d chars (lines 1-%d of %d). Read only the part you need with read_file start/end; to page on, start=%d]%s",
+		note, shown, len(shown), len(s), shownLines, totalLines, shownLines+1, outlineAfter(s, shownLines)), nil
+}
+
+// declRe matches a top-level declaration line in common languages.
+var declRe = regexp.MustCompile(`^(func|type|var|const|class|def|async def|interface|struct|enum|impl|fn|pub |export |module|package|#{1,3} )`)
+
+// outlineAfter lists the top-level declarations after line `after` (1-based)
+// with their line numbers — the map a truncated read gives the model instead
+// of the rest of the file.
+func outlineAfter(s string, after int) string {
+	var b strings.Builder
+	n := 0
+	for i, l := range strings.Split(s, "\n") {
+		if i < after || !declRe.MatchString(l) {
+			continue
+		}
+		if n == 60 {
+			b.WriteString("\n  …")
+			break
+		}
+		if len(l) > 120 {
+			l = l[:120] + "…"
+		}
+		fmt.Fprintf(&b, "\n  %d: %s", i+1, strings.TrimRight(l, " {"))
+		n++
+	}
+	if n == 0 {
+		return ""
+	}
+	return "\nDeclarations further down (line: declaration):" + b.String()
 }
 
 // ReadFileLines returns lines [start,end] (1-based, inclusive) with cat -n style
@@ -416,6 +449,23 @@ func WriteFilePreview(path, content string) (before, after string, isNew bool, e
 		return "", "", false, rerr
 	}
 	return string(data), content, false, nil
+}
+
+// AppendFile adds content to the end of path (creating it if missing) through
+// WriteFile, so the same confinement and shadow-package checks apply to the
+// resulting file.
+func AppendFile(path, content string) (string, error) {
+	if err := ConfineWrite(path); err != nil {
+		return "", err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return "", err
+	}
+	if _, err := WriteFile(path, string(data)+content); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("appended %d bytes to %s (now %d bytes)", len(content), path, len(data)+len(content)), nil
 }
 
 // WriteFile writes content to path, creating parent directories and overwriting.

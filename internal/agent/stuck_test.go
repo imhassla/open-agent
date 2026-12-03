@@ -334,3 +334,25 @@ func TestCutOffGenerationIsCharged(t *testing.T) {
 		t.Fatalf("the cut-off step must be charged: cost=%v tokens=%d", a.TotalCost, a.TotalTokens)
 	}
 }
+
+// final_answer batched with a write: the write runs, and the finish waits for
+// the model to see its result (it used to answer "ok" without running it).
+func TestFinalAnswerBatchedWithWorkRunsTheWork(t *testing.T) {
+	r := NewRegistry()
+	wrote := 0
+	r.Register(Tool{Applies: true, Def: llm.Tool{Type: "function", Function: llm.ToolFunction{Name: "write_file", Parameters: obj(props{"path": str("")})}},
+		Handler: func(context.Context, map[string]any) (string, error) { wrote++; return "wrote x.py", nil }})
+	a := &Agent{Client: &scriptDoer{fn: func(n int) (*llm.Response, error) {
+		if n == 0 {
+			return &llm.Response{Message: llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{
+				{ID: "w", Type: "function", Function: llm.FunctionCall{Name: "write_file", Arguments: `{"path":"x.py"}`}},
+				{ID: "f", Type: "function", Function: llm.FunctionCall{Name: "final_answer", Arguments: `{"answer":"wrote x.py"}`}}}}}, nil
+		}
+		return &llm.Response{Message: llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{
+			{ID: "f2", Type: "function", Function: llm.FunctionCall{Name: "final_answer", Arguments: `{"answer":"done"}`}}}}}, nil
+	}}, Registry: r, MaxSteps: 5}
+	res, err := a.Run(context.Background(), "write x.py")
+	if err != nil || wrote != 1 || !res.Applied || res.Answer != "done" || res.Steps != 2 {
+		t.Fatalf("got res=%+v err=%v wrote=%d", res, err, wrote)
+	}
+}

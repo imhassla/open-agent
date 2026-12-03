@@ -794,6 +794,7 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 		Class:          orchestrator.ClassifyGoal(role, line),
 		ProgressNotes:  s.render.Interactive(),
 		GuardRecovery:  true,
+		Task:           line, // relevant memory is injected up front, not fetched with a step
 	})
 	if err != nil {
 		s.render.Printf("error: %v", err)

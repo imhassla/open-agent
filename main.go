@@ -324,8 +324,8 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	var preDirty map[string]bool
-	if opts.jsonOut {
-		preDirty = dirtySet(".")
+	if opts.jsonOut || role == orchestrator.RoleCode {
+		preDirty = dirtySet(".") // files_changed, and the apply guard's "changed via bash" check
 	}
 	// --resume <run-id>: continue a one-shot run that was cut short, from its
 	// full saved transcript (files read, edits made, test output) instead of
@@ -413,6 +413,12 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 			printEnvelope(resultEnvelope{OK: false, Error: err.Error(), RunID: runID})
 		}
 		os.Exit(1)
+	}
+	if preDirty != nil {
+		// A change made through bash (cat > f, sed -i, a generator script) is a
+		// change: without this the apply guard nudged such runs to "write" it
+		// again with edit_file — a wasted step, sometimes a spurious rewrite.
+		ag.TreeChanged = func() bool { return len(changedSince(preDirty, dirtySet("."))) > 0 }
 	}
 	prompt := task
 	if carry != nil {
