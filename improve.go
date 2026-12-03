@@ -70,6 +70,9 @@ func runImprove(deps *orchestrator.Deps, opts options, focus string) {
 		scope = "the packages changed in the last 24h: " + strings.Join(dirs, ", ") +
 			" — review ONLY code in these directories, prioritizing the most recently modified files"
 	}
+	runID, restoreEvents := attachRunEvents(deps, "improve", scope)
+	defer restoreEvents()
+	fmt.Fprintf(os.Stderr, "improve: events -> replay %s\n", runID)
 	arch, _ := tools.RepoMap(".", nil, 12000)
 	if len(arch) > 8000 {
 		arch = arch[:8000] + "\n…(truncated)"
@@ -135,6 +138,7 @@ func runImprove(deps *orchestrator.Deps, opts options, focus string) {
 			results = append(results, res)
 			continue
 		}
+		ag.Label = "fix"
 		if _, err := ag.Run(ctx, task); err != nil {
 			res.Detail = "worker: " + err.Error()
 			gitRevertAll()

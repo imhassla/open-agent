@@ -15,6 +15,7 @@ import (
 
 	"github.com/imhassla/open-agent/internal/agent"
 	"github.com/imhassla/open-agent/internal/budget"
+	"github.com/imhassla/open-agent/internal/event"
 	"github.com/imhassla/open-agent/internal/llm"
 	"github.com/imhassla/open-agent/internal/orchestrator"
 	"github.com/imhassla/open-agent/internal/telemetry"
@@ -91,6 +92,9 @@ func runSelfReview(deps *orchestrator.Deps, opts options, focus string) {
 	if focus != "" {
 		scope = focus
 	}
+	runID, restoreEvents := attachRunEvents(deps, "self-review", scope)
+	defer restoreEvents()
+	fmt.Fprintf(os.Stderr, "self-review: events -> replay %s\n", runID)
 	// Architecture context: a dependency-free repo map grounds the reviewer in the
 	// real structure instead of guessing.
 	arch, _ := tools.RepoMap(".", nil, 12000)
@@ -317,6 +321,9 @@ func investigateThenJSON(ctx context.Context, client llm.Doer, model, sys, task 
 	ag.Budget = budget.New(3, 0, 0, 0) // step-only; a token cap would be blown by the inherited history
 	fin, ferr := ag.Send(ctx, finalizePrompt)
 	bud.Charge(ag.TotalTokens-tok0, ag.TotalCost-cost0)
+	if reviewEmit != nil {
+		reviewEmit.Emit(event.Event{Kind: "llm", Phase: label + "-finalize", TaskID: label, Model: model, Tokens: ag.TotalTokens - tok0, Cost: ag.TotalCost - cost0, TS: time.Now().Unix()})
+	}
 	if ferr == nil && fin != nil {
 		return fin.Answer, true
 	}
@@ -399,6 +406,31 @@ func verdictParses(s string) bool {
 	return ok
 }
 
+// reviewEmit is set by attachRunEvents so read-only reviewer/verifier agents
+// emit structured events; nil = discard.
+var reviewEmit event.Emitter
+
+// attachRunEvents wires a run-scoped event bus (events.jsonl + any previous
+// sink) into deps and reviewEmit, returning the run id and a restore func.
+func attachRunEvents(deps *orchestrator.Deps, kind, goal string) (runID string, restore func()) {
+	runID, runDir := ensureRunDir(newRunID(kind + " " + goal))
+	if meta, merr := json.Marshal(runMeta{Goal: goal, Kind: kind}); merr == nil {
+		_ = os.WriteFile(filepath.Join(runDir, "meta.json"), meta, 0o644)
+	}
+	prev := deps.Emit
+	sinks := []func(event.Event){event.StampRunID(runID, event.JSONLSink(filepath.Join(runDir, "events.jsonl")))}
+	if prev != nil {
+		sinks = append(sinks, prev.Emit)
+	}
+	deps.Emit = event.NewBus(sinks...)
+	reviewEmit = deps.Emit
+	restore = func() {
+		deps.Emit = prev
+		reviewEmit = nil
+	}
+	return runID, restore
+}
+
 // readOnlyAgent builds an agent that can INSPECT the tree (read_file/grep/repo_map)
 // but never mutate it — write_file/edit_file are stripped. verbose streams each
 // tool call to stderr (so the long reviewer read-phase isn't a black box); label
@@ -409,7 +441,7 @@ func readOnlyAgent(client llm.Doer, model, system string, bud *budget.Budget, ve
 	reg := agent.CoreTools()
 	reg.Remove("write_file", "edit_file")
 	return &agent.Agent{Client: client, Model: model, System: system, Registry: reg, MaxSteps: maxSteps, Budget: bud, Verbose: verbose, Label: label,
-		ReasoningEffort: reviewEffort}
+		Emit: reviewEmit, ReasoningEffort: reviewEffort}
 }
 
 // reviewerFor picks the model of the reviewer/verifiers and sets reviewEffort.
