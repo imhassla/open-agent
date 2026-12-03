@@ -91,3 +91,116 @@ func TestStuckCircuitBreaker(t *testing.T) {
 		t.Fatalf("want a stuck partial after %d steps, got stopped=%v reason=%q steps=%d", stuckAbortCount, res.Stopped, res.StopReason, res.Steps)
 	}
 }
+
+// A guard that fired in one Send must not poison every later Send: the loop-guard
+// state (abortReason, noopEdits) is per-turn, reset at the start of each Send.
+func TestSendResetsAbortReason(t *testing.T) {
+	r := NewRegistry()
+	fail := true
+	r.Register(Tool{
+		Def: llm.Tool{Type: "function", Function: llm.ToolFunction{Name: "doc_open", Parameters: obj(props{"path": str("")})}},
+		Handler: func(context.Context, map[string]any) (string, error) {
+			if fail {
+				return "", fmt.Errorf("not a readable PDF")
+			}
+			return "opened", nil
+		},
+	})
+	phase, secondCalls := 0, 0
+	a := &Agent{Client: &scriptDoer{fn: func(n int) (*llm.Response, error) {
+		if phase == 0 {
+			return &llm.Response{Message: llm.Message{Role: "assistant",
+				ToolCalls: []llm.ToolCall{{ID: "c", Type: "function", Function: llm.FunctionCall{Name: "doc_open", Arguments: `{"path":"report.pdf"}`}}}}}, nil
+		}
+		secondCalls++
+		if secondCalls == 1 {
+			return &llm.Response{Message: llm.Message{Role: "assistant",
+				ToolCalls: []llm.ToolCall{{ID: "c2", Type: "function", Function: llm.FunctionCall{Name: "doc_open", Arguments: `{"path":"report.pdf"}`}}}}}, nil
+		}
+		return &llm.Response{Message: llm.Message{Role: "assistant", Content: "done"}}, nil
+	}}, Registry: r, MaxSteps: 50}
+
+	first, err := a.Send(context.Background(), "open the report")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !first.Stopped || !strings.Contains(first.StopReason, "stuck") {
+		t.Fatalf("first Send should abort as stuck, got stopped=%v reason=%q", first.Stopped, first.StopReason)
+	}
+
+	fail = false
+	phase = 1
+	second, err := a.Send(context.Background(), "try again")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Stopped {
+		t.Fatalf("abortReason leaked into the next Send: stopped=%v reason=%q", second.Stopped, second.StopReason)
+	}
+	if second.Answer != "done" {
+		t.Fatalf("want the second Send to complete normally, got %q", second.Answer)
+	}
+}
+
+// The no-op edit streak is per-Send too: two no-ops in one turn must not leave
+// the next turn one no-op away from the 3-abort threshold.
+func TestSendResetsNoopEditStreak(t *testing.T) {
+	var editHits, patchHits int32
+	r := editRegistry(&editHits, &patchHits)
+	phase, secondCalls := 0, 0
+	a := &Agent{Client: &scriptDoer{fn: func(n int) (*llm.Response, error) {
+		if phase == 0 {
+			if n < 2 {
+				return editCall("c", "edit_file", `{"path":"f`+string(rune('0'+n))+`.go","old_string":"foo","new_string":"foo"}`), nil
+			}
+			return &llm.Response{Message: llm.Message{Role: "assistant", Content: "first done"}}, nil
+		}
+		secondCalls++
+		if secondCalls == 1 {
+			return editCall("c", "edit_file", `{"path":"g.go","old_string":"foo","new_string":"foo"}`), nil
+		}
+		return &llm.Response{Message: llm.Message{Role: "assistant", Content: "second done"}}, nil
+	}}, Registry: r, MaxSteps: 50}
+
+	first, err := a.Send(context.Background(), "keep editing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Stopped {
+		t.Fatalf("two no-op edits must not abort, got reason=%q", first.StopReason)
+	}
+
+	phase = 1
+	second, err := a.Send(context.Background(), "one more edit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Stopped {
+		t.Fatalf("no-op streak carried across Sends: stopped=%v reason=%q", second.Stopped, second.StopReason)
+	}
+	if second.Answer != "second done" {
+		t.Fatalf("want the second Send to complete normally, got %q", second.Answer)
+	}
+}
+
+// Reset starts a genuinely fresh session: the per-tool stuck counters must not
+// survive it, or identical errors in the new session inherit the old count and
+// trip the stuck nudge/abort early.
+func TestResetClearsStuckCounters(t *testing.T) {
+	a := &Agent{}
+	err := "ERROR: mcp tool error: pass exactly one of every, before, bookmarks, or max_mb"
+	// Two identical errors: one short of the nudge threshold.
+	for i := 0; i < stuckThreshold-1; i++ {
+		if got := a.noteStuck("doc_split", err); got != err {
+			t.Fatalf("attempt %d should pass through, got %q", i+1, got)
+		}
+	}
+	a.Reset()
+	// After Reset the first error of the new session must be plain again.
+	if got := a.noteStuck("doc_split", err); got != err {
+		t.Fatalf("stuck count leaked across Reset: got %q", got)
+	}
+	if a.abortReason != "" {
+		t.Fatalf("Reset left abortReason set: %q", a.abortReason)
+	}
+}

@@ -176,6 +176,7 @@ func (a *Agent) Reset() {
 	a.emptyNudges = 0
 	a.repeatMu.Lock()
 	a.repeats = nil // a fresh session has no earlier calls to be "repeats" of
+	a.stuck = nil   // nor earlier identical errors to count toward the stuck guard
 	a.abortReason = ""
 	a.noopEdits = 0
 	a.repeatMu.Unlock()
@@ -241,6 +242,14 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 	a.lengthRetries = 0
 	a.editsApplied = 0
 	a.StepsTaken = 0
+	// Loop-guard state is per-Send too: a guard that fired on an earlier turn
+	// (abortReason) must not make every later turn return a partial the moment it
+	// dispatches a tool, and a no-op streak must not carry toward the 3-abort
+	// threshold across turns.
+	a.repeatMu.Lock()
+	a.abortReason = ""
+	a.noopEdits = 0
+	a.repeatMu.Unlock()
 
 	opts := llm.ChatOptions{Model: a.Model, Temperature: a.Temperature, TopP: a.TopP, TopK: a.TopK,
 		Tools: a.Registry.Defs(), MaxTokens: llm.EffortMaxTokens(8192, a.ReasoningEffort), JSONObject: a.JSONObject,
@@ -330,11 +339,12 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 		if stepCost == 0 {
 			stepCost = llm.CostUSD(a.Model, resp.Usage.PromptTokens, resp.Usage.CompletionTokens)
 		}
+		stepTokens := resp.Usage.EffectiveTotal()
 		a.TotalCost += stepCost
-		a.TotalTokens += resp.Usage.TotalTokens
+		a.TotalTokens += stepTokens
 		a.TotalCachedTokens += resp.Usage.CachedTokens()
 		bud.ChargeUsage(resp.Usage.PromptTokens, resp.Usage.CompletionTokens, resp.Usage.TotalTokens, stepCost)
-		a.emit(event.Event{Kind: "step", TaskID: a.Label, Model: a.Model, Step: step, Tokens: resp.Usage.TotalTokens,
+		a.emit(event.Event{Kind: "step", TaskID: a.Label, Model: a.Model, Step: step, Tokens: stepTokens,
 			PromptTokens: resp.Usage.PromptTokens, CompletionTokens: resp.Usage.CompletionTokens,
 			CachedTokens: resp.Usage.CachedTokens(), Cost: stepCost})
 
