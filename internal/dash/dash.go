@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/imhassla/open-agent/internal/jsonl"
 )
 
 // Server manages the data directory for the dashboard.
@@ -174,19 +176,19 @@ func scanEventsCostTokens(path string) (float64, int) {
 	defer f.Close()
 	var cost float64
 	var tokens int
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for sc.Scan() {
+	// Errors are ignored: a partial sum is still the best available answer.
+	jsonl.ForEachLine(f, 0, func(line []byte) bool {
 		var e struct {
 			Kind   string  `json:"Kind"`
 			Cost   float64 `json:"Cost"`
 			Tokens int     `json:"Tokens"`
 		}
-		if json.Unmarshal(sc.Bytes(), &e) == nil && e.Kind == "step" {
+		if json.Unmarshal(line, &e) == nil && e.Kind == "step" {
 			cost += e.Cost
 			tokens += e.Tokens
 		}
-	}
+		return true
+	})
 	return cost, tokens
 }
 
@@ -230,23 +232,31 @@ func tailJSONL(path string, n int) []json.RawMessage {
 		return nil
 	}
 	defer f.Close()
-	var all []json.RawMessage
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
+	if n <= 0 {
+		return nil
+	}
+	// Sliding window of the last n valid entries: bounded memory regardless of
+	// file size. The line slice handed to fn is reused, so copy before keeping.
+	ring := make([]json.RawMessage, 0, n)
+	jsonl.ForEachLine(f, 0, func(line []byte) bool {
+		if strings.TrimSpace(string(line)) == "" {
+			return true
 		}
 		var obj json.RawMessage
-		if json.Unmarshal([]byte(line), &obj) == nil {
-			all = append(all, obj)
+		if json.Unmarshal(line, &obj) != nil {
+			return true
 		}
+		if len(ring) == n {
+			copy(ring, ring[1:])
+			ring = ring[:n-1]
+		}
+		ring = append(ring, obj)
+		return true
+	})
+	if len(ring) == 0 {
+		return nil // keep the old nil (JSON null) for an empty tail
 	}
-	if len(all) > n {
-		all = all[len(all)-n:]
-	}
-	return all
+	return ring
 }
 
 // handleRun implements GET /api/run.
@@ -365,29 +375,27 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 
-	// Read all lines into memory (simplified approach)
-	// For production, a streaming approach would be better
-	var allLines []string
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		allLines = append(allLines, scanner.Text())
-	}
-
-	if err := scanner.Err(); err != nil {
+	// Keep a bounded sliding window of the last 200 raw lines (blank lines
+	// included: they occupy a slot). The line slice handed to fn is reused, so
+	// copy before keeping it.
+	const maxLines = 200
+	window := make([][]byte, 0, maxLines)
+	if _, err := jsonl.ForEachLine(file, 0, func(line []byte) bool {
+		if len(window) == maxLines {
+			copy(window, window[1:])
+			window = window[:maxLines-1]
+		}
+		window = append(window, append([]byte(nil), line...))
+		return true
+	}); err != nil {
 		http.Error(w, "Failed to read telemetry file", http.StatusInternalServerError)
 		return
 	}
 
-	// Determine which lines to return
-	startIndex := 0
-	if len(allLines) > 200 {
-		startIndex = len(allLines) - 200
-	}
-
 	// Parse lines and collect valid JSON
 	var result []json.RawMessage
-	for _, line := range allLines[startIndex:] {
-		line = strings.TrimSpace(line)
+	for _, raw := range window {
+		line := strings.TrimSpace(string(raw))
 		if line != "" {
 			var obj json.RawMessage
 			if json.Unmarshal([]byte(line), &obj) == nil {
