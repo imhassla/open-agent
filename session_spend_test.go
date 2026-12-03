@@ -1,8 +1,11 @@
 package main
 
 import (
+	"io"
+
 	"context"
 	"fmt"
+	"github.com/imhassla/open-agent/internal/ui"
 	"strings"
 	"testing"
 
@@ -71,7 +74,7 @@ func TestOrchestratePersistsRunSpend(t *testing.T) {
 	t.Setenv("HOME", home)
 	model := &spendModel{tokens: 100, cost: 0.01}
 	deps := &orchestrator.Deps{Client: model, Tlog: telemetry.Open(home + "/t.jsonl")}
-	s := &session{deps: deps, opts: options{noStream: true, maxSteps: 20}, render: newSessionRenderer(discardWriter{})}
+	s := &session{deps: deps, opts: options{noStream: true, maxSteps: 20}, render: newTestUI(discardWriter{})}
 
 	s.orchestrate(context.Background(), "Answer the question")
 
@@ -117,4 +120,9 @@ func TestResetKeepsSpendLoadable(t *testing.T) {
 	if st.Tokens != 250 || st.Cost != 0.025 {
 		t.Fatalf("persisted spend after reset = %d tok / %f, want 250 / 0.025", st.Tokens, st.Cost)
 	}
+}
+
+// newTestUI is a non-TTY presenter writing everything to w.
+func newTestUI(w io.Writer) *ui.Presenter {
+	return ui.New(ui.Options{Out: w, Err: w})
 }

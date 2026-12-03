@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/imhassla/open-agent/internal/budget"
 	"github.com/imhassla/open-agent/internal/event"
@@ -580,9 +581,20 @@ func toolArgs(tc llm.ToolCall) map[string]any {
 // agent's stream target, each line dim-prefixed so it reads as tool progress
 // (not the model's answer), and mutex-guarded so concurrent tool calls in one
 // step keep their lines intact.
-func (a *Agent) toolStreamWriter() io.Writer {
-	return &prefixWriter{w: a.streamOut(), mu: &a.streamMu, prefix: "  │ "}
+// toolStreamWriter forwards a streaming tool's live output as "toolout"
+// events (display-only; the JSONL trace skips them) so the terminal UI can show
+// progress without the raw stream flooding the screen.
+func (a *Agent) toolStreamWriter(callID string) io.Writer {
+	return writerFunc(func(p []byte) (int, error) {
+		a.emit(event.Event{Kind: "toolout", TaskID: a.Label, Model: a.Model,
+			Tool: &event.ToolDetail{CallID: callID, Output: string(p)}})
+		return len(p), nil
+	})
 }
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
 // dispatchAll runs one step's tool calls concurrently, preserving order. Calls
 // that are identical within the step (same tool, same canonical arguments) run
@@ -645,10 +657,19 @@ func canonicalArgs(raw string) string {
 	return string(b)
 }
 
+// toolRun collects what one dispatched call produced for its "toolres" event:
+// the short trace note, the raw result shown to the UI, and failure state.
+type toolRun struct {
+	note   string
+	output string
+	err    bool
+}
+
+// dispatch runs one tool call and brackets it with exactly one "tool" (start)
+// and one "toolres" (end) event carrying the full call detail — the terminal
+// UI renders cells from them and `open-agent show` expands them later. For a
+// mutating tool the touched files are snapshotted before and diffed after.
 func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) llm.Message {
-	reply := func(s string) llm.Message {
-		return llm.Message{Role: "tool", ToolCallID: tc.ID, Name: tc.Function.Name, Content: s}
-	}
 	if a.Verbose {
 		fmt.Fprintf(os.Stderr, "  → %s(%s)\n", tc.Function.Name, truncate(tc.Function.Arguments, 140))
 	}
@@ -656,22 +677,47 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) llm.Message {
 	// an orchestrator replaying a failed run needs to see which file/command/range
 	// each step touched to diagnose where the worker went wrong.
 	a.emit(event.Event{Kind: "tool", TaskID: a.Label, Model: a.Model,
-		Text: tc.Function.Name + "(" + argDigest(tc.Function.Arguments) + ")"})
+		Text: tc.Function.Name + "(" + argDigest(tc.Function.Arguments) + ")",
+		Tool: &event.ToolDetail{CallID: tc.ID, Name: tc.Function.Name, Args: capDetail(tc.Function.Arguments, maxDetailArgs)}})
+	start := time.Now()
+	snaps := a.snapshotEditTargets(tc)
+	var run toolRun
+	msg := a.dispatchCall(ctx, tc, &run)
+	det := &event.ToolDetail{CallID: tc.ID, Name: tc.Function.Name, Output: capDetail(run.output, maxDetailOutput),
+		Err: run.err, DurMS: time.Since(start).Milliseconds()}
+	if exit, ok := commandExit(run.output); ok {
+		det.Exit, det.Err = exit, true
+	}
+	if len(snaps) > 0 && !run.err {
+		det.Diff, det.Added, det.Removed, det.NewFile = diffSnapshots(snaps)
+	}
+	a.emit(event.Event{Kind: "toolres", TaskID: a.Label, Model: a.Model, Text: run.note, Tool: det})
+	return msg
+}
+
+func (a *Agent) dispatchCall(ctx context.Context, tc llm.ToolCall, run *toolRun) llm.Message {
+	reply := func(s string) llm.Message {
+		return llm.Message{Role: "tool", ToolCallID: tc.ID, Name: tc.Function.Name, Content: s}
+	}
+	fail := func(note, output string) {
+		run.note, run.output, run.err = note, output, true
+	}
 
 	tool, ok := a.Registry.Get(tc.Function.Name)
 	if !ok {
 		// Name the real tools: models hallucinate plausible names (go_build) and
 		// a bare "unknown tool" costs a blind retry. Traced like any tool error.
 		msg := fmt.Sprintf("ERROR: unknown tool %q; available tools: %s", tc.Function.Name, strings.Join(a.Registry.Names(), ", "))
-		a.emit(event.Event{Kind: "toolres", TaskID: a.Label, Model: a.Model,
-			Text: tc.Function.Name + " ERROR: unknown tool"})
+		fail(tc.Function.Name+" ERROR: unknown tool", msg)
 		return reply(msg)
 	}
 
 	var args map[string]any
 	if s := strings.TrimSpace(tc.Function.Arguments); s != "" {
 		if err := json.Unmarshal([]byte(s), &args); err != nil {
-			return reply(fmt.Sprintf("ERROR: could not parse arguments JSON: %v", err))
+			msg := fmt.Sprintf("ERROR: could not parse arguments JSON: %v", err)
+			fail(tc.Function.Name+" ERROR: bad arguments JSON", msg)
+			return reply(msg)
 		}
 	}
 
@@ -682,8 +728,7 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) llm.Message {
 	// why, and three such calls abort the task as a partial.
 	if noopMsg := noopEditMessage(tc.Function.Name, args); noopMsg != "" {
 		a.recordNoopEdit()
-		a.emit(event.Event{Kind: "toolres", TaskID: a.Label, Model: a.Model,
-			Text: tc.Function.Name + " ERROR: no-op edit"})
+		fail(tc.Function.Name+" ERROR: no-op edit", noopMsg)
 		return reply(a.guardResult(tc.Function.Name, tc.Function.Arguments, noopMsg))
 	}
 
@@ -703,7 +748,7 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) llm.Message {
 			toolErr = "ERROR: todo_write got no valid items — each needs a non-empty 'content'; the existing plan is unchanged"
 		}
 		if toolErr != "" {
-			a.emit(event.Event{Kind: "toolres", TaskID: a.Label, Model: a.Model, Text: "todo_write " + toolErr})
+			fail("todo_write "+toolErr, toolErr)
 			out, _ := a.noteRepeat("todo_write", tc.Function.Arguments, toolErr)
 			return reply(out)
 		}
@@ -711,8 +756,7 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) llm.Message {
 		a.todos = items
 		a.todoMu.Unlock()
 		rendered := renderTodos(items)
-		a.emit(event.Event{Kind: "toolres", TaskID: a.Label, Model: a.Model,
-			Text: fmt.Sprintf("todo_write ok %d items", len(items))})
+		run.note, run.output = fmt.Sprintf("todo_write ok %d items", len(items)), rendered
 		out, _ := a.noteRepeat("todo_write", tc.Function.Arguments, rendered)
 		return reply(out)
 	}
@@ -724,15 +768,14 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) llm.Message {
 	var res string
 	var err error
 	if tool.Stream != nil && a.Streaming {
-		res, err = tool.Stream(ctx, args, a.toolStreamWriter())
+		res, err = tool.Stream(ctx, args, a.toolStreamWriter(tc.ID))
 	} else {
 		res, err = tool.Handler(ctx, args)
 	}
 	if err != nil {
 		// Tool errors are the diagnostic gold in a trace: record them verbatim
 		// (truncated) so replay shows WHY a worker burned steps.
-		a.emit(event.Event{Kind: "toolres", TaskID: a.Label, Model: a.Model,
-			Text: tc.Function.Name + " ERROR: " + truncate(err.Error(), 160)})
+		fail(tc.Function.Name+" ERROR: "+truncate(err.Error(), 160), "ERROR: "+err.Error())
 		// noteStuck sees the RAW error (its fingerprint must not include
 		// noteRepeat's changing "#N suppressed" text); noteRepeat then dedups
 		// byte-identical calls on top.
@@ -745,7 +788,7 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) llm.Message {
 	if tc.Function.Name == "web_search" || tc.Function.Name == "web_fetch" {
 		resNote += " | " + truncate(strings.ReplaceAll(res, "\n", " "), 160)
 	}
-	a.emit(event.Event{Kind: "toolres", TaskID: a.Label, Model: a.Model, Text: resNote})
+	run.note, run.output = resNote, res
 	// Post-edit verify hook: after a code worker successfully writes a .go file,
 	// append a fast gofmt-parse finding so a syntax-breaking edit is caught on
 	// this step. Best-effort and appended to res BEFORE noteRepeat so the note is

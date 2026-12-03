@@ -205,7 +205,7 @@ func TestInteractiveDoAndSavedRunKeepOriginalSkillContextAndIndependentJudge(t *
 	}
 	model := &planningSessionSkillModel{}
 	deps := &orchestrator.Deps{Client: model, Tlog: telemetry.Open(filepath.Join(home, "t.jsonl"))}
-	s := &session{deps: deps, opts: options{noStream: true, maxSteps: 20}, render: newSessionRenderer(io.Discard)}
+	s := &session{deps: deps, opts: options{noStream: true, maxSteps: 20}, render: newTestUI(io.Discard)}
 	s.converse(context.Background(), orchestrator.RoleAsk, "Use /workflow")
 	s.orchestrate(context.Background(), "Continue that procedure")
 	if model.plans != 1 || s.lastRun == "" {
@@ -336,7 +336,7 @@ func TestSavedSkillRunResumesUnfinishedWorkerWithOriginalProvenance(t *testing.T
 				return &llm.Response{Message: llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "resume", Type: "function", Function: llm.FunctionCall{Name: "skill_view", Arguments: fmt.Sprintf(`{"name":%q}`, name)}}}}}, nil
 			}}
 			deps := &orchestrator.Deps{Client: model, PlanModel: "fixture-planner", Tlog: telemetry.Open(filepath.Join(home, "t.jsonl"))}
-			render := newSessionRenderer(io.Discard)
+			render := newTestUI(io.Discard)
 			deps.Emit = render
 			p, bb, id, dir, bud, err := buildOrResumePlanRequest(context.Background(), deps, skills.Request{Instructions: original}, options{maxSteps: 30})
 			if err != nil {
@@ -713,7 +713,7 @@ func TestSkillContinuationDoesNotPersistExecutionMappings(t *testing.T) {
 	}
 	model := &sessionSkillModel{}
 	deps := &orchestrator.Deps{Client: model, Tlog: telemetry.Open(filepath.Join(home, "t.jsonl"))}
-	s := &session{deps: deps, opts: options{noStream: true}, render: newSessionRenderer(io.Discard)}
+	s := &session{deps: deps, opts: options{noStream: true}, render: newTestUI(io.Discard)}
 	s.converse(context.Background(), orchestrator.RoleAsk, "Use /workflow")
 	instructions := []string{"Use /workflow"}
 	for _, instruction := range []string{"Explain step one", "Explain step two", "Stop using the procedure"} {

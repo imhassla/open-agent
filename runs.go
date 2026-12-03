@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/imhassla/open-agent/internal/agent"
@@ -15,6 +16,7 @@ import (
 	"github.com/imhassla/open-agent/internal/jsonl"
 	"github.com/imhassla/open-agent/internal/llm"
 	"github.com/imhassla/open-agent/internal/orchestrator"
+	"github.com/imhassla/open-agent/internal/ui"
 )
 
 func runsDirPath() string { return filepath.Join(homeDir(), ".open-agent", "runs") }
@@ -337,4 +339,65 @@ func loadOneShotTranscript(runID string) (oneShotTranscript, error) {
 		return t, fmt.Errorf("run %s: unreadable transcript", runID)
 	}
 	return t, nil
+}
+
+// showRun re-renders a run's tool cells from its trace: every cell fully
+// expanded, or just cell N (the "#N" a collapsed cell printed). It returns the
+// process exit code.
+func showRun(w io.Writer, arg string) int {
+	fields := strings.Fields(arg)
+	if len(fields) == 0 || len(fields) > 2 {
+		fmt.Fprintln(os.Stderr, "usage: open-agent show <run-id> [cell#]   (see: open-agent runs)")
+		return 2
+	}
+	id := fields[0]
+	if strings.ContainsAny(id, `/\`) || strings.HasPrefix(id, ".") {
+		fmt.Fprintf(os.Stderr, "invalid run id %q\n", id)
+		return 2
+	}
+	cell := 0
+	if len(fields) == 2 {
+		n, err := strconv.Atoi(strings.TrimPrefix(fields[1], "#"))
+		if err != nil || n < 1 {
+			fmt.Fprintf(os.Stderr, "invalid cell number %q\n", fields[1])
+			return 2
+		}
+		cell = n
+	}
+	f, err := os.Open(filepath.Join(runsDirPath(), id, "events.jsonl"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "no trace for run", id)
+		return 1
+	}
+	defer f.Close()
+	// Same presenter, same event order → the same cell numbering as the live run.
+	o := ui.Options{Out: io.Discard, Err: io.Discard, Verbose: cell == 0}
+	if cell == 0 {
+		o.Err = w
+		o.Color = isTerminal(os.Stdout) && os.Getenv("NO_COLOR") == ""
+		o.Width = termWidth
+	}
+	p := ui.New(o)
+	_, _ = jsonl.ForEachLine(f, 0, func(line []byte) bool {
+		var e event.Event
+		if json.Unmarshal(line, &e) == nil {
+			p.Emit(e)
+		}
+		return true
+	})
+	p.Flush()
+	if p.LastCell() == 0 {
+		fmt.Fprintf(os.Stderr, "run %s has no tool cells (traces before cell detail: open-agent replay %s)\n", id, id)
+		return 1
+	}
+	if cell == 0 {
+		return 0
+	}
+	full, ok := p.Cell(cell)
+	if !ok {
+		fmt.Fprintf(os.Stderr, "run %s has cells #1–#%d\n", id, p.LastCell())
+		return 1
+	}
+	fmt.Fprintln(w, full)
+	return 0
 }

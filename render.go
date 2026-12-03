@@ -1,7 +1,11 @@
 package main
 
 import (
+	"strconv"
+
 	"fmt"
+	"github.com/imhassla/open-agent/internal/ui"
+	"golang.org/x/sys/unix"
 	"io"
 	"os"
 	"strings"
@@ -131,4 +135,31 @@ func skillProgress(w io.Writer) func(event.Event) {
 			r.Emit(ev)
 		}
 	}
+}
+
+// newPresenter builds the terminal UI for a human-facing run: animated status
+// line and decorated text only when both streams are a terminal (stdout piped
+// to a file must stay the bare answer), color under the usual NO_COLOR rule.
+func newPresenter(opts options, hint string) *ui.Presenter {
+	tty := isTerminal(os.Stdout) && isTerminal(os.Stderr)
+	return ui.New(ui.Options{Out: os.Stdout, Err: os.Stderr, TTY: tty,
+		Color: tty && os.Getenv("NO_COLOR") == "", Verbose: opts.verbose,
+		Width: termWidth, Hint: hint})
+}
+
+func isTerminal(f *os.File) bool {
+	fi, err := f.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}
+
+// termWidth is the terminal's column count (stderr, then stdout), else
+// $COLUMNS, else 0 (the presenter's default).
+func termWidth() int {
+	for _, f := range []*os.File{os.Stderr, os.Stdout} {
+		if ws, err := unix.IoctlGetWinsize(int(f.Fd()), unix.TIOCGWINSZ); err == nil && ws.Col > 0 {
+			return int(ws.Col)
+		}
+	}
+	n, _ := strconv.Atoi(os.Getenv("COLUMNS"))
+	return n
 }

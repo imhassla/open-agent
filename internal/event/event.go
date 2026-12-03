@@ -25,7 +25,32 @@ type Event struct {
 	CompletionTokens int    `json:",omitempty"`
 	SkillName        string `json:",omitempty"` // skill load/read identity, never instruction contents
 	SkillSource      string `json:",omitempty"` // canonical SKILL.md path
-	TS               int64
+	// Tool carries the full detail of a tool call on "tool" (start: CallID,
+	// Name, Args) and "toolres" (end: Output, Err, Exit, DurMS, Diff) events,
+	// and the live output chunk on "toolout" — what the terminal UI renders as
+	// collapsible cells and `open-agent show` expands. Text stays the short
+	// digest older readers (replay, trace analysis) rely on.
+	Tool *ToolDetail `json:",omitempty"`
+	TS   int64
+}
+
+// ToolDetail is the structured payload of a tool event. Large fields are
+// capped by the producer (see agent.capDetail) so traces stay bounded.
+type ToolDetail struct {
+	CallID string `json:",omitempty"`
+	Name   string `json:",omitempty"`
+	Args   string `json:",omitempty"` // raw JSON arguments
+	Output string `json:",omitempty"` // tool result (end) or live chunk (toolout)
+	Err    bool   `json:",omitempty"` // the call failed (tool error, non-zero exit)
+	Exit   int    `json:",omitempty"` // command exit status when known (bash)
+	DurMS  int64  `json:",omitempty"`
+	// Diff is a numbered line diff of the files a mutating call changed, one
+	// line per entry: "F path" starts a file, then "+N text", "-N text",
+	// " N text" (context) or "~" (skipped unchanged run). Added/Removed total it.
+	Diff    string `json:",omitempty"`
+	Added   int    `json:",omitempty"`
+	Removed int    `json:",omitempty"`
+	NewFile bool   `json:",omitempty"`
 }
 
 // Emitter receives events. Implementations must be safe for concurrent use.

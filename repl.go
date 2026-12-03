@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 	"github.com/imhassla/open-agent/internal/skills"
 	"github.com/imhassla/open-agent/internal/telemetry"
 	"github.com/imhassla/open-agent/internal/tools"
+	"github.com/imhassla/open-agent/internal/ui"
 )
 
 // session is the unified interactive loop (#18): ONE persistent conversation, where
@@ -25,12 +27,14 @@ import (
 // worker per turn (so each turn gets its tuned system prompt + the #17-picked model),
 // seeding it from the transcript and folding the result back.
 type session struct {
-	deps    *orchestrator.Deps
-	opts    options
-	lines   <-chan inputLine // single-owner stdin pump (see startInputPump)
-	render  *sessionRenderer
-	color   bool          // ANSI dim on the prompt/announce lines (TTY + NO_COLOR unset)
-	history []llm.Message // user/assistant pairs (summary-fold)
+	deps   *orchestrator.Deps
+	opts   options
+	lines  <-chan inputLine // single-owner stdin pump (see startInputPump)
+	render *ui.Presenter    // terminal UI: cells, status line, /show expansions
+	// lastModel is the model of the turn's last worker (footer).
+	lastModel string
+	color     bool          // ANSI dim on the prompt/announce lines (TTY + NO_COLOR unset)
+	history   []llm.Message // user/assistant pairs (summary-fold)
 	// carry is the FULL transcript (tool calls + results) of the last turn when
 	// it was cut short (step/cost cap, error, Ctrl-C); the next turn of the same
 	// role continues from it instead of from the folded dialog, so it does not
@@ -94,7 +98,7 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 	opts.resume = ""
 	s := &session{
 		deps: deps, opts: opts, lines: startInputPump(),
-		render: newSessionRenderer(os.Stdout), color: colorEnabled(),
+		render: newPresenter(opts, "/show <#>"), color: colorEnabled(),
 		// Manual gate only when stdin is interactive — a non-TTY (piped/CI) session
 		// would EOF the [y/n/a] prompt and silently reject everything.
 		pin: pin, manual: !opts.auto && stdinIsTTY(), model: opts.model,
@@ -431,6 +435,12 @@ func (s *session) rewind(arg string) {
 func (s *session) turn(line string) {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
+	tok0, cost0 := s.tokens, s.cost
+	s.lastModel = ""
+	s.render.BeginTurn()
+	defer func() {
+		s.render.EndTurn(ui.Stats{Tokens: s.tokens - tok0, Cost: s.cost - cost0, Model: s.lastModel})
+	}()
 	if s.pin != "" {
 		s.converse(ctx, s.pin, line)
 		return
@@ -458,25 +468,28 @@ func (s *session) turn(line string) {
 func (s *session) converse(ctx context.Context, role orchestrator.Role, line string) {
 	s.reconcileSkillMounts()
 	w, err := orchestrator.BuildWorker(role, s.deps, orchestrator.Options{
-		ModelOverride: s.model, MaxSteps: s.opts.maxSteps, Verbose: s.opts.verbose,
-		Streaming: !s.opts.noStream, StreamOut: os.Stdout, Budget: oneShotBudgetFor(s.opts, role),
+		ModelOverride: s.model, MaxSteps: s.opts.maxSteps,
+		Streaming: !s.opts.noStream, StreamOut: s.render.TextWriter(), Budget: oneShotBudgetFor(s.opts, role),
 		ApproveEdit: s.editApprover(ctx, role), // P2 diff-preview gate (manual code-edit turns only)
 		Class:       orchestrator.ClassifyGoal(role, line),
 	})
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "error:", err)
+		s.render.Printf("error: %v", err)
 		return
 	}
+	s.lastModel = w.Model
 	prompt := line
 	if len(s.carry) > 0 && s.carryRole == role {
 		w.LoadHistory(s.carry)
 		prompt = agent.ContinuationNote + line
-		fmt.Fprintln(os.Stderr, s.dim("(continuing the interrupted turn with its full context)"))
+		s.render.Printf("%s", s.dim("(continuing the interrupted turn with its full context)"))
 	} else {
 		w.LoadHistory(s.history)
 	}
 	s.carry, s.carryRole = nil, ""
-	fmt.Fprintln(os.Stderr, s.dim(fmt.Sprintf("[%s · %s]", role, w.Model)))
+	if s.opts.verbose {
+		s.render.Printf("%s", s.dim(fmt.Sprintf("[%s · %s]", role, w.Model)))
+	}
 	res, rerr := w.Send(ctx, prompt)
 	// Only tool-using roles carry: an ask turn gathers nothing to resume, and a
 	// carried ask role would capture a follow-up the classifier sends to code.
@@ -486,7 +499,7 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 		}
 	}
 	if rerr != nil {
-		fmt.Fprintln(os.Stderr, "\nerror:", rerr)
+		s.render.Printf("error: %v", rerr)
 		// Charge the turn's spend BEFORE folding: foldHistory persists the
 		// session, so a restart with --continue must restore this turn's cost.
 		s.tokens += w.TotalTokens
@@ -499,11 +512,11 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 		return
 	}
 	if !res.AnswerStreamed {
-		fmt.Println(res.Answer)
+		io.WriteString(s.render.TextWriter(), strings.TrimRight(res.Answer, "\n")+"\n")
 	}
 	if role == orchestrator.RoleResearch {
 		if p, e := tools.SaveReport("reports", line, res.Answer, time.Now()); e == nil {
-			fmt.Fprintln(os.Stderr, "report saved:", p)
+			s.render.Printf("report saved: %s", p)
 		}
 	}
 	// An interrupted/partial turn (Ctrl-C, budget, length) is folded with a
@@ -514,7 +527,7 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 		if reason == "" {
 			reason = "stopped"
 		}
-		fmt.Fprintf(os.Stderr, "(turn %s — partial; type a follow-up (e.g. \"continue\") to resume with its full context)\n", reason)
+		s.render.Printf("%s", s.dim(fmt.Sprintf("(turn %s — partial; type a follow-up (e.g. \"continue\") to resume with its full context)", reason)))
 		answer += fmt.Sprintf("\n\n(note: this turn was cut short: %s — continue from here)", reason)
 	}
 	// Charge the turn's spend BEFORE folding: foldHistory persists the session,
@@ -541,6 +554,9 @@ func (s *session) orchestrate(ctx context.Context, line string) {
 		}
 	}
 	request := skills.Request{Instructions: line, WorkflowContext: agent.WorkflowContext(s.history), ReferenceContext: references.String()}
+	// Planning and the approval gate print plain lines and read input: no live
+	// status line under them.
+	s.render.Pause()
 	plan, bb, runID, dir, bud, err := buildOrResumePlanRequest(ctx, s.deps, request, s.opts)
 	if err != nil {
 		reminder, reminderErr := agent.RememberSkillInstruction(request.WorkflowContext, line)
@@ -568,6 +584,7 @@ func (s *session) orchestrate(ctx context.Context, line string) {
 			s.manual = false // hands-off for the rest of the session
 		}
 	}
+	s.render.Resume()
 	terminal, runErr := executePlan(ctx, s.deps, plan, bb, dir, runID, bud, s.render)
 	var folded string
 	switch {
@@ -575,9 +592,9 @@ func (s *session) orchestrate(ctx context.Context, line string) {
 		// A failed orchestration must be distinguishable from a quiet success in
 		// both the console and the folded transcript the next turns build on.
 		folded = fmt.Sprintf("(orchestration FAILED: %v)", runErr)
-		fmt.Fprintln(os.Stderr, folded)
+		s.render.Printf("%s", folded)
 	case terminal != "":
-		fmt.Println(terminal)
+		io.WriteString(s.render.TextWriter(), strings.TrimRight(terminal, "\n")+"\n")
 		folded = terminal
 	default:
 		folded = "(orchestrated run produced no terminal output)"
@@ -617,6 +634,8 @@ func (s *session) editApprover(ctx context.Context, role orchestrator.Role) orch
 	}
 	autoAll := false
 	return func(path, diff string) bool {
+		s.render.Pause()
+		defer s.render.Resume()
 		fmt.Fprint(os.Stderr, colorizeDiff(diff, s.color)) // always show the diff (transparency)
 		if autoAll {
 			return true
@@ -710,6 +729,21 @@ func (s *session) slash(line string) bool {
 		s.rewind(arg)
 	case "/cost":
 		fmt.Printf("session: %d tokens, ~$%.4f\n", s.tokens, s.cost)
+	case "/show":
+		n, err := strconv.Atoi(strings.TrimPrefix(strings.TrimSpace(arg), "#"))
+		if arg == "" {
+			n, err = s.render.LastCell(), nil
+		}
+		full, ok := s.render.Cell(n)
+		switch {
+		case err != nil || !ok:
+			fmt.Fprintf(os.Stderr, "/show <#>: cells #1–#%d this session\n", s.render.LastCell())
+		default:
+			fmt.Println(full)
+		}
+	case "/verbose":
+		s.render.SetVerbose(!s.render.Verbose())
+		fmt.Printf("verbose cells: %s\n", onOff(s.render.Verbose()))
 	case "/auto":
 		s.manual = false
 		fmt.Println("auto mode: plans run without approval")
@@ -797,6 +831,8 @@ func printSessionHelp() {
   /reset                    clear conversation history
   /rewind [n] [code|chat]   undo to before turn n — files + conversation (or one axis); no n lists checkpoints
   /skills [--verbose]       list current skills and discovery diagnostics (no model call)
+  /show [#]                 expand a collapsed cell (command + full output, full diff); no # = last
+  /verbose                  toggle fully expanded cells
   /cost                     session token/cost total
   /help                     this help
   /exit                     quit (Ctrl-D also works)

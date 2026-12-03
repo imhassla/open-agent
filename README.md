@@ -76,6 +76,31 @@ open-agent --continue        # or: open-agent chat --continue / -c
 
 Global learning (memory, router ratings, `do` run traces) lives in `~/.open-agent/`.
 
+### Terminal output
+
+Work is shown as compact cells, not a raw stream — the command or edit, a status, and a
+short preview:
+
+```
+• Explored
+  └ Read t.py, calc.py
+• Ran python3 t.py ✗ exit 1
+  └ … +2 lines
+    AssertionError  #2
+• Edited calc.py (+1 -1)
+  └ 2 -    return a - b
+    2 +    return a + b
+• Fixed add() in calc.py; t.py passes.
+─ Worked 8s · 4 tools · 27.1k tok · $0.0005 · deepseek-v4.1-flash · expand: /show <#>
+```
+
+A cell with hidden lines ends in `#N`: `/show N` in a session (or
+`open-agent show <run_id> N` after a one-shot run) prints it in full — the whole command,
+all output, the whole diff; `open-agent show <run_id>` expands every cell, and `/verbose`
+or `--verbose` prints cells expanded as they happen. On a terminal a live status line
+shows what is running, for how long, and the newest output line. Piped stdout stays the
+bare answer; `NO_COLOR` turns styling off.
+
 ### Continue a turn cut short
 
 A turn that stops on the step cap (`code` defaults to 100 steps, other roles to 50),

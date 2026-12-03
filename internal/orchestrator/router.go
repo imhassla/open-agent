@@ -356,7 +356,11 @@ and/or run tests with bash to verify. Implement the GENERAL solution: never hard
 value, special-case its specific inputs, or otherwise satisfy a check without genuinely solving the task —
 a green gate on gamed code is a failure. When the task is complete and verified, call final_answer with a
 concise summary of what changed and the verification. For non-trivial functions or algorithms where
-correctness matters, use code_consensus to generate a best-of-N solution rather than writing it in one shot.`
+correctness matters, use code_consensus to generate a best-of-N solution rather than writing it in one shot.
+Keep the user oriented: before each batch of tool calls, write ONE short plain sentence (at most ~15 words)
+saying what you are about to do and why — no headings or lists. The user already sees every command, edit
+and its output as compact cells, so never paste command output or code you already applied into your
+messages or the final summary: say what changed and how you verified it.`
 
 	askSystem = `You are a precise, helpful assistant in a multi-turn conversation. Answer directly and concisely,
 using the conversation history for context. You HAVE web tools (plus any additional tools listed in this request,

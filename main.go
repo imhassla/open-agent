@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
@@ -33,6 +34,7 @@ import (
 	"github.com/imhassla/open-agent/internal/skills"
 	"github.com/imhassla/open-agent/internal/telemetry"
 	"github.com/imhassla/open-agent/internal/tools"
+	"github.com/imhassla/open-agent/internal/ui"
 )
 
 func main() {
@@ -106,6 +108,9 @@ func main() {
 	if cmd == "replay" {
 		replayRun(task)
 		return
+	}
+	if cmd == "show" {
+		os.Exit(showRun(os.Stdout, task))
 	}
 	if cmd == "dashboard" {
 		runDashboard(opts)
@@ -365,7 +370,19 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 		_ = os.WriteFile(filepath.Join(runDir, "meta.json"), meta, 0o644)
 	}
 	prevEmit := deps.Emit
-	sinks := []func(event.Event){event.StampRunID(runID, event.JSONLSink(filepath.Join(runDir, "events.jsonl"))), skillProgress(os.Stderr)}
+	// The terminal UI (cells + live status line) renders every human-facing
+	// run; --json keeps stderr to plain progress lines.
+	var pres *ui.Presenter
+	progress := skillProgress(os.Stderr)
+	if !opts.jsonOut {
+		pres = newPresenter(opts, "open-agent show "+runID+" <#>")
+		progress = pres.Emit
+	}
+	var stream io.Writer = os.Stdout
+	if pres != nil {
+		stream = pres.TextWriter()
+	}
+	sinks := []func(event.Event){event.StampRunID(runID, event.JSONLSink(filepath.Join(runDir, "events.jsonl"))), progress}
 	if prevEmit != nil {
 		sinks = append(sinks, prevEmit.Emit)
 	}
@@ -377,11 +394,11 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 	bud := oneShotBudgetFor(opts, role)
 	ag, err := orchestrator.BuildWorker(role, deps, orchestrator.Options{
 		Request:       &skills.Request{Instructions: task, Context: os.Getenv(skills.GeneratedContextEnv)},
-		ModelOverride: modelOverride, MaxSteps: opts.maxSteps, Verbose: opts.verbose,
+		ModelOverride: modelOverride, MaxSteps: opts.maxSteps, Verbose: opts.verbose && pres == nil,
 		// Stream to stdout (not the default stderr) so the live output IS the
 		// answer on stdout; the reprint below is then guarded on AnswerStreamed
 		// to avoid the double-print a stderr stream + stdout reprint produced.
-		Streaming: !opts.noStream, StreamOut: os.Stdout, Budget: bud,
+		Streaming: !opts.noStream, StreamOut: stream, Budget: bud,
 		Class: orchestrator.ClassifyGoal(role, goal), // pick from the same fine bucket the outcome records into
 		// One-shot code runs are scripted (often --json): a worker that only
 		// DESCRIBES a change must be nudged to apply it, exactly like DAG code
@@ -400,6 +417,9 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 		ag.LoadHistory(carry.Messages)
 		prompt = agent.ContinuationNote + task
 		fmt.Fprintf(os.Stderr, "resuming run %s (%d messages of context)\n", opts.resume, len(carry.Messages))
+	}
+	if pres != nil {
+		pres.BeginTurn()
 	}
 	res, runErr := ag.Run(ctx, prompt)
 	// A run cut short (step/cost cap, error, interrupt) saves its full
@@ -448,28 +468,28 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 		}
 		return
 	}
+	if res != nil && !res.AnswerStreamed && runErr == nil {
+		io.WriteString(stream, strings.TrimRight(res.Answer, "\n")+"\n") // not live-streamed (--no-stream / salvaged partial)
+	}
+	stats := ui.Stats{Tokens: totalTokens, Cost: totalCost, Model: ag.Model}
+	if res != nil && res.StopReason != "" {
+		stats.Note = "partial: " + res.StopReason
+	}
+	pres.EndTurn(stats)
 	if runErr != nil {
 		fmt.Fprintln(os.Stderr, "error:", runErr)
-		if resumable {
-			fmt.Fprintf(os.Stderr, "continue it with: open-agent %s --resume %s\n", role, runID)
-		}
-		os.Exit(1)
 	}
-	if !res.AnswerStreamed {
-		fmt.Println(res.Answer) // already live-streamed to stdout when streaming is on
-	}
-	if role == orchestrator.RoleResearch {
+	if role == orchestrator.RoleResearch && runErr == nil {
 		if p, e := tools.SaveReport("reports", task, res.Answer, time.Now()); e == nil {
 			fmt.Fprintln(os.Stderr, "report saved:", p)
 		}
 	}
-	if res.StopReason != "" {
-		fmt.Fprintf(os.Stderr, "warning: partial answer (stopped: %s)\n", res.StopReason)
-		if resumable {
-			fmt.Fprintf(os.Stderr, "continue it with: open-agent %s --resume %s\n", role, runID)
-		}
+	if resumable {
+		fmt.Fprintf(os.Stderr, "continue it with: open-agent %s --resume %s\n", role, runID)
 	}
-	fmt.Fprintf(os.Stderr, "\n[%d steps · %d tok · ~$%.4f · %s · replay %s]\n", res.Steps, totalTokens, totalCost, ag.Model, runID)
+	if runErr != nil {
+		os.Exit(1)
+	}
 }
 
 // resultEnvelope is the --json machine contract: exactly one JSON object on stdout.
@@ -846,6 +866,7 @@ Commands:
   bench     Execution-grounded self-eval over built-in fixtures (use --families a,b)
   runs      List recorded do-runs (tasks, steps, cost) newest first
   replay    Replay a run's event trace + cache-hit summary: replay <run-id>
+  show      Show a run's tool cells fully expanded: show <run-id> [cell#]
   improve   Review → fix → verify in one shot: improve [focus] (fixes stay uncommitted)
   schedule  Recurring jobs: schedule add --every 6h <verb> "task" · list · remove · run
   dashboard Local web observability over ~/.open-agent (--port, default 8787)

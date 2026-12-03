@@ -33,6 +33,9 @@ func StampRunID(runID string, sink func(Event)) func(Event) {
 // JSONLSink returns a sink that appends each event as one JSON line to path.
 func JSONLSink(path string) func(Event) {
 	return func(e Event) {
+		if e.Kind == "toolout" {
+			return // live output chunks are display-only; the final result is in "toolres"
+		}
 		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 		if err != nil {
 			return
