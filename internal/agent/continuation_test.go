@@ -34,6 +34,10 @@ func TestWellFormedPrefixDropsUnansweredToolCall(t *testing.T) {
 func TestTranscriptSkipsSystemAndPreambleAndBoundsSize(t *testing.T) {
 	a := &Agent{System: "sys", Preamble: "pre"}
 	a.LoadHistory([]llm.Message{{Role: "user", Content: "q"}, {Role: "assistant", Content: "a"}})
+	if a.Transcript() != nil {
+		t.Fatal("a turn that ran no tool has nothing to carry")
+	}
+	a.toolResultsThisSend = 1
 	got := a.Transcript()
 	if len(got) != 2 || got[0].Content != "q" || got[1].Content != "a" {
 		t.Fatalf("Transcript = %+v, want just the dialog", got)
@@ -42,8 +46,30 @@ func TestTranscriptSkipsSystemAndPreambleAndBoundsSize(t *testing.T) {
 	if a.msgs[2].Content != "q" {
 		t.Fatal("Transcript must return a copy")
 	}
-	a.LoadHistory([]llm.Message{{Role: "user", Content: strings.Repeat("x", MaxCarryBytes+1)}})
+	big := llm.ToolCall{ID: "w"}
+	big.Function.Name = "write_file"
+	big.Function.Arguments = strings.Repeat("x", MaxCarryBytes) // size hides in the arguments, not Content
+	a.LoadHistory([]llm.Message{{Role: "assistant", ToolCalls: []llm.ToolCall{big}}, {Role: "tool", ToolCallID: "w", Content: "ok"}})
+	a.toolResultsThisSend = 1
 	if a.Transcript() != nil {
 		t.Fatal("an oversized transcript must not be carried")
+	}
+}
+
+func TestLoadHistoryCarriesApplied(t *testing.T) {
+	reg := NewRegistry()
+	wt := Tool{Applies: true}
+	wt.Def.Function.Name = "write_file"
+	reg.Register(wt)
+	a := &Agent{System: "s", Registry: reg}
+	wc := llm.ToolCall{ID: "w"}
+	wc.Function.Name = "write_file"
+	a.LoadHistory([]llm.Message{{Role: "assistant", ToolCalls: []llm.ToolCall{wc}}, {Role: "tool", Name: "write_file", ToolCallID: "w", Content: "wrote x"}})
+	if !a.carriedApplied {
+		t.Fatal("a successful write in the carried transcript must count as applied")
+	}
+	a.LoadHistory([]llm.Message{{Role: "assistant", ToolCalls: []llm.ToolCall{wc}}, {Role: "tool", Name: "write_file", ToolCallID: "w", Content: "ERROR: denied"}})
+	if a.carriedApplied {
+		t.Fatal("a failed write must not count as applied")
 	}
 }

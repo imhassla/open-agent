@@ -1,6 +1,10 @@
 package agent
 
-import "github.com/imhassla/open-agent/internal/llm"
+import (
+	"encoding/json"
+
+	"github.com/imhassla/open-agent/internal/llm"
+)
 
 // ContinuationNote prefixes the user message that resumes a carried-over
 // transcript, so the model picks up where it stopped instead of re-surveying.
@@ -22,8 +26,8 @@ const MaxCarryBytes = 512 * 1024
 // The tail is trimmed to a well-formed point: an assistant tool call whose
 // results are not all present (an interrupt mid-tool) is dropped together with
 // its partial results, since providers reject unanswered tool calls. Returns
-// nil when there is nothing worth carrying or the transcript exceeds
-// MaxCarryBytes.
+// nil when the current Send ran no tool (nothing gathered worth carrying) or
+// the serialized transcript exceeds MaxCarryBytes.
 func (a *Agent) Transcript() []llm.Message {
 	skip := 0
 	if len(a.msgs) > 0 && a.msgs[0].Role == "system" {
@@ -32,13 +36,29 @@ func (a *Agent) Transcript() []llm.Message {
 			skip = 2
 		}
 	}
+	if a.toolResultsThisSend == 0 {
+		// The turn failed or stopped before any tool ran (provider error at step
+		// 1, an answer cut at max_tokens): there is no gathered context to carry,
+		// and "your earlier tool calls are above" would be false.
+		return nil
+	}
 	msgs := wellFormedPrefix(a.msgs[skip:])
-	if len(msgs) == 0 || contextBytes(msgs) > MaxCarryBytes {
+	if len(msgs) == 0 || wireBytes(msgs) > MaxCarryBytes {
 		return nil
 	}
 	out := make([]llm.Message, len(msgs))
 	copy(out, msgs)
 	return out
+}
+
+// wireBytes is the serialized size of msgs — Content alone misses tool-call
+// arguments (whole files for write_file) and replayed reasoning.
+func wireBytes(msgs []llm.Message) int {
+	data, err := json.Marshal(msgs)
+	if err != nil {
+		return MaxCarryBytes + 1
+	}
+	return len(data)
 }
 
 // wellFormedPrefix returns the longest prefix of msgs in which every assistant

@@ -307,16 +307,17 @@ func renderTrace(r io.Reader, w io.Writer, path string) runStats {
 // transcript.json in its run dir for `<verb> --resume <run-id>`.
 type oneShotTranscript struct {
 	Role     string        `json:"role"`
+	Goal     string        `json:"goal"` // the original task, so a resume records what the run is about
 	Model    string        `json:"model"`
 	Messages []llm.Message `json:"messages"`
 }
 
-func saveOneShotTranscript(runDir string, role orchestrator.Role, ag *agent.Agent) error {
+func saveOneShotTranscript(runDir string, role orchestrator.Role, goal string, ag *agent.Agent) error {
 	msgs := ag.Transcript()
 	if len(msgs) == 0 {
 		return errors.New("nothing to carry")
 	}
-	data, err := json.Marshal(oneShotTranscript{Role: string(role), Model: ag.Model, Messages: msgs})
+	data, err := json.Marshal(oneShotTranscript{Role: string(role), Goal: goal, Model: ag.Model, Messages: msgs})
 	if err != nil {
 		return err
 	}

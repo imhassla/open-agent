@@ -281,6 +281,10 @@ func main() {
 			runSession(deps, opts, "", role) // legacy verb w/o prompt → session pinned to the role
 			return
 		}
+		if opts.resume != "" && opts.candidates >= 2 {
+			fmt.Fprintln(os.Stderr, "--resume continues one run; it cannot be combined with --candidates")
+			os.Exit(2)
+		}
 		// Best-of-N (#candidates ≥ 2, code only): N isolated candidate trees, N
 		// subprocess workers on different families, verify each, apply the winner.
 		if cmd == "code" && opts.candidates >= 2 {
@@ -296,6 +300,10 @@ func main() {
 		}
 		runOneShot(deps, role, task, opts) // legacy verb WITH prompt → one-shot (back-compat)
 	case "":
+		if opts.resume != "" {
+			fmt.Fprintln(os.Stderr, "--resume needs the run's verb: open-agent code --resume <run-id> (sessions resume with --continue)")
+			os.Exit(2)
+		}
 		runSession(deps, opts, "", "") // bare → auto-classify session
 	default:
 		// Unrecognized first token → treat the whole positional as prose: seed the
@@ -314,12 +322,46 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 	if opts.jsonOut {
 		preDirty = dirtySet(".")
 	}
+	// --resume <run-id>: continue a one-shot run that was cut short, from its
+	// full saved transcript (files read, edits made, test output) instead of
+	// starting over — on the same model, so the unchanged prefix is cached.
+	// Validated before anything is created: a rejected resume spends nothing.
+	var carry *oneShotTranscript
+	modelOverride := opts.model
+	goal := task // what the run is about: telemetry, router outcome, run dir
+	if opts.resume != "" {
+		c, cerr := loadOneShotTranscript(opts.resume)
+		if cerr == nil && c.Role != string(role) {
+			cerr = fmt.Errorf("run %s was a %s run, not %s", opts.resume, c.Role, role)
+		}
+		if cerr == nil && modelOverride == "" {
+			modelOverride = c.Model
+			cerr = llm.CheckPinnedModel("--resume model", c.Model)
+		}
+		if cerr != nil {
+			fmt.Fprintln(os.Stderr, "--resume:", cerr)
+			if opts.jsonOut {
+				printEnvelope(resultEnvelope{OK: false, Error: "--resume: " + cerr.Error()})
+			}
+			os.Exit(2)
+		}
+		carry = &c
+		goal = c.Goal
+		if strings.TrimSpace(task) == "" {
+			task = "Continue the task."
+		} else if goal != "" {
+			goal += " — " + task
+		}
+		if goal == "" {
+			goal = task
+		}
+	}
 	// One-shot runs get the same trace artifacts as `do` runs: a run dir with an
 	// events.jsonl (steps, tool calls with arg digests, tool results) and a run_id
 	// in the envelope — so an orchestrator can `open-agent replay <run_id>` a
 	// worker that failed instead of guessing what it did.
-	runID, runDir := ensureRunDir(newRunID(string(role) + " " + task))
-	if meta, merr := json.Marshal(runMeta{Goal: task, Kind: string(role)}); merr == nil {
+	runID, runDir := ensureRunDir(newRunID(string(role) + " " + goal))
+	if meta, merr := json.Marshal(runMeta{Goal: goal, Kind: string(role)}); merr == nil {
 		_ = os.WriteFile(filepath.Join(runDir, "meta.json"), meta, 0o644)
 	}
 	prevEmit := deps.Emit
@@ -333,31 +375,6 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 	// code_consensus, semantic_recall embeddings) is charged ONLY to it, so the
 	// true total cost is the budget's, not the worker's own TotalCost.
 	bud := oneShotBudgetFor(opts, role)
-	// --resume <run-id>: continue a one-shot run that was cut short, from its
-	// full saved transcript (files read, edits made, test output) instead of
-	// starting over — on the same model, so the unchanged prefix is cached.
-	var carry *oneShotTranscript
-	modelOverride := opts.model
-	if opts.resume != "" {
-		c, cerr := loadOneShotTranscript(opts.resume)
-		if cerr == nil && c.Role != string(role) {
-			cerr = fmt.Errorf("run %s was a %s run, not %s", opts.resume, c.Role, role)
-		}
-		if cerr != nil {
-			fmt.Fprintln(os.Stderr, "--resume:", cerr)
-			if opts.jsonOut {
-				printEnvelope(resultEnvelope{OK: false, Error: "--resume: " + cerr.Error(), RunID: runID})
-			}
-			os.Exit(2)
-		}
-		carry = &c
-		if modelOverride == "" {
-			modelOverride = c.Model
-		}
-		if strings.TrimSpace(task) == "" {
-			task = "Continue the task."
-		}
-	}
 	ag, err := orchestrator.BuildWorker(role, deps, orchestrator.Options{
 		Request:       &skills.Request{Instructions: task, Context: os.Getenv(skills.GeneratedContextEnv)},
 		ModelOverride: modelOverride, MaxSteps: opts.maxSteps, Verbose: opts.verbose,
@@ -365,7 +382,7 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 		// answer on stdout; the reprint below is then guarded on AnswerStreamed
 		// to avoid the double-print a stderr stream + stdout reprint produced.
 		Streaming: !opts.noStream, StreamOut: os.Stdout, Budget: bud,
-		Class: orchestrator.ClassifyGoal(role, task), // pick from the same fine bucket the outcome records into
+		Class: orchestrator.ClassifyGoal(role, goal), // pick from the same fine bucket the outcome records into
 		// One-shot code runs are scripted (often --json): a worker that only
 		// DESCRIBES a change must be nudged to apply it, exactly like DAG code
 		// tasks — a prose 'success' with zero edits was observed in the field.
@@ -389,7 +406,7 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 	// transcript so `--resume <run-id>` continues it instead of restarting.
 	resumable := false
 	if runErr != nil || (res != nil && res.Stopped) {
-		resumable = saveOneShotTranscript(runDir, role, ag) == nil
+		resumable = saveOneShotTranscript(runDir, role, goal, ag) == nil
 	}
 	// An empty answer is a failure, not a success with nothing in it (mirrors the
 	// do-path's empty-terminal-artifact rule) — recorded as such so the #17 router
@@ -401,7 +418,7 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 	// Only attempted model steps train the router. Invalid skill requests fail
 	// before execution; neither they nor user aborts establish model inadequacy.
 	if ag.StepsTaken > 0 && !errors.Is(runErr, context.Canceled) {
-		deps.RecordOneShotOutcome(role, task, ag.Model, ag.TotalCost, runErr == nil)
+		deps.RecordOneShotOutcome(role, goal, ag.Model, ag.TotalCost, runErr == nil)
 	}
 	// On a fatal error res is nil, but the agent still counted its loop iterations —
 	// record those so telemetry shows how far the dead run got (not a misleading 0).
@@ -411,7 +428,7 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 	}
 	totalTokens, totalCost := oneShotTotals(ag, bud)
 	deps.Tlog.Record(telemetry.Record{
-		Kind: string(role), Task: truncate(task, 200), Model: ag.Model,
+		Kind: string(role), Task: truncate(goal, 200), Model: ag.Model,
 		Tokens: totalTokens, CachedTokens: ag.TotalCachedTokens, Cost: totalCost,
 		OK: runErr == nil, ToolErrors: ag.ToolErrors, Steps: steps, Err: errStr(runErr),
 	})

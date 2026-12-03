@@ -119,14 +119,94 @@ func TestOneShotTranscriptRoundTrip(t *testing.T) {
 	if res == nil || !res.Stopped {
 		t.Fatal("expected a cut-short run")
 	}
-	if err := saveOneShotTranscript(dir, orchestrator.RoleCode, ag); err != nil {
+	if err := saveOneShotTranscript(dir, orchestrator.RoleCode, "survey", ag); err != nil {
 		t.Fatal(err)
 	}
 	tr, err := loadOneShotTranscript("20261203-0000-x")
-	if err != nil || tr.Role != "code" || !hasToolResult(tr.Messages, "c1") {
+	if err != nil || tr.Role != "code" || tr.Goal != "survey" || !hasToolResult(tr.Messages, "c1") {
 		t.Fatalf("round trip: %v %+v", err, tr.Role)
 	}
 	if _, err := loadOneShotTranscript("../etc"); err == nil {
 		t.Fatal("path-like run ids must be rejected")
+	}
+}
+
+type failingModel struct{}
+
+func (failingModel) Chat(context.Context, []llm.Message, llm.ChatOptions) (*llm.Response, error) {
+	return nil, fmt.Errorf("status 402: insufficient credits")
+}
+func (f failingModel) ChatStream(ctx context.Context, m []llm.Message, o llm.ChatOptions, _ llm.StreamHandler) (*llm.Response, error) {
+	return f.Chat(ctx, m, o)
+}
+func (failingModel) Embed(context.Context, string, []string) ([][]float32, error) {
+	return nil, fmt.Errorf("no embed")
+}
+
+// A turn that failed before any tool ran has nothing to resume: no carry, so
+// the next turn is classified normally and not told "your tool calls are above".
+func TestFailedTurnWithoutToolsLeavesNoCarry(t *testing.T) {
+	root, home := t.TempDir(), t.TempDir()
+	t.Chdir(root)
+	t.Setenv("HOME", home)
+	deps := &orchestrator.Deps{Client: failingModel{}, Tlog: telemetry.Open(home + "/t.jsonl")}
+	s := &session{deps: deps, opts: options{noStream: true}}
+	s.converse(context.Background(), orchestrator.RoleCode, "fix it")
+	if len(s.carry) != 0 {
+		t.Fatalf("carry = %d msgs after a step-1 failure, want none", len(s.carry))
+	}
+}
+
+// writerModel writes a file once, then (before the continuation) keeps reading;
+// on the continuation it answers immediately. A resumed turn whose carry already
+// holds the write must NOT get the "you have not written any change" nudge.
+type writerModel struct {
+	readerModel
+	nudged bool
+}
+
+func (m *writerModel) Chat(ctx context.Context, msgs []llm.Message, o llm.ChatOptions) (*llm.Response, error) {
+	for _, x := range msgs {
+		if x.Role == "user" && strings.Contains(x.Content, "not written any change") {
+			m.nudged = true
+		}
+	}
+	if len(m.calls) == 0 {
+		m.calls = append(m.calls, msgs)
+		tc := llm.ToolCall{ID: "w1"}
+		tc.Function.Name = "write_file"
+		tc.Function.Arguments = `{"path":"out.txt","content":"x"}`
+		return &llm.Response{Message: llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{tc}}}, nil
+	}
+	return m.readerModel.Chat(ctx, msgs, o)
+}
+func (m *writerModel) ChatStream(ctx context.Context, msgs []llm.Message, o llm.ChatOptions, _ llm.StreamHandler) (*llm.Response, error) {
+	return m.Chat(ctx, msgs, o)
+}
+
+func TestResumedTurnKeepsCarriedApply(t *testing.T) {
+	root, home := t.TempDir(), t.TempDir()
+	t.Chdir(root)
+	t.Setenv("HOME", home)
+	model := &writerModel{}
+	deps := &orchestrator.Deps{Client: model, Tlog: telemetry.Open(home + "/t.jsonl")}
+	ag, err := orchestrator.BuildWorker(orchestrator.RoleCode, deps, orchestrator.Options{MaxSteps: 2, RequireApply: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, _ := ag.Run(context.Background(), "write out.txt then survey"); res == nil || !res.Stopped {
+		t.Fatal("expected a cut-short run")
+	}
+	carry := ag.Transcript()
+	ag2, err := orchestrator.BuildWorker(orchestrator.RoleCode, deps, orchestrator.Options{RequireApply: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag2.LoadHistory(carry)
+	if _, err := ag2.Run(context.Background(), agent.ContinuationNote+"continue"); err != nil {
+		t.Fatal(err)
+	}
+	if model.nudged {
+		t.Fatal("resumed turn got an apply nudge although its carry already wrote out.txt")
 	}
 }

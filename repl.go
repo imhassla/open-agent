@@ -478,7 +478,9 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 	s.carry, s.carryRole = nil, ""
 	fmt.Fprintln(os.Stderr, s.dim(fmt.Sprintf("[%s · %s]", role, w.Model)))
 	res, rerr := w.Send(ctx, prompt)
-	if rerr != nil || (res != nil && res.Stopped) {
+	// Only tool-using roles carry: an ask turn gathers nothing to resume, and a
+	// carried ask role would capture a follow-up the classifier sends to code.
+	if role != orchestrator.RoleAsk && (rerr != nil || (res != nil && res.Stopped)) {
 		if t := w.Transcript(); len(t) > 0 {
 			s.carry, s.carryRole = t, role
 		}

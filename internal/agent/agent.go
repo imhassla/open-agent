@@ -51,21 +51,29 @@ type Agent struct {
 	TotalCachedTokens int      // prompt tokens served from the provider cache (cost visibility)
 	ToolErrors        []string // tool results that came back as errors, for telemetry
 
-	msgs          []llm.Message // persistent conversation history (multi-turn)
-	applied       bool          // RequireApply: a mutating tool succeeded this Send (per-worker, unambiguous)
-	applyNudges   int           // RequireApply: nudges issued this Send (bounded by maxApplyNudges)
-	repeatMu      sync.Mutex
-	repeats       map[string]repeatRec // (tool+args) → last result fingerprint (loop-wander guard)
-	abortReason   string               // set by the repeat guard when a loop is beyond nudging; the step loop returns a partial
-	noopEdits     int                  // consecutive no-op edit calls (3 abort the run; a real mutation resets)
-	stuck         map[string]stuckRec  // tool → consecutive identical ERROR text despite CHANGED args
-	streamMu      sync.Mutex           // serializes live tool-output writes (concurrent dispatch)
-	todoMu        sync.Mutex
-	todos         []todoItem // in-task plan (todo_write); surfaced as "remaining plan" on a partial run
-	emptyNudges   int        // empty-answer re-prompts issued this Send (bounded to 1)
-	poisonNudges  int        // poisoned-tool-call recoveries this Send (bounded to 1)
-	lengthRetries int        // max_tokens-truncation retries this Send (bounded by maxLengthRetries)
-	editsApplied  int        // successful mutating tool calls this Send (envelope observability)
+	msgs []llm.Message // persistent conversation history (multi-turn)
+	// carriedApplied: LoadHistory saw a successful mutating tool result in the
+	// prior transcript (a resumed cut-short turn that already wrote its edits),
+	// so the next Send starts with applied=true instead of nudging the model to
+	// "write a change" it already wrote. Consumed by that Send.
+	carriedApplied bool
+	// toolResultsThisSend counts tool results appended during the current Send —
+	// whether the turn did any work worth carrying over (see Transcript).
+	toolResultsThisSend int
+	applied             bool // RequireApply: a mutating tool succeeded this Send (per-worker, unambiguous)
+	applyNudges         int  // RequireApply: nudges issued this Send (bounded by maxApplyNudges)
+	repeatMu            sync.Mutex
+	repeats             map[string]repeatRec // (tool+args) → last result fingerprint (loop-wander guard)
+	abortReason         string               // set by the repeat guard when a loop is beyond nudging; the step loop returns a partial
+	noopEdits           int                  // consecutive no-op edit calls (3 abort the run; a real mutation resets)
+	stuck               map[string]stuckRec  // tool → consecutive identical ERROR text despite CHANGED args
+	streamMu            sync.Mutex           // serializes live tool-output writes (concurrent dispatch)
+	todoMu              sync.Mutex
+	todos               []todoItem // in-task plan (todo_write); surfaced as "remaining plan" on a partial run
+	emptyNudges         int        // empty-answer re-prompts issued this Send (bounded to 1)
+	poisonNudges        int        // poisoned-tool-call recoveries this Send (bounded to 1)
+	lengthRetries       int        // max_tokens-truncation retries this Send (bounded by maxLengthRetries)
+	editsApplied        int        // successful mutating tool calls this Send (envelope observability)
 
 	skillMu        sync.Mutex
 	skillMemory    skillMemory   // reference context mirrored from the transcript, never an activation database
@@ -127,6 +135,15 @@ func (a *Agent) LoadHistory(prior []llm.Message) {
 		a.msgs = append(a.msgs, llm.Message{Role: "user", Content: a.Preamble})
 	}
 	a.msgs = append(a.msgs, prior...)
+	a.carriedApplied = false
+	for _, m := range prior {
+		if m.Role != "tool" || a.Registry == nil || strings.HasPrefix(m.Content, "ERROR:") {
+			continue
+		}
+		if t, ok := a.Registry.Get(m.Name); ok && t.Applies {
+			a.carriedApplied = true
+		}
+	}
 }
 
 // Spawn creates a child worker that shares this agent's client and emitter but
@@ -179,6 +196,7 @@ func (a *Agent) Reset() {
 	a.msgs = nil
 	a.ToolErrors = nil
 	a.applied = false
+	a.carriedApplied = false
 	a.applyNudges = 0
 	a.emptyNudges = 0
 	a.repeatMu.Lock()
@@ -242,7 +260,10 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 
 	// Per-Send apply tracking (RequireApply). Reset each turn so a multi-turn REPL
 	// judges each turn independently; a no-op for one-shot orchestrator workers.
-	a.applied = false
+	// A resumed transcript that already wrote its edits starts applied.
+	a.applied = a.carriedApplied
+	a.carriedApplied = false
+	a.toolResultsThisSend = 0
 	a.applyNudges = 0
 	a.emptyNudges = 0
 	a.poisonNudges = 0
@@ -470,6 +491,7 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 			}
 		}
 		a.msgs = append(a.msgs, results...)
+		a.toolResultsThisSend += len(results)
 		a.repeatMu.Lock()
 		abort := a.abortReason
 		a.repeatMu.Unlock()
