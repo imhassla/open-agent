@@ -1,6 +1,7 @@
 package budget
 
 import (
+	"math"
 	"sync"
 	"testing"
 )
@@ -204,5 +205,17 @@ func TestChargeUsageConcurrent(t *testing.T) {
 		if x.CompletionTokens() != n*1 {
 			t.Errorf("completion tokens = %d, want %d", x.CompletionTokens(), n)
 		}
+	}
+}
+
+// TestChargeSubMicroDollarsAccumulate: cheap-model calls cost well under a
+// micro-dollar each; truncating every charge to micro-dollars dropped them all.
+func TestChargeSubMicroDollarsAccumulate(t *testing.T) {
+	b := New(0, 0, 0, 0)
+	for range 1000 {
+		b.Charge(10, 0.0000004)
+	}
+	if got := b.CostUSD(); math.Abs(got-0.0004) > 1e-9 {
+		t.Fatalf("CostUSD = %v, want 0.0004", got)
 	}
 }

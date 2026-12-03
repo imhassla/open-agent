@@ -1,17 +1,19 @@
 // Package budget is a stdlib-only leaf: an atomic, concurrency-safe spending
 // ceiling shared across all workers of a run (steps, tokens, cost, wall-clock).
-// Cost is tracked in integer micro-dollars because Go has no atomic.Float64.
+// Cost is tracked in integer nano-dollars because Go has no atomic.Float64;
+// conversions round, so many sub-micro-dollar calls (cheap models) still add up.
 package budget
 
 import (
+	"math"
 	"sync/atomic"
 	"time"
 )
 
 type Budget struct {
-	steps      atomic.Int64
-	tokens     atomic.Int64
-	costMicros atomic.Int64
+	steps     atomic.Int64
+	tokens    atomic.Int64
+	costNanos atomic.Int64
 
 	// promptTokens/completionTokens are the prompt/completion split of tokens.
 	// They are informational only (no ceiling reads them) and are populated by
@@ -21,7 +23,7 @@ type Budget struct {
 
 	maxSteps  int64
 	maxTokens int64
-	maxCost   int64 // micro-dollars
+	maxCost   int64 // nano-dollars
 	deadline  time.Time
 
 	parent *Budget // spend also flows up here; exhaustion checks the whole chain
@@ -33,7 +35,7 @@ func New(maxSteps, maxTokens int, maxCostUSD float64, wall time.Duration) *Budge
 	b := &Budget{
 		maxSteps:  int64(maxSteps),
 		maxTokens: int64(maxTokens),
-		maxCost:   int64(maxCostUSD * 1e6),
+		maxCost:   usdToNanos(maxCostUSD),
 	}
 	if wall > 0 {
 		b.deadline = time.Now().Add(wall)
@@ -71,7 +73,7 @@ func (b *Budget) addStep() {
 // Charge records token + cost spend (call after each model response).
 func (b *Budget) Charge(tokens int, costUSD float64) {
 	b.tokens.Add(int64(tokens))
-	b.costMicros.Add(int64(costUSD * 1e6))
+	b.costNanos.Add(usdToNanos(costUSD))
 	if b.parent != nil {
 		b.parent.Charge(tokens, costUSD)
 	}
@@ -107,7 +109,7 @@ func (b *Budget) Exhausted() (bool, string) {
 	if b.maxTokens > 0 && b.tokens.Load() > b.maxTokens {
 		return true, "max_tokens"
 	}
-	if b.maxCost > 0 && b.costMicros.Load() > b.maxCost {
+	if b.maxCost > 0 && b.costNanos.Load() > b.maxCost {
 		return true, "max_cost"
 	}
 	if !b.deadline.IsZero() && time.Now().After(b.deadline) {
@@ -154,7 +156,7 @@ func (b *Budget) CostHeadroom() (float64, bool) {
 		if cur.maxCost <= 0 {
 			continue
 		}
-		r := float64(cur.maxCost-cur.costMicros.Load()) / 1e6
+		r := float64(cur.maxCost-cur.costNanos.Load()) / 1e9
 		if r < 0 {
 			r = 0
 		}
@@ -168,7 +170,7 @@ func (b *Budget) CostHeadroom() (float64, bool) {
 
 func (b *Budget) Steps() int64     { return b.steps.Load() }
 func (b *Budget) Tokens() int64    { return b.tokens.Load() }
-func (b *Budget) CostUSD() float64 { return float64(b.costMicros.Load()) / 1e6 }
+func (b *Budget) CostUSD() float64 { return float64(b.costNanos.Load()) / 1e9 }
 
 // PromptTokens returns the accumulated prompt-token split (see ChargeUsage).
 func (b *Budget) PromptTokens() int64 { return b.promptTokens.Load() }
@@ -194,7 +196,7 @@ func (b *Budget) Pressure() float64 {
 	if r := ratio(b.tokens.Load(), b.maxTokens); r > p {
 		p = r
 	}
-	if r := ratio(b.costMicros.Load(), b.maxCost); r > p {
+	if r := ratio(b.costNanos.Load(), b.maxCost); r > p {
 		p = r
 	}
 	if b.parent != nil {
@@ -204,3 +206,6 @@ func (b *Budget) Pressure() float64 {
 	}
 	return p
 }
+
+// usdToNanos converts dollars to rounded nano-dollars.
+func usdToNanos(usd float64) int64 { return int64(math.Round(usd * 1e9)) }
