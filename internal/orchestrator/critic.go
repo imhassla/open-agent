@@ -68,7 +68,7 @@ func (v CriticVerifier) judge(ctx context.Context, t Task, content string) Verdi
 		}
 		return Verdict{Pass: true}
 	}
-	chargeBudget(v.Budget, v.JudgeModel, resp.Usage)
+	chargeLLM(v.Emit, v.Budget, "critic", t.ID, v.JudgeModel, resp.Usage)
 	pass, fb := parseCritic(resp.Message.Content)
 	if pass {
 		return Verdict{Pass: true}

@@ -170,7 +170,7 @@ func TestPlanningSkillLoadsAppearInLogAfterValidation(t *testing.T) {
 				case "consensus":
 					return orchestrator.MakePlanConsensusWithRequest(context.Background(), deps, req.Instructions, req, 1, nil)
 				default:
-					return orchestrator.DefaultReplanner(context.Background(), deps, orchestrator.Task{ID: "retry", Goal: "Explain", Request: &req}, "fixture failure")
+					return orchestrator.DefaultReplanner(context.Background(), deps, orchestrator.Task{ID: "retry", Goal: "Explain", Request: &req}, "fixture failure", nil)
 				}
 			}
 			req := skills.Request{Instructions: "Use /workflow"}

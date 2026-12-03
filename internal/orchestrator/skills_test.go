@@ -526,7 +526,7 @@ func TestPlanningRecoveryContextCannotExceedRequiredLimit(t *testing.T) {
 			wantCalls := calls
 			switch path {
 			case "replan":
-				plan, err = DefaultReplanner(context.Background(), d, Task{ID: "answer", Role: RoleAsk, Goal: largeGoal, Request: p.Request}, "Verification failed")
+				plan, err = DefaultReplanner(context.Background(), d, Task{ID: "answer", Role: RoleAsk, Goal: largeGoal, Request: p.Request}, "Verification failed", nil)
 			case "plan":
 				plan, err = MakePlanWithRequest(context.Background(), d, largeGoal, continuing)
 			case "consensus":
@@ -926,7 +926,7 @@ func TestMissingHomeDoesNotBlockWorkersOrPlanners(t *testing.T) {
 						}
 						request.ReferenceContext = ""
 					}
-					_, err = DefaultReplanner(context.Background(), d, Task{ID: "task", Goal: goal, Role: RoleAsk, Request: &request}, "retry")
+					_, err = DefaultReplanner(context.Background(), d, Task{ID: "task", Goal: goal, Role: RoleAsk, Request: &request}, "retry", nil)
 				default:
 					var worker *agent.Agent
 					worker, err = BuildWorker(Role(mode), d, Options{MaxSteps: 2})

@@ -110,6 +110,9 @@ func ClassifyIntent(ctx context.Context, d *Deps, msg string, history []llm.Mess
 	if err != nil {
 		return lean, llm.Usage{}
 	}
+	// The call cost money whether or not the label parses, so record it before the
+	// switch. No budget here: the REPL charges the session from the returned usage.
+	chargeLLM(d.Emit, nil, "intent", "", model, resp.Usage)
 	m := reIntentLabel.FindString(strings.ToLower(resp.Message.Content))
 	switch m {
 	case "orchestrate":

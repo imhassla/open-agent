@@ -75,7 +75,7 @@ func TestRunEscalatesToReplan(t *testing.T) {
 		return Artifact{TaskID: tk.ID, Content: "good"}, nil
 	}
 	var replanned bool
-	replanner := func(_ context.Context, _ *Deps, tk Task, _ string) (*Plan, error) {
+	replanner := func(_ context.Context, _ *Deps, tk Task, _ string, _ *budget.Budget) (*Plan, error) {
 		replanned = true
 		return &Plan{Goal: "alt", Tasks: []Task{{ID: "a_alt", Goal: "alt approach", Role: RoleCode, Acceptance: "x"}}}, nil
 	}

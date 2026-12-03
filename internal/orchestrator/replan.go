@@ -19,7 +19,7 @@ const maxReplanDepth = 1
 // Replanner produces an alternative plan for a task that has exhausted its
 // verification retries, given the concrete failure feedback. Returning an error
 // (or nil plan) means "could not replan" — the caller keeps the original failure.
-type Replanner func(ctx context.Context, d *Deps, t Task, failure string) (*Plan, error)
+type Replanner func(ctx context.Context, d *Deps, t Task, failure string, bud *budget.Budget) (*Plan, error)
 
 // DefaultReplanner asks the planner to decompose the failed task a DIFFERENT
 // way, feeding back why the previous approach failed. It uses t.Goal verbatim
@@ -27,7 +27,7 @@ type Replanner func(ctx context.Context, d *Deps, t Task, failure string) (*Plan
 // buildTaskPrompt). The original acceptance is NOT injected into the sub-plan —
 // the caller re-asserts it on the final result, so both the sub-plan's own gates
 // and the original contract hold.
-func DefaultReplanner(ctx context.Context, d *Deps, t Task, failure string) (*Plan, error) {
+func DefaultReplanner(ctx context.Context, d *Deps, t Task, failure string, bud *budget.Budget) (*Plan, error) {
 	goal := replanningGoal(t, failure)
 	request := skills.Request{}
 	if t.Request != nil {
@@ -45,7 +45,7 @@ func DefaultReplanner(ctx context.Context, d *Deps, t Task, failure string) (*Pl
 	}
 	prepared.EmitLoads(d.Emit, t.ID)
 	rt, _ := d.route(RolePlan)
-	p, err := makePlanWithRoute(ctx, d.Client, rt, goal, nil, reference)
+	p, err := makePlanWithRoute(ctx, d.Client, rt, goal, bud, d.Emit, "replan", t.ID, reference)
 	if err != nil {
 		p = singleTaskPlan(goal)
 	}
@@ -97,7 +97,7 @@ func runTaskWithReplan(ctx context.Context, d *Deps, t Task, inputs map[string]A
 		enriched.Request = &prepared.Request
 	}
 	continuation.EmitLoads(d.Emit, t.ID)
-	sub, perr := cfg.Replanner(ctx, d, enriched, err.Error())
+	sub, perr := cfg.Replanner(ctx, d, enriched, err.Error(), bud)
 	if perr != nil {
 		return art, errors.Join(err, fmt.Errorf("replanning failed: %w", perr))
 	}

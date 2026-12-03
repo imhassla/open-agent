@@ -9,23 +9,44 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/imhassla/open-agent/internal/budget"
+	"github.com/imhassla/open-agent/internal/event"
 	"github.com/imhassla/open-agent/internal/llm"
 	"github.com/imhassla/open-agent/internal/skills"
 )
 
-// chargeBudget records a model call's spend against the run budget (nil-safe),
-// preferring the provider-reported cost and falling back to the price table.
-func chargeBudget(bud *budget.Budget, model string, u llm.Usage) {
-	if bud == nil {
-		return
-	}
+// chargeLLM records one non-worker model call: it charges the (nil-safe) run
+// budget with the prompt/completion split, preferring the provider-reported cost
+// and falling back to the price table, and emits a "llm" event carrying the same
+// numbers. The event is emitted even when bud is nil (the call still cost money).
+func chargeLLM(em event.Emitter, bud *budget.Budget, phase, taskID, model string, u llm.Usage) {
 	cost := u.Cost
 	if cost == 0 {
 		cost = llm.CostUSD(model, u.PromptTokens, u.CompletionTokens)
 	}
-	bud.Charge(u.TotalTokens, cost)
+	if bud != nil {
+		bud.ChargeUsage(u.PromptTokens, u.CompletionTokens, u.TotalTokens, cost)
+	}
+	if em != nil {
+		total := u.TotalTokens
+		if total == 0 {
+			total = u.PromptTokens + u.CompletionTokens
+		}
+		em.Emit(event.Event{
+			Kind:             "llm",
+			TaskID:           taskID,
+			Model:            model,
+			Phase:            phase,
+			Tokens:           total,
+			PromptTokens:     u.PromptTokens,
+			CompletionTokens: u.CompletionTokens,
+			CachedTokens:     u.CachedTokens(),
+			Cost:             cost,
+			TS:               time.Now().Unix(),
+		})
+	}
 }
 
 const planTemplate = `Goal: %s
@@ -104,7 +125,7 @@ func MakePlanWithRequest(ctx context.Context, d *Deps, goal string, request skil
 		return nil, err
 	}
 	rt, _ := d.route(RolePlan)
-	if p, err := makePlanWithRoute(ctx, d.Client, rt, goal, nil, reference); err == nil {
+	if p, err := makePlanWithRoute(ctx, d.Client, rt, goal, nil, d.Emit, "plan", "", reference); err == nil {
 		p.Request = &request
 		return p, nil
 	}
@@ -117,7 +138,7 @@ func MakePlanWithRequest(ctx context.Context, d *Deps, goal string, request skil
 // system prompt), with a single parse-error repair retry, charging the (nil-safe)
 // budget for each call. It returns an error (rather than the single-task fallback)
 // so callers can distinguish a real plan from a degradation — consensus needs that.
-func makePlanWithRoute(ctx context.Context, client llm.Doer, rt Route, goal string, bud *budget.Budget, requestText string) (*Plan, error) {
+func makePlanWithRoute(ctx context.Context, client llm.Doer, rt Route, goal string, bud *budget.Budget, em event.Emitter, phase, taskID, requestText string) (*Plan, error) {
 	ask := func(extra string) (*Plan, error) {
 		resp, err := client.Chat(ctx, []llm.Message{
 			{Role: "system", Content: rt.System},
@@ -127,7 +148,7 @@ func makePlanWithRoute(ctx context.Context, client llm.Doer, rt Route, goal stri
 		if err != nil {
 			return nil, err
 		}
-		chargeBudget(bud, rt.Model, resp.Usage)
+		chargeLLM(em, bud, phase, taskID, rt.Model, resp.Usage)
 		p, perr := parsePlan(resp.Message.Content, goal)
 		if p != nil {
 			p.PlannerModel = rt.Model // outcome-recording identity (plan bucket)
@@ -220,7 +241,7 @@ func MakePlanConsensusWithRequest(ctx context.Context, d *Deps, goal string, req
 		wg.Add(1)
 		go func(i int, rt Route) {
 			defer wg.Done()
-			if p, err := makePlanWithRoute(ctx, d.Client, rt, goal, bud, reference); err == nil {
+			if p, err := makePlanWithRoute(ctx, d.Client, rt, goal, bud, d.Emit, "plan", "", reference); err == nil {
 				plans[i] = p
 			}
 		}(i, rt)
@@ -582,7 +603,7 @@ func judgePlans(ctx context.Context, d *Deps, goal, reference string, cands []fa
 	if err != nil {
 		return nil
 	}
-	chargeBudget(bud, jm, resp.Usage)
+	chargeLLM(d.Emit, bud, "plan-judge", "", jm, resp.Usage)
 	return cands[parsePlanChoice(resp.Message.Content, len(cands))].plan
 }
 
