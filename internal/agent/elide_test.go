@@ -9,6 +9,10 @@ import (
 	"github.com/imhassla/open-agent/internal/llm"
 )
 
+// init lowers the context gate so the pre-existing tests keep exercising the
+// elision logic on their small transcripts.
+func init() { elideMinContext = 0 }
+
 // bigResult builds a tool result string of exactly n bytes.
 func bigResult(n int) string {
 	if n <= 0 {
@@ -222,6 +226,70 @@ func TestElideNeverTouchesNonToolMessages(t *testing.T) {
 		if got[i].Content != bigResult(9000) {
 			t.Fatalf("assistant message at %d was touched", i)
 		}
+	}
+}
+
+func TestElideGate(t *testing.T) {
+	old := elideMinContext
+	t.Cleanup(func() { elideMinContext = old })
+	elideMinContext = 100 * 1024
+
+	// ~60KB: below the gate, nothing is elided and the input slice is returned.
+	small, _ := buildTranscript(12, 5000)
+	got := elideOldToolResults(small)
+	if &got[0] != &small[0] {
+		t.Fatalf("below the gate the original slice must be returned unchanged")
+	}
+
+	// ~150KB: above the gate, the oldest tool result is elided.
+	big, toolIdx := buildTranscript(30, 5000)
+	gotBig := elideOldToolResults(big)
+	if !strings.HasPrefix(gotBig[toolIdx[0]].Content, stubPrefix) {
+		t.Fatalf("above the gate the oldest tool result should be elided, got %q", gotBig[toolIdx[0]].Content)
+	}
+}
+
+func TestElideConsecutiveRequestsSharePrefix(t *testing.T) {
+	old := elideMinContext
+	t.Cleanup(func() { elideMinContext = old })
+	elideMinContext = 100 * 1024
+
+	const maxA = 60
+	req := make([][]llm.Message, maxA+1)
+	stubs := make([]int, maxA+1)
+	for a := 1; a <= maxA; a++ {
+		msgs, _ := buildTranscript(a, 5000)
+		req[a] = elideOldToolResults(msgs)
+		for _, m := range req[a] {
+			if strings.HasPrefix(m.Content, stubPrefix) {
+				stubs[a]++
+			}
+		}
+	}
+
+	boundaries := 0
+	for a := 1; a < maxA; a++ {
+		if stubs[a+1] < stubs[a] {
+			t.Fatalf("stub count decreased from a=%d (%d) to a=%d (%d)", a, stubs[a], a+1, stubs[a+1])
+		}
+		if stubs[a] != stubs[a+1] {
+			boundaries++
+			continue
+		}
+		// Same stub count: the request must be a byte-stable prefix of the next.
+		if len(req[a]) > len(req[a+1]) {
+			t.Fatalf("a=%d: request longer than the next one", a)
+		}
+		if !reflect.DeepEqual(req[a], req[a+1][:len(req[a])]) {
+			t.Fatalf("a=%d: request is not a stable prefix of a=%d", a, a+1)
+		}
+	}
+
+	if boundaries < 1 {
+		t.Fatalf("expected at least one boundary event, got %d", boundaries)
+	}
+	if max := maxA/elideChunk + 2; boundaries > max {
+		t.Fatalf("expected at most %d boundary events, got %d", max, boundaries)
 	}
 }
 

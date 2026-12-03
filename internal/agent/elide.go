@@ -21,6 +21,23 @@ const (
 // stubPrefix marks a tool result that has already been replaced by a stub.
 const stubPrefix = "[earlier "
 
+// elideMinContext is the total number of bytes of message Content below which
+// nothing is elided. Elision invalidates the cached prompt prefix, so it only
+// pays for itself in long sessions; on short/medium transcripts the cache
+// break costs more than the bytes saved. Since transcripts only grow, once the
+// gate is crossed it stays open. It is a var (not a const) so tests can lower
+// it.
+var elideMinContext = 160 * 1024
+
+// contextBytes returns the total number of bytes of message Content in msgs.
+func contextBytes(msgs []llm.Message) int {
+	total := 0
+	for _, m := range msgs {
+		total += len(m.Content)
+	}
+	return total
+}
+
 // elideDisabled is the runtime kill-switch check (read per call so tests can
 // flip it with t.Setenv and long-lived daemons honor a restart-free env change
 // from a wrapper script).
@@ -39,6 +56,10 @@ func elideDisabled() bool {
 // request prefix stable enough for prompt caching.
 func elideOldToolResults(msgs []llm.Message) []llm.Message {
 	if elideDisabled() {
+		return msgs
+	}
+
+	if contextBytes(msgs) < elideMinContext {
 		return msgs
 	}
 
