@@ -120,12 +120,17 @@ func (s *checkpointStore) snapshot(label string) (string, error) {
 
 // restore rewrites the work tree to sha. It FIRST snapshots the current state
 // (so files created after the checkpoint become tracked and are cleanly removed
-// by the reset — and this doubles as a redo point), then resets hard.
+// by the reset — and this doubles as a redo point), then resets hard. A failed
+// snapshot aborts the restore: the reset would otherwise destroy uncommitted
+// work with no redo point to bring it back (--allow-empty means "nothing to
+// commit" is never an error here, so any failure is real).
 func (s *checkpointStore) restore(sha string) error {
 	if !s.enabled {
 		return fmt.Errorf("checkpoints disabled: %s", s.why)
 	}
-	_, _ = s.snapshot("pre-restore (redo point)")
+	if _, err := s.snapshot("pre-restore (redo point)"); err != nil {
+		return fmt.Errorf("could not save a redo point, refusing to restore (current work would be lost): %w", err)
+	}
 	if _, err := s.git("reset", "--hard", "--quiet", sha); err != nil {
 		return err
 	}

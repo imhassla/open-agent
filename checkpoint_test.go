@@ -218,3 +218,47 @@ func TestSessionRewindSingleAxisKeepsList(t *testing.T) {
 }
 
 func mkMsg(role, content string) llm.Message { return llm.Message{Role: role, Content: content} }
+
+// A restore whose redo-point snapshot fails must NOT reset: that would destroy
+// the current work with no way back.
+func TestRestoreRefusesWithoutRedoPoint(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	t.Setenv("HOME", t.TempDir())
+	work := t.TempDir()
+	t.Chdir(work)
+	os.WriteFile(filepath.Join(work, "a.txt"), []byte("v1\n"), 0o644)
+	s := newCheckpointStore()
+	if !s.enabled {
+		t.Skipf("checkpoints unavailable: %s", s.why)
+	}
+	sha, err := s.snapshot("turn 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(work, "a.txt"), []byte("unsaved work\n"), 0o644)
+	// Make the snapshot fail while a reset could still succeed: with the object
+	// store read-only, the new content can't be written, but resetting to an
+	// existing commit only reads objects.
+	objects := filepath.Join(s.gitDir, "objects")
+	setMode := func(mode os.FileMode) {
+		filepath.WalkDir(objects, func(p string, d os.DirEntry, err error) error {
+			if err == nil && d.IsDir() {
+				os.Chmod(p, mode)
+			}
+			return nil
+		})
+	}
+	setMode(0o555)
+	defer setMode(0o755)
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	if err := s.restore(sha); err == nil {
+		t.Fatal("restore succeeded although no redo point could be saved")
+	}
+	if b, _ := os.ReadFile(filepath.Join(work, "a.txt")); string(b) != "unsaved work\n" {
+		t.Errorf("work tree was reset without a redo point: a.txt = %q", b)
+	}
+}
