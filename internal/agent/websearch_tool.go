@@ -7,6 +7,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/imhassla/open-agent/internal/budget"
+	"github.com/imhassla/open-agent/internal/event"
 	"github.com/imhassla/open-agent/internal/llm"
 )
 
@@ -60,7 +62,11 @@ func (c *SearchCache) put(q, result string) {
 // relevant than scraping a public search page, and every source is returned so
 // the caller (and a reviewer) can verify the claims. Falls back silently to the
 // pre-registered DuckDuckGo tool if no client is available (client == nil).
-func RegisterWebSearch(r *Registry, client llm.Doer, cache *SearchCache) {
+//
+// bud (nil-safe) charges each real Sonar call to the run budget and em
+// (nil-safe) emits a Kind "llm" event for it, so worker-side search spend is
+// visible in cost events. A cache hit is free and emits nothing.
+func RegisterWebSearch(r *Registry, client llm.Doer, cache *SearchCache, bud *budget.Budget, em event.Emitter) {
 	if client == nil {
 		return
 	}
@@ -85,6 +91,7 @@ func RegisterWebSearch(r *Registry, client llm.Doer, cache *SearchCache) {
 			if err != nil {
 				return "ERROR: web_search failed: " + err.Error(), nil
 			}
+			chargeWebSearch(bud, em, resp.Usage)
 			var b strings.Builder
 			b.WriteString(strings.TrimSpace(resp.Message.Content))
 			if cites := resp.Citations(); len(cites) > 0 {
@@ -105,4 +112,34 @@ func RegisterWebSearch(r *Registry, client llm.Doer, cache *SearchCache) {
 			return out, nil
 		},
 	})
+}
+
+// chargeWebSearch records a successful Sonar call against the run budget and
+// emits the matching Kind "llm" event (both nil-safe). Cost prefers the
+// provider-reported figure and falls back to the price table.
+func chargeWebSearch(bud *budget.Budget, em event.Emitter, u llm.Usage) {
+	cost := u.Cost
+	if cost == 0 {
+		cost = llm.CostUSD(llm.WebSearchModel, u.PromptTokens, u.CompletionTokens)
+	}
+	if bud != nil {
+		bud.ChargeUsage(u.PromptTokens, u.CompletionTokens, u.TotalTokens, cost)
+	}
+	if em != nil {
+		total := u.TotalTokens
+		if total == 0 {
+			total = u.PromptTokens + u.CompletionTokens
+		}
+		em.Emit(event.Event{
+			Kind:             "llm",
+			Model:            llm.WebSearchModel,
+			Phase:            "web_search",
+			Tokens:           total,
+			PromptTokens:     u.PromptTokens,
+			CompletionTokens: u.CompletionTokens,
+			CachedTokens:     u.CachedTokens(),
+			Cost:             cost,
+			TS:               time.Now().Unix(),
+		})
+	}
 }

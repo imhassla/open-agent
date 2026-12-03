@@ -66,7 +66,7 @@ func RegistryFor(role Role, d *Deps, bud *budget.Budget) *agent.Registry {
 		// tool only when the question needs current/external facts, so trivial
 		// chat turns remain a single fast call.
 		reg := agent.AskTools()
-		agent.RegisterWebSearch(reg, d.Client, d.Search)
+		agent.RegisterWebSearch(reg, d.Client, d.Search, bud, d.Emit)
 		if d.Mem != nil {
 			agent.RegisterMemory(reg, d.Mem)
 			agent.RegisterSemanticRecall(reg, d.Client, d.Mem, llm.ModelEmbed)
@@ -82,7 +82,7 @@ func RegistryFor(role Role, d *Deps, bud *budget.Budget) *agent.Registry {
 	reg := agent.CoreTools()
 	// Upgrade web_search from the scraped-DDG default to grounded, cited
 	// OpenRouter (Sonar) search — far more relevant, and every source is returned.
-	agent.RegisterWebSearch(reg, d.Client, d.Search)
+	agent.RegisterWebSearch(reg, d.Client, d.Search, bud, d.Emit)
 	if role == RoleResearch {
 		// Read-only: research investigates and synthesizes, it must not mutate the
 		// tree. Remove EVERY mutating tool — go_replace_func and go_fmt (write=true)
@@ -100,7 +100,7 @@ func RegistryFor(role Role, d *Deps, bud *budget.Budget) *agent.Registry {
 		judgeModel := d.crossFamilyJudgeModel()
 		// Exclude the judge's own model from the generator pool so the judge never
 		// grades a candidate from its own model (the cross-family invariant).
-		agent.RegisterCoder(reg, d.Client, coderGenModels(d, judgeModel), judgeModel, bud)
+		agent.RegisterCoder(reg, d.Client, coderGenModels(d, judgeModel), judgeModel, bud, d.Emit)
 	}
 	return reg
 }

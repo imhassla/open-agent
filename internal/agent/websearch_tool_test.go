@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/imhassla/open-agent/internal/budget"
 	"github.com/imhassla/open-agent/internal/llm"
 )
 
@@ -30,7 +31,7 @@ func (f *fakeSearchDoer) Embed(context.Context, string, []string) ([][]float32, 
 func TestRegisterWebSearchGroundedAndCited(t *testing.T) {
 	reg := CoreTools()
 	f := &fakeSearchDoer{}
-	RegisterWebSearch(reg, f, nil)
+	RegisterWebSearch(reg, f, nil, nil, nil)
 	tool, ok := reg.Get("web_search")
 	if !ok {
 		t.Fatal("web_search must be registered")
@@ -50,7 +51,7 @@ func TestRegisterWebSearchGroundedAndCited(t *testing.T) {
 	}
 	// nil client → no replacement (keeps the default DDG tool, no panic).
 	reg2 := CoreTools()
-	RegisterWebSearch(reg2, nil, nil)
+	RegisterWebSearch(reg2, nil, nil, nil, nil)
 	if _, ok := reg2.Get("web_search"); !ok {
 		t.Error("nil client must leave the default web_search in place")
 	}
@@ -62,7 +63,7 @@ func TestWebSearchCacheDedupsQueries(t *testing.T) {
 	reg := CoreTools()
 	counting := &countingSearchDoer{}
 	cache := NewSearchCache(time.Minute)
-	RegisterWebSearch(reg, counting, cache)
+	RegisterWebSearch(reg, counting, cache, nil, nil)
 	tool, _ := reg.Get("web_search")
 	for i := 0; i < 3; i++ {
 		if _, err := tool.Handler(context.Background(), map[string]any{"query": "  When was Go 1.24 released? "}); err != nil {
@@ -90,4 +91,74 @@ func (c *countingSearchDoer) ChatStream(ctx context.Context, m []llm.Message, o 
 }
 func (c *countingSearchDoer) Embed(context.Context, string, []string) ([][]float32, error) {
 	return nil, nil
+}
+
+// usageSearchDoer returns a canned response with a token split and cost.
+type usageSearchDoer struct {
+	calls int
+	usage llm.Usage
+}
+
+func (u *usageSearchDoer) Chat(context.Context, []llm.Message, llm.ChatOptions) (*llm.Response, error) {
+	u.calls++
+	return &llm.Response{
+		Message: llm.Message{Role: "assistant", Content: "answer"},
+		Usage:   u.usage,
+	}, nil
+}
+func (u *usageSearchDoer) ChatStream(ctx context.Context, m []llm.Message, o llm.ChatOptions, _ llm.StreamHandler) (*llm.Response, error) {
+	return u.Chat(ctx, m, o)
+}
+func (u *usageSearchDoer) Embed(context.Context, string, []string) ([][]float32, error) {
+	return nil, nil
+}
+
+// A real Sonar call charges the run budget and emits exactly one llm/web_search
+// event; a second identical query is a cache hit and adds nothing.
+func TestWebSearchChargesAndEmitsOnce(t *testing.T) {
+	const cost = 0.004
+	em := &recEmitter{}
+	bud := budget.New(0, 0, 0, 0)
+	doer := &usageSearchDoer{usage: llm.Usage{PromptTokens: 40, CompletionTokens: 10, TotalTokens: 50, Cost: cost}}
+	reg := CoreTools()
+	RegisterWebSearch(reg, doer, NewSearchCache(time.Minute), bud, em)
+	tool, _ := reg.Get("web_search")
+
+	if _, err := tool.Handler(context.Background(), map[string]any{"query": "when was Go 1.24 released"}); err != nil {
+		t.Fatal(err)
+	}
+	evs := em.byKindPhase("llm", "web_search")
+	if len(evs) != 1 {
+		t.Fatalf("llm/web_search events = %d, want 1", len(evs))
+	}
+	e := evs[0]
+	if e.Model != llm.WebSearchModel {
+		t.Errorf("event model = %q, want %q", e.Model, llm.WebSearchModel)
+	}
+	if e.PromptTokens != 40 || e.CompletionTokens != 10 || e.Tokens != 50 {
+		t.Errorf("event tokens = %d (%d/%d), want 50 (40/10)", e.Tokens, e.PromptTokens, e.CompletionTokens)
+	}
+	if e.Cost != cost {
+		t.Errorf("event cost = %v, want %v", e.Cost, cost)
+	}
+	if bud.CostUSD() != cost {
+		t.Errorf("budget cost = %v, want %v", bud.CostUSD(), cost)
+	}
+	if bud.PromptTokens() != 40 || bud.CompletionTokens() != 10 {
+		t.Errorf("budget split = %d/%d, want 40/10", bud.PromptTokens(), bud.CompletionTokens())
+	}
+
+	// Identical query → cache hit: no extra charge, no extra event.
+	if _, err := tool.Handler(context.Background(), map[string]any{"query": "when was Go 1.24 released"}); err != nil {
+		t.Fatal(err)
+	}
+	if doer.calls != 1 {
+		t.Errorf("cache hit must not call the model: calls=%d, want 1", doer.calls)
+	}
+	if got := len(em.byKindPhase("llm", "web_search")); got != 1 {
+		t.Errorf("cache hit must not emit: events=%d, want 1", got)
+	}
+	if bud.CostUSD() != cost {
+		t.Errorf("cache hit must not charge: cost=%v, want %v", bud.CostUSD(), cost)
+	}
 }

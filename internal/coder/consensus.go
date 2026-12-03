@@ -17,21 +17,25 @@ import (
 	"github.com/imhassla/open-agent/internal/llm"
 )
 
+// Observer is notified of each consensus sub-call's phase, model and usage so
+// the caller can surface (and cost) worker-side auxiliary model calls. It must
+// be safe for concurrent use: generator calls report from parallel goroutines.
+type Observer func(phase, model string, u llm.Usage)
+
 // charge records a consensus sub-call's spend against the shared run budget
 // (nil-safe), so code_consensus no longer makes n+1 model calls off the ledger.
-func charge(bud *budget.Budget, model string, u llm.Usage) {
-	if bud == nil {
-		return
-	}
+// It also reports the call through obs (nil-safe) with the given phase.
+func charge(bud *budget.Budget, obs Observer, phase, model string, u llm.Usage) {
 	cost := u.Cost
 	if cost == 0 {
 		cost = llm.CostUSD(model, u.PromptTokens, u.CompletionTokens)
 	}
-	tokens := u.TotalTokens
-	if tokens == 0 {
-		tokens = u.PromptTokens + u.CompletionTokens
+	if bud != nil {
+		bud.ChargeUsage(u.PromptTokens, u.CompletionTokens, u.TotalTokens, cost)
 	}
-	bud.Charge(tokens, cost)
+	if obs != nil {
+		obs(phase, model, u)
+	}
 }
 
 type variant struct {
@@ -54,7 +58,8 @@ var variants = []variant{
 // passing several families' coder slugs makes the consensus genuinely multi-family
 // (diverse models) rather than one model with temperature jitter. Falls back to
 // the first valid candidate. judgeModel == "" reuses the first generator.
-func SelfConsistency(ctx context.Context, c llm.Doer, genModels []string, judgeModel, prompt string, n int, bud *budget.Budget) (string, error) {
+// obs (nil-safe) is notified of every generator and judge call.
+func SelfConsistency(ctx context.Context, c llm.Doer, genModels []string, judgeModel, prompt string, n int, bud *budget.Budget, obs Observer) (string, error) {
 	if len(genModels) == 0 {
 		return "", fmt.Errorf("no generator models supplied")
 	}
@@ -88,7 +93,7 @@ func SelfConsistency(ctx context.Context, c llm.Doer, genModels []string, judgeM
 				errs[i] = err
 				return
 			}
-			charge(bud, model, resp.Usage)
+			charge(bud, obs, "consensus-gen", model, resp.Usage)
 			cands[i] = extractCode(resp.Message.Content)
 		}(i)
 	}
@@ -133,7 +138,7 @@ func SelfConsistency(ctx context.Context, c llm.Doer, genModels []string, judgeM
 		return ranked[0], nil
 	}
 
-	if best, err := judge(ctx, c, judgeModel, prompt, ranked, bud); err == nil {
+	if best, err := judge(ctx, c, judgeModel, prompt, ranked, bud, obs); err == nil {
 		return best, nil
 	}
 	return ranked[0], nil
@@ -200,7 +205,7 @@ func looksGo(s string) bool {
 	return strings.Contains(s, "func ") || strings.Contains(s, "func(") || strings.Contains(s, "package ")
 }
 
-func judge(ctx context.Context, c llm.Doer, judgeModel, prompt string, cands []string, bud *budget.Budget) (string, error) {
+func judge(ctx context.Context, c llm.Doer, judgeModel, prompt string, cands []string, bud *budget.Budget, obs Observer) (string, error) {
 	var b strings.Builder
 	for i, cand := range cands {
 		fmt.Fprintf(&b, "=== Candidate %d ===\n%s\n\n", i+1, cand)
@@ -217,7 +222,7 @@ func judge(ctx context.Context, c llm.Doer, judgeModel, prompt string, cands []s
 	if err != nil {
 		return "", err
 	}
-	charge(bud, judgeModel, resp.Usage)
+	charge(bud, obs, "consensus-judge", judgeModel, resp.Usage)
 	return cands[parseChoice(resp.Message.Content, len(cands))], nil
 }
 
