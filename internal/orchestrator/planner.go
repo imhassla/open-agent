@@ -70,7 +70,7 @@ Rules:
 - For every "code" task, set "acceptance" to a concrete shell command that verifies success (build/test);
   it is run after the task and the task is only accepted if it exits 0. GROUND IT IN THE PROJECT CONTEXT below:
   use the project's whole-suite test command (or a narrower command of the SAME toolchain); never use another
-  ecosystem's toolchain (no go build/test without a go.mod, no pytest when it is not installed). For Go, ALWAYS
+  ecosystem's toolchain (no go build/test without a go.mod; pytest only as PROJECT CONTEXT says). For Go, ALWAYS
   target the whole module (go build ./... && go test ./...) — never guess a specific package directory.
   "acceptance" is a SHELL COMMAND or the empty string — never prose such as "N/A" or "manual verification".
 - Give each task a clear "output_format" and "boundaries" so the worker is not under-specified. Boundaries must

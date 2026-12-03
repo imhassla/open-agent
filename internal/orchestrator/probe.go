@@ -300,7 +300,7 @@ func (p ProjectProfile) PromptBlock() string {
 		if p.PytestAvailable {
 			b.WriteString("- pytest is installed — invoke it as `python3 -m pytest` (a bare `pytest` may not be on PATH).\n")
 		} else {
-			b.WriteString("- pytest is NOT installed (and nothing gets installed): never use pytest in an acceptance; keep tests as plain `def test_*` functions with bare asserts (no fixtures) and verify them with the stdlib runner given below, or run a test file directly with python3.\n")
+			b.WriteString("- pytest is NOT installed (and nothing gets installed): keep tests as plain `def test_*` functions with bare asserts (no fixtures, no `import pytest`). Write such a suite's acceptance as exactly `python3 -m pytest -q`: here it is executed by a built-in stdlib runner of every test_ function. Never write your own test runner one-liner.\n")
 		}
 	}
 	if len(p.Tools) > 0 {
@@ -309,7 +309,9 @@ func (p ProjectProfile) PromptBlock() string {
 	if p.TestCommand != "" {
 		cmd := p.TestCommand
 		if strings.Contains(cmd, pyFuncRunner) {
-			cmd = strings.Replace(cmd, pyFuncRunner, "<stdlib test-function runner>", 1)
+			// The planner writes the portable spelling; groundPlan maps it to
+			// the runner (the 700-byte body is noise in a prompt).
+			cmd = strings.Replace(cmd, pyFuncRunner, "python3 -m pytest -q", 1)
 		}
 		b.WriteString("- the project's whole-suite test command: " + cmd + "\n")
 		b.WriteString("  Use exactly this (or a narrower command of the SAME toolchain) as a code task's acceptance.\n")

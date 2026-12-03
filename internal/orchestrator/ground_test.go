@@ -68,7 +68,7 @@ func TestProbeProjectPython(t *testing.T) {
 	if p.TestCommand != pyFuncRunner {
 		t.Fatalf("without pytest the stdlib runner is the suite command, got %q", p.TestCommand)
 	}
-	if !strings.Contains(block, "pytest is NOT installed") || strings.Contains(block, "import glob") {
+	if !strings.Contains(block, "pytest is NOT installed") || strings.Contains(block, "import glob") || !strings.Contains(block, "command: python3 -m pytest -q") {
 		t.Fatalf("prompt block must state pytest is missing and elide the runner body:\n%s", block)
 	}
 }
