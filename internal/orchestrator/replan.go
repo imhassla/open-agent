@@ -68,7 +68,7 @@ func replanningGoal(t Task, failure string) string {
 func runTaskWithReplan(ctx context.Context, d *Deps, t Task, inputs map[string]Artifact, bud *budget.Budget, run Runner, cfg RunConfig, retries int, sem chan struct{}, depth int) (Artifact, error) {
 	art, err := runWithVerify(ctx, d, t, inputs, bud, run, cfg.Verifier, retries)
 	t = taskWithSkillSources(t, art.WorkflowContext)
-	if err == nil || cfg.Replanner == nil || depth >= maxReplanDepth {
+	if err == nil || ctx.Err() != nil || cfg.Replanner == nil || depth >= maxReplanDepth {
 		return art, err
 	}
 	if over, _ := bud.Exhausted(); over {

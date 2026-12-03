@@ -618,3 +618,27 @@ func TestAcceptanceBrokenFallsBackToCritic(t *testing.T) {
 		t.Errorf("runs=%d critic=%d, want 1 and 1 (no retry)", runs, critic)
 	}
 }
+
+// Ctrl-C mid-task: the canceled worker's partial is not a verification failure
+// — no verify, no retry/escalation, an "interrupted" error.
+func TestRunWithVerifyInterruptedDoesNotRetry(t *testing.T) {
+	var calls, verifies int32
+	ctx, cancel := context.WithCancel(context.Background())
+	v := verifierFunc(func(context.Context, Task, Artifact) Verdict {
+		atomic.AddInt32(&verifies, 1)
+		return Verdict{Pass: false, Feedback: "no file change applied"}
+	})
+	runner := func(_ context.Context, _ *Deps, tk Task, _ map[string]Artifact, _ *budget.Budget) (Artifact, error) {
+		atomic.AddInt32(&calls, 1)
+		cancel() // the user presses Ctrl-C while the worker runs
+		return Artifact{TaskID: tk.ID, Content: "(interrupted before a final answer)"}, nil
+	}
+	d := testDeps(t, &fakeDoer{})
+	_, err := runWithVerify(ctx, d, Task{ID: "t", Goal: "do it"}, nil, budget.New(0, 0, 0, 0), runner, v, 2)
+	if err == nil || !strings.Contains(err.Error(), "interrupted") {
+		t.Fatalf("want an interrupted error, got %v", err)
+	}
+	if calls != 1 || verifies != 0 {
+		t.Fatalf("want 1 run and no verification, got runs=%d verifies=%d", calls, verifies)
+	}
+}

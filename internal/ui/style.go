@@ -37,13 +37,13 @@ var ansiRe = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x
 
 // clean makes tool-produced text safe and single-width-friendly for a cell:
 // ANSI/OSC sequences and control characters are dropped (a tool's output must
-// not be able to move the cursor or retitle the terminal), tabs become spaces.
+// not be able to move the cursor or retitle the terminal), a tab becomes four
+// spaces (one space flattened the indentation of Go/Makefile output).
 func clean(s string) string {
 	s = ansiRe.ReplaceAllString(s, "")
+	s = strings.ReplaceAll(s, "\t", "    ")
 	return strings.Map(func(r rune) rune {
 		switch {
-		case r == '\t':
-			return ' '
 		case r == '\n':
 			return r
 		case r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0):

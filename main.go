@@ -443,6 +443,19 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 		_, totalCost := oneShotTotals(ag, bud)
 		runErr = fmt.Errorf("run produced an empty answer (%d steps, ~$%.4f spent)", stepsOf(res), totalCost)
 	}
+	// A run stopped from outside (Ctrl-C, the run's deadline) did not do its
+	// job: the envelope must say ok=false / exit 1, or a caller following the
+	// "exit 0 = done" contract takes the salvaged partial for a result. Budget
+	// stops stay ok (documented partial-with-stop_reason). Wrapping
+	// context.Canceled keeps user aborts out of the router's ratings below.
+	if runErr == nil && res != nil && res.Stopped {
+		switch res.StopReason {
+		case "interrupted":
+			runErr = fmt.Errorf("interrupted before it finished: %w", context.Canceled)
+		case "timeout":
+			runErr = fmt.Errorf("timed out before it finished: %w", context.DeadlineExceeded)
+		}
+	}
 	// Only attempted model steps train the router. Invalid skill requests fail
 	// before execution; neither they nor user aborts establish model inadequacy.
 	if ag.StepsTaken > 0 && !errors.Is(runErr, context.Canceled) {
@@ -882,7 +895,6 @@ Commands:
             verification); optional focus path, e.g. self-review internal/rating
   sandbox   Run the agent as ROOT in a hardened throwaway container (isolated
             multi-environment sessions); see: open-agent sandbox
-  dashboard Serve a local web dashboard over ~/.open-agent (runs, telemetry, ratings)
   version   Print build version (module version + VCS revision)
   (no command) → interactive code session
 

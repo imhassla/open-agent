@@ -45,11 +45,27 @@ func saveSession(s *session) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
+	ignoreSessionFiles(filepath.Dir(path))
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+// ignoreSessionFiles keeps the session transcript out of git: an untracked
+// .open-agent/session.json made every clean repo look dirty after a session,
+// so best-of-N refused to run ("requires a CLEAN git tree") and the "no file
+// change" gate saw a change that wasn't the worker's. Only the session files
+// are ignored — .open-agent/guardrails is project config meant to be committed.
+// The file ignores itself, or it would be the new untracked change. An
+// existing .gitignore is left alone.
+func ignoreSessionFiles(dir string) {
+	p := filepath.Join(dir, ".gitignore")
+	if _, err := os.Stat(p); err == nil {
+		return
+	}
+	_ = os.WriteFile(p, []byte("# open-agent session state (local, per checkout)\nsession.json\nsession.json.tmp\n.gitignore\n"), 0o644)
 }
 
 // loadSession restores a previously saved transcript ("" path = default). A

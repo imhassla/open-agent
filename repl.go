@@ -670,7 +670,7 @@ func (s *session) rewind(arg string) {
 		// Restore the exact transcript snapshot — compaction-proof (a stored
 		// length would be wrong after foldHistory trims the oldest pairs).
 		s.history = cloneHistory(cp.history)
-		s.tokens, s.cost = cp.tokens, cp.cost
+		// Spend is NOT rewound: the tokens were paid for whatever is undone.
 	}
 	// A carried transcript describes files and dialog that were just rewound.
 	s.dropCarry()
@@ -768,7 +768,9 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 	}
 	s.lastModel = w.Model
 	prompt := line
-	if len(s.carry) > 0 && s.carryRole == role {
+	prevCarry, prevRole, prevReason := s.carry, s.carryRole, s.carryReason
+	continuing := len(s.carry) > 0 && s.carryRole == role
+	if continuing {
 		w.LoadHistory(s.carry)
 		prompt = agent.ContinuationNoteFor(s.carryReason) + line
 		s.render.Printf("%s", s.dim("(keeping the previous turn's full context)"))
@@ -790,6 +792,12 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 			} else {
 				s.carryReason = res.StopReason
 			}
+		} else if continuing {
+			// Stopped again before a tool ran (Ctrl-C while the model was
+			// still thinking): nothing new to carry, but the context being
+			// continued is still the right one — dropping it here made the
+			// next "continue" start over from the folded dialog.
+			s.carry, s.carryRole, s.carryReason = prevCarry, prevRole, prevReason
 		}
 	}
 	if rerr != nil {
@@ -824,8 +832,11 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 		// The folded note is history every later turn reads: a standing "continue
 		// from here" kept pulling the model back into work the user had
 		// interrupted or moved on from. It states what happened, nothing more.
-		if reason == "interrupted" {
+		if reason == "interrupted" && len(s.carry) > 0 {
 			s.render.Printf("%s", s.dim("(turn interrupted — your next message keeps its context; say \"continue\" to resume it)"))
+			answer += "\n\n(note: the user interrupted this turn before it finished)"
+		} else if reason == "interrupted" {
+			s.render.Printf("%s", s.dim("(turn interrupted)"))
 			answer += "\n\n(note: the user interrupted this turn before it finished)"
 		} else {
 			s.render.Printf("%s", s.dim(fmt.Sprintf("(turn stopped: %s — partial; type a follow-up (e.g. \"continue\") to resume with its full context)", reason)))
@@ -862,6 +873,16 @@ func (s *session) orchestrate(ctx context.Context, line string) {
 	// status line under them.
 	s.render.Pause()
 	plan, bb, runID, dir, bud, err := buildOrResumePlanRequest(ctx, s.deps, request, s.opts)
+	if err == nil && ctx.Err() != nil {
+		// Ctrl-C during planning: the planner fell back to a one-task plan,
+		// which must not be offered for approval (or run) as if it were real.
+		s.render.Resume()
+		s.render.Printf("%s", s.dim("(planning interrupted)"))
+		s.tokens += int(bud.Tokens())
+		s.cost += bud.CostUSD()
+		s.foldHistory(line, "(note: the user interrupted planning before any task ran)")
+		return
+	}
 	if err != nil {
 		reminder, reminderErr := agent.RememberSkillInstruction(request.WorkflowContext, line)
 		err = errors.Join(err, reminderErr)
@@ -903,6 +924,9 @@ func (s *session) orchestrate(ctx context.Context, line string) {
 	s.render.StatusOn()
 	var folded string
 	switch {
+	case runErr != nil && ctx.Err() != nil:
+		folded = fmt.Sprintf("(note: the user interrupted this planned run (%s) before it finished; its completed tasks' changes are on disk)", runID)
+		s.render.Printf("%s", s.dim(fmt.Sprintf("(run interrupted — resume it with: open-agent do --resume %s)", runID)))
 	case runErr != nil:
 		// A failed orchestration must be distinguishable from a quiet success in
 		// both the console and the folded transcript the next turns build on.
@@ -949,6 +973,11 @@ func (s *session) editApprover(ctx context.Context, role orchestrator.Role) orch
 	}
 	autoAll := false
 	return func(path, diff string) bool {
+		if ctx.Err() != nil {
+			// The turn is being stopped: a second edit queued in the same step
+			// must not print its diff and a prompt that is already answered.
+			return false
+		}
 		s.render.Pause()
 		defer s.render.Resume()
 		fmt.Fprint(os.Stderr, colorizeDiff(diff, s.color)) // always show the diff (transparency)

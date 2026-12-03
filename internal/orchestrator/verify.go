@@ -336,6 +336,13 @@ func runWithVerify(ctx context.Context, d *Deps, t Task, inputs map[string]Artif
 	}
 	art, err := run(ctx, d, t, inputs, bud)
 	t = taskWithSkillSources(t, art.WorkflowContext)
+	if ctx.Err() != nil {
+		// Ctrl-C / run deadline: the worker returned a partial because it was
+		// stopped, not because it failed. Verifying it would read "no change
+		// applied" as a model failure — retry, escalate, replan — and teach the
+		// router that a healthy model is inadequate.
+		return art, interrupted(ctx)
+	}
 	if err != nil {
 		recordWorkerError(d, t, art, err)
 		return art, err
@@ -386,6 +393,9 @@ func runWithVerify(ctx context.Context, d *Deps, t Task, inputs map[string]Artif
 			"\n\nBuild on your previous changes (they are still on disk) — fix the specific failure above so verification passes; do not start over."
 		art, err = run(ctx, d, retryTask, inputs, bud)
 		t = taskWithSkillSources(t, art.WorkflowContext)
+		if ctx.Err() != nil {
+			return art, interrupted(ctx)
+		}
 		if err != nil {
 			recordWorkerError(d, t, art, err)
 			return art, err
@@ -410,6 +420,12 @@ func runWithVerify(ctx context.Context, d *Deps, t Task, inputs map[string]Artif
 		return art, nil
 	}
 	return art, fmt.Errorf("failed verification after %d retr(ies): %s", retries, truncate(verdict.Feedback, 300))
+}
+
+// interrupted is the error of a task stopped by its context (Ctrl-C or the
+// run deadline) — distinct from a failure, so nothing retries or replans it.
+func interrupted(ctx context.Context) error {
+	return fmt.Errorf("interrupted: %w", ctx.Err())
 }
 
 // mentionsMCPServer reports whether the goal names one of the wired MCP servers

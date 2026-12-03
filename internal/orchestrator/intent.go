@@ -97,7 +97,14 @@ func ClassifyIntent(ctx context.Context, d *Deps, msg string, history []llm.Mess
 	resp, err := d.Client.Chat(ctx, []llm.Message{
 		{Role: "system", Content: sys},
 		{Role: "user", Content: truncate(msg, 1000)},
-	}, llm.ChatOptions{Model: model, MaxTokens: 16, JSONObject: false})
+	}, llm.ChatOptions{Model: model, JSONObject: false,
+		// A reasoning model (the lean family's cheap tier, deepseek) spends a
+		// 16-token cap entirely on thinking and returns no label — so this
+		// fallback was paid for on every ambiguous message and never decided
+		// anything (code requests fell to the heuristic's "ask" lean, and ran
+		// without file tools). Low effort + room for a short thought: ~60
+		// completion tokens in practice.
+		MaxTokens: 512, ReasoningEffort: "low"})
 	if err != nil {
 		return lean, llm.Usage{}
 	}
