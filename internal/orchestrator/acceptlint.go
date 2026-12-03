@@ -214,9 +214,25 @@ func vacuousTail(acc string) bool {
 		}
 	}
 
-	// Rule 2: the last statement is a vacuous command ("cmd; true").
-	stmts := splitShellTop(tail, func(_ int, c byte) bool {
-		return c == ';' || c == '\n' || c == '&'
+	// Rule 2: the last statement is a vacuous command ("cmd; true", "cmd & true").
+	// Only a lone '&' (background) separates statements: "&&" keeps the left
+	// side's status ("go test ./... && true" fails when the tests fail), and
+	// '&' inside a redirection ("2>&1", "&>out") is not a separator.
+	stmts := splitShellTop(tail, func(i int, c byte) bool {
+		if c == ';' || c == '\n' {
+			return true
+		}
+		if c != '&' {
+			return false
+		}
+		prev, next := byte(0), byte(0)
+		if i > 0 {
+			prev = tail[i-1]
+		}
+		if i+1 < len(tail) {
+			next = tail[i+1]
+		}
+		return prev != '&' && next != '&' && prev != '>' && prev != '<' && next != '>'
 	})
 	lastStmt := ""
 	for i := len(stmts) - 1; i >= 0; i-- {

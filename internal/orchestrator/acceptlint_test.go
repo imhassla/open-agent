@@ -211,6 +211,11 @@ func TestLintAcceptance(t *testing.T) {
 			wantSub: "acceptance always passes",
 		},
 		{
+			name:    "background then true",
+			in:      "make check & true",
+			wantSub: "acceptance always passes",
+		},
+		{
 			name:    "pipeline to true",
 			in:      "make check | true",
 			wantSub: "acceptance always passes",
@@ -285,6 +290,9 @@ func TestLintAcceptance(t *testing.T) {
 		{name: "commented out or true", in: "test -f x # || true"},
 		{name: "cat truefile", in: "cat truefile"},
 		{name: "bracket or exit one", in: "[ -f a ] || exit 1"},
+		{name: "and true", in: "go test ./... && true"},
+		{name: "and colon", in: "make check && :"},
+		{name: "redirect all then and true", in: "go vet ./... &>/dev/null && true"},
 	}
 
 	for _, tc := range passCases {
