@@ -117,10 +117,7 @@ func embedCharged(ctx context.Context, client llm.Doer, model string, input []st
 		return nil, err
 	}
 	prompt := u.PromptTokens
-	total := u.TotalTokens
-	if total == 0 {
-		total = prompt
-	}
+	total := u.EffectiveTotal()
 	cost := u.Cost
 	if cost == 0 {
 		cost = llm.CostUSD(model, prompt, 0)

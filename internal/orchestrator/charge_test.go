@@ -300,3 +300,30 @@ func TestJudgePlansEmitsEvent(t *testing.T) {
 		t.Errorf("budget CostUSD = %v, want 0.0006", got)
 	}
 }
+
+// TestChargeLLMNonPositiveTotalFallsBack: a provider-reported non-positive total
+// (e.g. a negative sentinel) must fall back to prompt+completion in the emitted
+// event, exactly like Budget.ChargeUsage does, so the event and budget ledgers
+// agree and phase summaries never subtract tokens.
+func TestChargeLLMNonPositiveTotalFallsBack(t *testing.T) {
+	for _, total := range []int{0, -1, -120} {
+		em := &collectEmitter{}
+		bud := budget.New(0, 0, 0, 0)
+		u := llm.Usage{PromptTokens: 100, CompletionTokens: 20, TotalTokens: total, Cost: 0.002}
+		chargeLLM(em, bud, "plan", "t1", "test/planner", u)
+
+		evs := em.byKind("llm")
+		if len(evs) != 1 {
+			t.Fatalf("total %d: want 1 llm event, got %d", total, len(evs))
+		}
+		if got := evs[0].Tokens; got != 120 {
+			t.Errorf("total %d: event Tokens = %d, want 120 (prompt+completion fallback)", total, got)
+		}
+		if got := bud.Tokens(); got != 120 {
+			t.Errorf("total %d: budget Tokens = %d, want 120", total, got)
+		}
+		if got := evs[0].Tokens; int64(got) != bud.Tokens() {
+			t.Errorf("total %d: event Tokens %d disagrees with budget Tokens %d", total, got, bud.Tokens())
+		}
+	}
+}

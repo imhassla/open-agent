@@ -305,7 +305,7 @@ func (s *session) summarize(msgs []llm.Message) (summary string, tokens int, cos
 	if c == 0 {
 		c = llm.CostUSD(model, resp.Usage.PromptTokens, resp.Usage.CompletionTokens)
 	}
-	return strings.TrimSpace(resp.Message.Content), resp.Usage.TotalTokens, c, nil
+	return strings.TrimSpace(resp.Message.Content), resp.Usage.EffectiveTotal(), c, nil
 }
 
 // snapshotBaseline records the pre-session working-tree state as checkpoint 0,
@@ -427,7 +427,7 @@ func (s *session) turn(line string) {
 		return
 	}
 	intent, usage := orchestrator.ClassifyIntent(ctx, s.deps, line, s.history)
-	s.tokens += usage.TotalTokens
+	s.tokens += usage.EffectiveTotal()
 	s.cost += usage.Cost
 	switch intent {
 	case orchestrator.IntentOrchestrate:

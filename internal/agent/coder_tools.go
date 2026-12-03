@@ -45,10 +45,7 @@ func coderObserver(em event.Emitter, taskID string) coder.Observer {
 		if cost == 0 {
 			cost = llm.CostUSD(model, u.PromptTokens, u.CompletionTokens)
 		}
-		total := u.TotalTokens
-		if total == 0 {
-			total = u.PromptTokens + u.CompletionTokens
-		}
+		total := u.EffectiveTotal()
 		em.Emit(event.Event{
 			Kind:             "llm",
 			TaskID:           taskID,

@@ -363,3 +363,26 @@ func TestBadProviderIgnoredOnRetry(t *testing.T) {
 		t.Fatalf("expired provider must not be ignored: %v", bodies[3]["provider"])
 	}
 }
+
+// EffectiveTotal is the single source of truth for the token count recorded by
+// every accounting path: a positive provider total wins, otherwise (0 or a
+// negative sentinel) it falls back to prompt+completion — the same rule
+// budget.ChargeUsage applies to its ledger.
+func TestUsageEffectiveTotal(t *testing.T) {
+	cases := []struct {
+		name string
+		u    Usage
+		want int
+	}{
+		{"positive total wins", Usage{PromptTokens: 100, CompletionTokens: 20, TotalTokens: 120}, 120},
+		{"zero total falls back", Usage{PromptTokens: 100, CompletionTokens: 20, TotalTokens: 0}, 120},
+		{"negative total falls back", Usage{PromptTokens: 100, CompletionTokens: 20, TotalTokens: -1}, 120},
+		{"large negative total falls back", Usage{PromptTokens: 7, CompletionTokens: 3, TotalTokens: -120}, 10},
+		{"all zero", Usage{}, 0},
+	}
+	for _, c := range cases {
+		if got := c.u.EffectiveTotal(); got != c.want {
+			t.Errorf("%s: EffectiveTotal() = %d, want %d", c.name, got, c.want)
+		}
+	}
+}

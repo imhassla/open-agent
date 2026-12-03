@@ -79,3 +79,37 @@ func TestSemanticRecallChargesEmbedding(t *testing.T) {
 		t.Errorf("budget cost = %v, want 0.002", got)
 	}
 }
+
+// An embedding response with a non-positive total must be recorded as the
+// prompt count in the emitted event, matching the budget ledger.
+func TestSemanticRecallNonPositiveTotalFallsBack(t *testing.T) {
+	mem, err := memory.Open(filepath.Join(t.TempDir(), "memory.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.Store("k1", "value one", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.SetEmbedding("k1", []float32{1, 0}); err != nil {
+		t.Fatal(err)
+	}
+	em := &recEmitter{}
+	bud := budget.New(0, 0, 0, 0)
+	client := &fakeEmbedUsageDoer{usage: llm.Usage{PromptTokens: 100, TotalTokens: -100, Cost: 0.002}}
+	reg := CoreTools()
+	RegisterSemanticRecall(reg, client, mem, llm.ModelEmbed, bud, em, "t1")
+	tool, _ := reg.Get("semantic_recall")
+	if _, err := tool.Handler(context.Background(), map[string]any{"query": "value"}); err != nil {
+		t.Fatal(err)
+	}
+	evs := em.byKindPhase("llm", "embed")
+	if len(evs) != 1 {
+		t.Fatalf("llm/embed events = %d, want 1", len(evs))
+	}
+	if got := evs[0].Tokens; got != 100 {
+		t.Errorf("event tokens = %d, want 100 (prompt fallback)", got)
+	}
+	if got := bud.Tokens(); got != 100 {
+		t.Errorf("budget tokens = %d, want 100", got)
+	}
+}

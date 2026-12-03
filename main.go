@@ -722,10 +722,16 @@ func oneShotTotals(ag *agent.Agent, bud *budget.Budget) (tokens int, cost float6
 		}
 		return 0, 0
 	}
-	if bud != nil && bud.CostUSD() >= ag.TotalCost {
-		return int(bud.Tokens()), bud.CostUSD()
+	tokens, cost = ag.TotalTokens, ag.TotalCost
+	if bud != nil {
+		// Each figure independently: the budget ledger keeps USD in micro-dollars
+		// (truncated), so its cost can sit a hair BELOW the worker's float sum
+		// even when it also holds auxiliary spend — picking both from one side
+		// would then drop web_search/consensus tokens from the envelope.
+		tokens = max(tokens, int(bud.Tokens()))
+		cost = max(cost, bud.CostUSD())
 	}
-	return ag.TotalTokens, ag.TotalCost
+	return tokens, cost
 }
 
 func stepsOf(r *agent.Result) int {

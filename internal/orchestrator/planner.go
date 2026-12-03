@@ -30,10 +30,7 @@ func chargeLLM(em event.Emitter, bud *budget.Budget, phase, taskID, model string
 		bud.ChargeUsage(u.PromptTokens, u.CompletionTokens, u.TotalTokens, cost)
 	}
 	if em != nil {
-		total := u.TotalTokens
-		if total == 0 {
-			total = u.PromptTokens + u.CompletionTokens
-		}
+		total := u.EffectiveTotal()
 		em.Emit(event.Event{
 			Kind:             "llm",
 			TaskID:           taskID,

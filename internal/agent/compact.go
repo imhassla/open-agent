@@ -95,13 +95,14 @@ func (a *Agent) compact(ctx context.Context, bud *budget.Budget) error {
 	if cost == 0 {
 		cost = llm.CostUSD(a.compactModel(), resp.Usage.PromptTokens, resp.Usage.CompletionTokens)
 	}
+	total := resp.Usage.EffectiveTotal()
 	a.TotalCost += cost
-	a.TotalTokens += resp.Usage.TotalTokens
+	a.TotalTokens += total
 	if bud != nil {
 		bud.ChargeUsage(resp.Usage.PromptTokens, resp.Usage.CompletionTokens, resp.Usage.TotalTokens, cost)
 	}
 	a.emit(event.Event{Kind: "llm", Phase: "compact", TaskID: a.Label, Model: a.compactModel(),
-		Tokens: resp.Usage.TotalTokens, PromptTokens: resp.Usage.PromptTokens,
+		Tokens: total, PromptTokens: resp.Usage.PromptTokens,
 		CompletionTokens: resp.Usage.CompletionTokens, CachedTokens: resp.Usage.CachedTokens(), Cost: cost})
 
 	summary := strings.TrimSpace(resp.Message.Content)

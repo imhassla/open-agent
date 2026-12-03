@@ -177,6 +177,19 @@ type Usage struct {
 // prompt cache (0 when unknown).
 func (u Usage) CachedTokens() int { return u.PromptTokensDetails.CachedTokens }
 
+// EffectiveTotal reports the token count to record for this call: the
+// provider-reported TotalTokens when it is positive, else the prompt+completion
+// sum. Providers occasionally omit the total (0) or report a negative sentinel;
+// every accounting path must use this so emitted event totals and
+// budget.ChargeUsage's ledger (which applies the same non-positive fallback)
+// always agree.
+func (u Usage) EffectiveTotal() int {
+	if u.TotalTokens > 0 {
+		return u.TotalTokens
+	}
+	return u.PromptTokens + u.CompletionTokens
+}
+
 type Response struct {
 	Message      Message
 	FinishReason string

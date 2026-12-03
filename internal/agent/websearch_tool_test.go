@@ -183,3 +183,27 @@ func TestWebSearchEventCarriesTaskID(t *testing.T) {
 		t.Errorf("event task id = %q, want %q", evs[0].TaskID, "t7")
 	}
 }
+
+// A Sonar response with a non-positive total must be recorded as
+// prompt+completion in the emitted event, matching the budget ledger.
+func TestWebSearchNonPositiveTotalFallsBack(t *testing.T) {
+	em := &recEmitter{}
+	bud := budget.New(0, 0, 0, 0)
+	doer := &usageSearchDoer{usage: llm.Usage{PromptTokens: 40, CompletionTokens: 10, TotalTokens: -50, Cost: 0.004}}
+	reg := CoreTools()
+	RegisterWebSearch(reg, doer, NewSearchCache(time.Minute), bud, em, "")
+	tool, _ := reg.Get("web_search")
+	if _, err := tool.Handler(context.Background(), map[string]any{"query": "go negative total"}); err != nil {
+		t.Fatal(err)
+	}
+	evs := em.byKindPhase("llm", "web_search")
+	if len(evs) != 1 {
+		t.Fatalf("llm/web_search events = %d, want 1", len(evs))
+	}
+	if got := evs[0].Tokens; got != 50 {
+		t.Errorf("event tokens = %d, want 50 (prompt+completion fallback)", got)
+	}
+	if got := bud.Tokens(); got != 50 {
+		t.Errorf("budget tokens = %d, want 50", got)
+	}
+}
