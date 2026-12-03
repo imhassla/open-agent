@@ -113,6 +113,8 @@ func ClassifyIntent(ctx context.Context, d *Deps, msg string, history []llm.Mess
 	case "ask":
 		return IntentAsk, resp.Usage
 	default:
-		return lean, llm.Usage{}
+		// The call cost money even though the label did not parse — return its
+		// usage so the REPL still charges the session for it.
+		return lean, resp.Usage
 	}
 }

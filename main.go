@@ -329,13 +329,17 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 	}
 	deps.Emit = event.NewBus(sinks...)
 	defer func() { deps.Emit = prevEmit }()
+	// Keep a handle on the budget: in-tool auxiliary spend (web_search,
+	// code_consensus, semantic_recall embeddings) is charged ONLY to it, so the
+	// true total cost is the budget's, not the worker's own TotalCost.
+	bud := oneShotBudget(opts)
 	ag, err := orchestrator.BuildWorker(role, deps, orchestrator.Options{
 		Request:       &skills.Request{Instructions: task, Context: os.Getenv(skills.GeneratedContextEnv)},
 		ModelOverride: opts.model, MaxSteps: opts.maxSteps, Verbose: opts.verbose,
 		// Stream to stdout (not the default stderr) so the live output IS the
 		// answer on stdout; the reprint below is then guarded on AnswerStreamed
 		// to avoid the double-print a stderr stream + stdout reprint produced.
-		Streaming: !opts.noStream, StreamOut: os.Stdout, Budget: oneShotBudget(opts),
+		Streaming: !opts.noStream, StreamOut: os.Stdout, Budget: bud,
 		Class: orchestrator.ClassifyGoal(role, task), // pick from the same fine bucket the outcome records into
 		// One-shot code runs are scripted (often --json): a worker that only
 		// DESCRIBES a change must be nudged to apply it, exactly like DAG code
@@ -354,7 +358,8 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 	// do-path's empty-terminal-artifact rule) — recorded as such so the #17 router
 	// also learns from it.
 	if runErr == nil && (res == nil || strings.TrimSpace(res.Answer) == "") {
-		runErr = fmt.Errorf("run produced an empty answer (%d steps, ~$%.4f spent)", stepsOf(res), ag.TotalCost)
+		_, totalCost := oneShotTotals(ag, bud)
+		runErr = fmt.Errorf("run produced an empty answer (%d steps, ~$%.4f spent)", stepsOf(res), totalCost)
 	}
 	// Only attempted model steps train the router. Invalid skill requests fail
 	// before execution; neither they nor user aborts establish model inadequacy.
@@ -367,14 +372,15 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 	if steps == 0 {
 		steps = ag.StepsTaken
 	}
+	totalTokens, totalCost := oneShotTotals(ag, bud)
 	deps.Tlog.Record(telemetry.Record{
 		Kind: string(role), Task: truncate(task, 200), Model: ag.Model,
-		Tokens: ag.TotalTokens, CachedTokens: ag.TotalCachedTokens, Cost: ag.TotalCost,
+		Tokens: totalTokens, CachedTokens: ag.TotalCachedTokens, Cost: totalCost,
 		OK: runErr == nil, ToolErrors: ag.ToolErrors, Steps: steps, Err: errStr(runErr),
 	})
 	if opts.jsonOut {
 		env := resultEnvelope{OK: runErr == nil, Model: ag.Model, Steps: steps,
-			Tokens: ag.TotalTokens, CostUSD: ag.TotalCost, Error: errStr(runErr),
+			Tokens: totalTokens, CostUSD: totalCost, Error: errStr(runErr),
 			CachedTokens: ag.TotalCachedTokens, RunID: runID,
 			FilesChanged: changedSince(preDirty, dirtySet("."))}
 		if res != nil {
@@ -403,7 +409,7 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 	if res.StopReason != "" {
 		fmt.Fprintf(os.Stderr, "warning: partial answer (stopped: %s)\n", res.StopReason)
 	}
-	fmt.Fprintf(os.Stderr, "\n[%d steps · %d tok · ~$%.4f · %s · replay %s]\n", res.Steps, res.TotalTokens, res.TotalCost, ag.Model, runID)
+	fmt.Fprintf(os.Stderr, "\n[%d steps · %d tok · ~$%.4f · %s · replay %s]\n", res.Steps, totalTokens, totalCost, ag.Model, runID)
 }
 
 // resultEnvelope is the --json machine contract: exactly one JSON object on stdout.
@@ -690,12 +696,12 @@ func buildVersion() string {
 	return out + " · " + info.GoVersion
 }
 
-// oneShotBudget builds a budget for a single-role run when any token/cost/deadline
-// ceiling is set (else nil → the agent derives a step budget from MaxSteps).
+// oneShotBudget builds a budget for a single-role run. It is NEVER nil: even with
+// no token/cost/deadline ceiling the budget is still the ledger that in-tool
+// auxiliary spend (web_search, code_consensus, semantic_recall embeddings) is
+// charged to — a nil budget would drop that spend on the floor. Unset ceilings
+// are unbounded (0), with the same default step cap as before.
 func oneShotBudget(o options) *budget.Budget {
-	if o.maxTokens <= 0 && o.maxCostUSD <= 0 && o.deadline <= 0 {
-		return nil
-	}
 	steps := o.maxSteps
 	if steps <= 0 {
 		// Same default as the budget-less path: a capped run (the documented
@@ -703,6 +709,23 @@ func oneShotBudget(o options) *budget.Budget {
 		steps = agent.DefaultMaxSteps
 	}
 	return budget.New(steps, o.maxTokens, o.maxCostUSD, o.deadline)
+}
+
+// oneShotTotals reports the TRUE total spend of a one-shot run: the shared
+// budget's ledger when it is at least the worker's own numbers (auxiliary
+// in-tool spend is charged only to the budget), else the worker's. The worker
+// numbers are the floor — never report less than the worker itself reported.
+func oneShotTotals(ag *agent.Agent, bud *budget.Budget) (tokens int, cost float64) {
+	if ag == nil {
+		if bud != nil {
+			return int(bud.Tokens()), bud.CostUSD()
+		}
+		return 0, 0
+	}
+	if bud != nil && bud.CostUSD() >= ag.TotalCost {
+		return int(bud.Tokens()), bud.CostUSD()
+	}
+	return ag.TotalTokens, ag.TotalCost
 }
 
 func stepsOf(r *agent.Result) int {

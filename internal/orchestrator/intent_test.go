@@ -83,3 +83,17 @@ func (l labelDoer) ChatStream(ctx context.Context, _ []llm.Message, _ llm.ChatOp
 	return l.Chat(ctx, nil, llm.ChatOptions{})
 }
 func (labelDoer) Embed(context.Context, string, []string) ([][]float32, error) { return nil, nil }
+
+// An unparseable cheap-model reply must still return the lean intent AND the
+// call's usage, so the REPL charges the session for the spend.
+func TestClassifyIntentUnparseableReturnsUsage(t *testing.T) {
+	u := llm.Usage{PromptTokens: 20, CompletionTokens: 3, TotalTokens: 23, Cost: 0.0001}
+	d := &Deps{Client: usageDoer{resp: &llm.Response{Message: llm.Message{Role: "assistant", Content: "???"}, Usage: u}}, Family: FamilyKimi, Routes: RoutesFor(FamilyKimi)}
+	got, usage := ClassifyIntent(context.Background(), d, "the stuff over there", nil)
+	if got != IntentAsk {
+		t.Errorf("unparseable reply should return the heuristic lean (ask), got %s", got)
+	}
+	if usage.TotalTokens == 0 || usage.Cost == 0 {
+		t.Errorf("unparseable reply must still return non-zero usage, got %+v", usage)
+	}
+}

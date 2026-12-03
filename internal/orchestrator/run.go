@@ -58,7 +58,12 @@ func (s *subagentSpawner) Spawn(ctx context.Context, goal, role string) (string,
 		request.WorkflowContext = agent.WorkflowContext(s.parent.SkillHistory())
 	}
 	request.ReferenceContext = ""
-	child, err := BuildWorker(r, s.d, Options{Budget: childBud, Request: &request, InheritedRequest: true})
+	// Stamp the owning task id on the child's in-tool aux events (nil-safe).
+	taskID := ""
+	if s.parent != nil {
+		taskID = s.parent.Label
+	}
+	child, err := BuildWorker(r, s.d, Options{Budget: childBud, Request: &request, InheritedRequest: true, TaskID: taskID})
 	if err != nil {
 		return "", err
 	}
