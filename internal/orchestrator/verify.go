@@ -273,6 +273,14 @@ func postChangeTail(ctx context.Context, t Task, repoRoot string, to int, flaky 
 				"Fix the task WITHOUT breaking existing tests.", len(regressed), truncate(strings.Join(regressed, ", "), 800))}
 		}
 	}
+	// Refactor test-weakening gate (BLOCKING): a planner-declared refactor is
+	// behavior-preserving by contract, so deleting/dropping existing assertions is
+	// never legitimate. The post-change-only path has no test-delta to catch it.
+	if normalizeKind(t.Kind) == KindRefactor {
+		if weakened, ev, ran := tools.TestsWeakened(repoRoot); ran && weakened {
+			return Verdict{Pass: false, Gate: gate, Feedback: "this task was declared a behavior-preserving refactor, but it weakens the existing test suite: " + ev + ". A refactor must not delete tests or drop assertions; restore them and keep the suite as is."}
+		}
+	}
 	if tampered, ran := tools.TestTamperCheck(ctx, repoRoot, t.Acceptance, to); ran && tampered {
 		return Verdict{Advisory: true, Gate: gate, Feedback: "possible test tampering: your change does NOT pass the ORIGINAL " +
 			"(pre-change) tests — only your edited versions. If the test SHOULD change, justify it; otherwise fix the " +

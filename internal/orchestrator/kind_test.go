@@ -3,6 +3,9 @@ package orchestrator
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -161,5 +164,28 @@ func TestKindPlanJSONCompat(t *testing.T) {
 	}
 	if got := normalizeKind(" Behavior"); got != KindBehavior {
 		t.Errorf("normalizeKind(%q) = %q, want %q", " Behavior", got, KindBehavior)
+	}
+}
+
+// TestRefactorWeakeningTestSuiteBlocked: a planner-declared refactor that DELETES
+// an existing test (the suite still builds/greens) is BLOCKED by the refactor
+// test-weakening guard, even though the post-change-only acceptance passes.
+func TestRefactorWeakeningTestSuiteBlocked(t *testing.T) {
+	dir := seedGoRepoAt(t, greenSeed())
+	chdirTo(t, dir)
+	writeRepoFile(t, dir, "m.go", "package rt\n\nfunc Add(a, b int) int { return b + a }\n") // behavior-preserving
+	if err := os.Remove(filepath.Join(dir, "m_test.go")); err != nil {                       // deletes the existing test
+		t.Fatal(err)
+	}
+
+	emit := &captureEmitter{}
+	v := classRouted(dir, emit).Verify(context.Background(),
+		Task{ID: "t", Role: RoleCode, Goal: "Remove unused helper layer", Kind: KindRefactor,
+			Acceptance: wholeSuite, Class: ClassCodegen}, Artifact{})
+	if v.Pass {
+		t.Fatalf("a refactor that deletes an existing test must FAIL, got %+v", v)
+	}
+	if !strings.Contains(v.Feedback, "weakens the existing test suite") {
+		t.Errorf("feedback should mention the weakened suite, got %q", v.Feedback)
 	}
 }
