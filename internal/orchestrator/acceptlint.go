@@ -14,7 +14,7 @@ import (
 // glued to a following relative path ("./..."), e.g. "go build./..." or
 // "test -d./bench". The word must start the string or follow whitespace, '&',
 // '|', ';' or '(' so that paths like "a/./b" and URLs are left alone.
-var acceptanceSpacingRe = regexp.MustCompile(`(^|[\s&|;(])(build|test|vet|run|install|fmt|-d|-f|-e|-s|-x|-r|ls|cat|cd|rm|mkdir)\./`)
+var acceptanceSpacingRe = regexp.MustCompile(`(^|[\s&|;(])(build|test|vet|run|install|fmt|-d|-f|-e|-s|-x|-r|ls|cat|cd|rm|mkdir|grep|find|diff|wc|node|python3|npm|cargo|pytest)\./`)
 
 // acceptanceSpacingRepl inserts exactly one space between the command word and
 // the relative path it was glued to.
@@ -24,6 +24,233 @@ const acceptanceSpacingRepl = "${1}${2} ./"
 // asserts a non-zero exit code, e.g. "! cmd; test $? -eq 2" or
 // "! cmd; [ $? -eq 2 ]".
 var acceptanceInvertedRe = regexp.MustCompile(`(^|[;&|]\s*|\n\s*)!\s*[^;\n]+;\s*(test\s+\$\?\s+-eq\s+[1-9]|\[\s+\$\?\s+-eq\s+[1-9])`)
+
+// stripShellComments removes a trailing '#' comment from each line. A '#' starts
+// a comment only when it begins a word (at line start or after whitespace) and
+// is not inside single or double quotes. Backslash escapes are honored outside
+// single quotes, so "\\#" stays literal.
+func stripShellComments(s string) string {
+	lines := strings.Split(s, "\n")
+	for li, line := range lines {
+		var b strings.Builder
+		single, double, esc := false, false, false
+		for i := 0; i < len(line); i++ {
+			c := line[i]
+			if esc {
+				esc = false
+				b.WriteByte(c)
+				continue
+			}
+			if c == '\\' && !single {
+				esc = true
+				b.WriteByte(c)
+				continue
+			}
+			if single {
+				if c == '\'' {
+					single = false
+				}
+				b.WriteByte(c)
+				continue
+			}
+			if double {
+				if c == '"' {
+					double = false
+				}
+				b.WriteByte(c)
+				continue
+			}
+			switch c {
+			case '\'':
+				single = true
+			case '"':
+				double = true
+			case '#':
+				if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' {
+					lines[li] = b.String()
+					goto nextLine
+				}
+			}
+			b.WriteByte(c)
+		}
+		lines[li] = b.String()
+	nextLine:
+	}
+	return strings.Join(lines, "\n")
+}
+
+// splitShellTop splits s on the bytes for which isSep returns true, skipping
+// separators that occur inside single or double quotes. Escapes outside single
+// quotes are honored.
+func splitShellTop(s string, isSep func(i int, c byte) bool) []string {
+	var parts []string
+	start := 0
+	single, double, esc := false, false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if esc {
+			esc = false
+			continue
+		}
+		if c == '\\' && !single {
+			esc = true
+			continue
+		}
+		if single {
+			if c == '\'' {
+				single = false
+			}
+			continue
+		}
+		if double {
+			if c == '"' {
+				double = false
+			}
+			continue
+		}
+		switch c {
+		case '\'':
+			single = true
+		case '"':
+			double = true
+		default:
+			if isSep(i, c) {
+				parts = append(parts, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	return append(parts, s[start:])
+}
+
+// lastUnquotedDoublePipe returns the index of the last unquoted "||" in s, or
+// -1 when there is none.
+func lastUnquotedDoublePipe(s string) int {
+	idx := -1
+	single, double, esc := false, false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if esc {
+			esc = false
+			continue
+		}
+		if c == '\\' && !single {
+			esc = true
+			continue
+		}
+		if single {
+			if c == '\'' {
+				single = false
+			}
+			continue
+		}
+		if double {
+			if c == '"' {
+				double = false
+			}
+			continue
+		}
+		switch c {
+		case '\'':
+			single = true
+		case '"':
+			double = true
+		case '|':
+			if i+1 < len(s) && s[i+1] == '|' {
+				idx = i
+			}
+		}
+	}
+	return idx
+}
+
+// trimStatement removes surrounding whitespace and stray separator bytes so
+// that parts produced by splitting on "&&" or ";" compare cleanly.
+func trimStatement(s string) string {
+	return strings.Trim(s, " \t\r\n;&")
+}
+
+// vacuousFragments are the statement/pipeline tails that make an acceptance
+// command pass unconditionally.
+var vacuousFragments = map[string]bool{
+	"true":          true,
+	":":             true,
+	"exit 0":        true,
+	"/bin/true":     true,
+	"/usr/bin/true": true,
+	"builtin true":  true,
+	"command true":  true,
+}
+
+// vacuousTail reports whether the last meaningful line of acc is a vacuous
+// (always-passing) shell tail.
+func vacuousTail(acc string) bool {
+	stripped := stripShellComments(acc)
+	lines := strings.Split(stripped, "\n")
+	line := ""
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.TrimSpace(lines[i]) != "" {
+			line = lines[i]
+			break
+		}
+	}
+	tail := strings.TrimSpace(line)
+	for {
+		trimmed := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(tail), ";"))
+		if trimmed == tail {
+			break
+		}
+		tail = trimmed
+	}
+	if tail == "" {
+		return false
+	}
+
+	// Rule 1: an OR-list fallback whose whole remainder is a vacuous command.
+	if i := lastUnquotedDoublePipe(tail); i >= 0 {
+		rest := strings.Join(strings.Fields(tail[i+2:]), " ")
+		if vacuousFragments[rest] {
+			return true
+		}
+	}
+
+	// Rule 2: the last statement is a vacuous command ("cmd; true").
+	stmts := splitShellTop(tail, func(_ int, c byte) bool {
+		return c == ';' || c == '\n' || c == '&'
+	})
+	lastStmt := ""
+	for i := len(stmts) - 1; i >= 0; i-- {
+		if s := trimStatement(stmts[i]); s != "" {
+			lastStmt = s
+			break
+		}
+	}
+	if vacuousFragments[strings.Join(strings.Fields(lastStmt), " ")] {
+		return true
+	}
+
+	// Rule 3: the last pipeline stage of the last statement is vacuous and there
+	// is more than one stage ("cmd | true").
+	stages := splitShellTop(lastStmt, func(i int, c byte) bool {
+		if c != '|' {
+			return false
+		}
+		if i+1 < len(lastStmt) && lastStmt[i+1] == '|' {
+			return false
+		}
+		if i > 0 && lastStmt[i-1] == '|' {
+			return false
+		}
+		return true
+	})
+	if len(stages) > 1 {
+		last := strings.Join(strings.Fields(trimStatement(stages[len(stages)-1])), " ")
+		if last == "true" || last == ":" || last == "/bin/true" {
+			return true
+		}
+	}
+	return false
+}
 
 // repairAcceptanceSpacing fixes the common planner typo where a shell command
 // word is glued to a following relative path ("go build./... && go test./bench").
@@ -51,15 +278,10 @@ func lintAcceptance(acc string) error {
 	}
 
 	// (a) Vacuous: the command always passes.
-	trimmed := strings.TrimSpace(acc)
-	for strings.HasSuffix(trimmed, ";") {
-		trimmed = strings.TrimSpace(strings.TrimSuffix(trimmed, ";"))
-	}
-	if strings.HasSuffix(trimmed, "|| true") ||
-		strings.HasSuffix(trimmed, "|| :") ||
-		strings.HasSuffix(trimmed, "|| exit 0") ||
-		strings.Contains(acc, "&& false || true") ||
-		strings.Contains(acc, "&& false ||true") {
+	normalised := strings.Join(strings.Fields(acc), " ")
+	if vacuousTail(acc) ||
+		strings.Contains(normalised, "&& false || true") ||
+		strings.Contains(normalised, "&& false ||true") {
 		return errors.New("acceptance always passes (trailing '|| true'); it must fail when the task is not done")
 	}
 

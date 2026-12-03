@@ -82,6 +82,56 @@ func TestRepairAcceptanceSpacing(t *testing.T) {
 			in:   "",
 			want: "",
 		},
+		{
+			name: "find glued",
+			in:   "find./src -name x",
+			want: "find ./src -name x",
+		},
+		{
+			name: "cat glued",
+			in:   "cat./a",
+			want: "cat ./a",
+		},
+		{
+			name: "diff glued",
+			in:   "diff./a ./b",
+			want: "diff ./a ./b",
+		},
+		{
+			name: "wc glued",
+			in:   "wc./f",
+			want: "wc ./f",
+		},
+		{
+			name: "node glued",
+			in:   "node./x.js",
+			want: "node ./x.js",
+		},
+		{
+			name: "python3 glued",
+			in:   "python3./t.py",
+			want: "python3 ./t.py",
+		},
+		{
+			name: "pytest glued",
+			in:   "pytest./tests",
+			want: "pytest ./tests",
+		},
+		{
+			name: "grep glued",
+			in:   "grep x./f",
+			want: "grep x./f",
+		},
+		{
+			name: "quoted node untouched",
+			in:   "echo 'node./x'",
+			want: "echo 'node./x'",
+		},
+		{
+			name: "node path segment untouched",
+			in:   "a/node./b",
+			want: "a/node./b",
+		},
 	}
 
 	for _, tc := range cases {
@@ -133,6 +183,41 @@ func TestLintAcceptance(t *testing.T) {
 		{
 			name:    "trailing or exit zero",
 			in:      "go test ./... || exit 0",
+			wantSub: "acceptance always passes",
+		},
+		{
+			name:    "trailing or true with trailing comment",
+			in:      "go test ./... || true # ignore",
+			wantSub: "acceptance always passes",
+		},
+		{
+			name:    "trailing or true glued",
+			in:      "go test ./...||true",
+			wantSub: "acceptance always passes",
+		},
+		{
+			name:    "trailing semicolon true",
+			in:      "make check; true",
+			wantSub: "acceptance always passes",
+		},
+		{
+			name:    "trailing or bin true",
+			in:      "make check || /bin/true",
+			wantSub: "acceptance always passes",
+		},
+		{
+			name:    "subshell or exit zero",
+			in:      "(make check) || exit 0",
+			wantSub: "acceptance always passes",
+		},
+		{
+			name:    "pipeline to true",
+			in:      "make check | true",
+			wantSub: "acceptance always passes",
+		},
+		{
+			name:    "trailing or true padded",
+			in:      "go test ./... ||  true  ",
 			wantSub: "acceptance always passes",
 		},
 		{
@@ -191,6 +276,15 @@ func TestLintAcceptance(t *testing.T) {
 		{name: "set -e multi-line", in: "set -e\ngo build ./...\ngo test ./..."},
 		{name: "negated grep alone", in: "! grep -q TODO main.go"},
 		{name: "command substitution", in: "test \"$(go list ./... | wc -l)\" -gt 0"},
+		{name: "or block with failure", in: "grep -q x || { echo missing; exit 1; }"},
+		{name: "or of two tests", in: "test -f a || test -f b"},
+		{name: "double quoted or true", in: "echo \"|| true\""},
+		{name: "single quoted or true", in: "echo '|| true'"},
+		{name: "and echo true", in: "go test ./... && echo true"},
+		{name: "grep for true", in: "grep -q true file"},
+		{name: "commented out or true", in: "test -f x # || true"},
+		{name: "cat truefile", in: "cat truefile"},
+		{name: "bracket or exit one", in: "[ -f a ] || exit 1"},
 	}
 
 	for _, tc := range passCases {
