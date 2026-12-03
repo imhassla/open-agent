@@ -98,7 +98,10 @@ func (l *Log) RecentSkipped(n int, kind string) ([]Record, int, error) {
 	}
 	defer f.Close()
 
+	// When n > 0 keep only a rolling window of the last n matching records so
+	// memory stays bounded regardless of how large the telemetry history is.
 	var all []Record
+	start := 0 // ring-buffer start, meaningful once the window has wrapped
 	// Oversized records are skipped by the reader (no fixed 1 MiB ceiling);
 	// blank/malformed lines are ignored as before.
 	skipped, err := jsonl.ForEachLine(f, 0, func(line []byte) bool {
@@ -109,14 +112,27 @@ func (l *Log) RecentSkipped(n int, kind string) ([]Record, int, error) {
 		if kind != "" && r.Kind != kind {
 			return true
 		}
+		if n > 0 {
+			if len(all) < n {
+				all = append(all, r)
+			} else {
+				all[start] = r
+				start = (start + 1) % n
+			}
+			return true
+		}
 		all = append(all, r)
 		return true
 	})
 	if err != nil {
 		return nil, skipped, err
 	}
-	if n > 0 && len(all) > n {
-		all = all[len(all)-n:]
+	if n > 0 && len(all) == n && start != 0 {
+		// Rotate the ring buffer so records are returned oldest-first.
+		ordered := make([]Record, 0, n)
+		ordered = append(ordered, all[start:]...)
+		ordered = append(ordered, all[:start]...)
+		all = ordered
 	}
 	return all, skipped, nil
 }
