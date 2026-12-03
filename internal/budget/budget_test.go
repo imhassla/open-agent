@@ -1,6 +1,9 @@
 package budget
 
-import "testing"
+import (
+	"sync"
+	"testing"
+)
 
 // TestChildBudgetCapsChildButDebitsParent: a child budget exhausts on its own
 // (smaller) step cap, and its spend is also reflected in the parent.
@@ -125,5 +128,81 @@ func TestBudgetPressure(t *testing.T) {
 	}
 	if p := child.Pressure(); p < 0.79 || p > 0.81 {
 		t.Errorf("child Pressure = %v, want ~0.8 (parent 8/10 steps)", p)
+	}
+}
+
+// TestChargeUsageSplitFlowsToParent: the prompt/completion split recorded on a
+// child is also visible on the parent, alongside the total token debit.
+func TestChargeUsageSplitFlowsToParent(t *testing.T) {
+	parent := New(0, 0, 0, 0)
+	child := parent.Child(0, 0, 0, 0)
+	child.ChargeUsage(30, 10, 40, 0.25)
+
+	for _, b := range []*Budget{child, parent} {
+		if b.Tokens() != 40 {
+			t.Errorf("tokens = %d, want 40", b.Tokens())
+		}
+		if b.PromptTokens() != 30 {
+			t.Errorf("prompt tokens = %d, want 30", b.PromptTokens())
+		}
+		if b.CompletionTokens() != 10 {
+			t.Errorf("completion tokens = %d, want 10", b.CompletionTokens())
+		}
+		if b.CostUSD() != 0.25 {
+			t.Errorf("cost = %v, want 0.25", b.CostUSD())
+		}
+	}
+}
+
+// TestChargeLeavesSplitZero: plain Charge must not populate the split counters.
+func TestChargeLeavesSplitZero(t *testing.T) {
+	b := New(0, 0, 0, 0)
+	b.Charge(100, 0.5)
+	if b.Tokens() != 100 {
+		t.Errorf("tokens = %d, want 100", b.Tokens())
+	}
+	if b.PromptTokens() != 0 || b.CompletionTokens() != 0 {
+		t.Errorf("split = %d/%d, want 0/0 (Charge adds no split)", b.PromptTokens(), b.CompletionTokens())
+	}
+}
+
+// TestChargeUsageTotalFallback: a non-positive total falls back to prompt+completion.
+func TestChargeUsageTotalFallback(t *testing.T) {
+	for _, total := range []int{0, -1} {
+		b := New(0, 0, 0, 0)
+		b.ChargeUsage(7, 3, total, 0)
+		if b.Tokens() != 10 {
+			t.Errorf("total=%d: tokens = %d, want 10 (prompt+completion fallback)", total, b.Tokens())
+		}
+		if b.PromptTokens() != 7 || b.CompletionTokens() != 3 {
+			t.Errorf("total=%d: split = %d/%d, want 7/3", total, b.PromptTokens(), b.CompletionTokens())
+		}
+	}
+}
+
+// TestChargeUsageConcurrent: 50 goroutines charging the same split sum exactly.
+func TestChargeUsageConcurrent(t *testing.T) {
+	const n = 50
+	parent := New(0, 0, 0, 0)
+	b := parent.Child(0, 0, 0, 0)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			b.ChargeUsage(2, 1, 3, 0.001)
+		}()
+	}
+	wg.Wait()
+	for _, x := range []*Budget{b, parent} {
+		if x.Tokens() != n*3 {
+			t.Errorf("tokens = %d, want %d", x.Tokens(), n*3)
+		}
+		if x.PromptTokens() != n*2 {
+			t.Errorf("prompt tokens = %d, want %d", x.PromptTokens(), n*2)
+		}
+		if x.CompletionTokens() != n*1 {
+			t.Errorf("completion tokens = %d, want %d", x.CompletionTokens(), n)
+		}
 	}
 }

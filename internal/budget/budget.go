@@ -13,6 +13,12 @@ type Budget struct {
 	tokens     atomic.Int64
 	costMicros atomic.Int64
 
+	// promptTokens/completionTokens are the prompt/completion split of tokens.
+	// They are informational only (no ceiling reads them) and are populated by
+	// ChargeUsage; plain Charge leaves them at zero.
+	promptTokens     atomic.Int64
+	completionTokens atomic.Int64
+
 	maxSteps  int64
 	maxTokens int64
 	maxCost   int64 // micro-dollars
@@ -68,6 +74,27 @@ func (b *Budget) Charge(tokens int, costUSD float64) {
 	b.costMicros.Add(int64(costUSD * 1e6))
 	if b.parent != nil {
 		b.parent.Charge(tokens, costUSD)
+	}
+}
+
+// ChargeUsage records token + cost spend like Charge, and additionally records
+// the prompt/completion split of those tokens. total is the token count to debit
+// against the ceiling; when it is non-positive it falls back to prompt+completion.
+// The split flows up the parent chain exactly like Charge's totals do.
+func (b *Budget) ChargeUsage(prompt, completion, total int, costUSD float64) {
+	if total <= 0 {
+		total = prompt + completion
+	}
+	b.Charge(total, costUSD)
+	b.addSplit(prompt, completion)
+}
+
+// addSplit adds the prompt/completion split and propagates it to the parent chain.
+func (b *Budget) addSplit(prompt, completion int) {
+	b.promptTokens.Add(int64(prompt))
+	b.completionTokens.Add(int64(completion))
+	if b.parent != nil {
+		b.parent.addSplit(prompt, completion)
 	}
 }
 
@@ -142,6 +169,12 @@ func (b *Budget) CostHeadroom() (float64, bool) {
 func (b *Budget) Steps() int64     { return b.steps.Load() }
 func (b *Budget) Tokens() int64    { return b.tokens.Load() }
 func (b *Budget) CostUSD() float64 { return float64(b.costMicros.Load()) / 1e6 }
+
+// PromptTokens returns the accumulated prompt-token split (see ChargeUsage).
+func (b *Budget) PromptTokens() int64 { return b.promptTokens.Load() }
+
+// CompletionTokens returns the accumulated completion-token split (see ChargeUsage).
+func (b *Budget) CompletionTokens() int64 { return b.completionTokens.Load() }
 
 // Pressure reports how close this budget is to its tightest BOUNDED ceiling, as a
 // fraction (0 when every dimension is unbounded; can exceed 1 once a dimension is

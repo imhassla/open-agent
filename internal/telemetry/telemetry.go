@@ -13,17 +13,19 @@ import (
 )
 
 type Record struct {
-	TS           int64    `json:"ts"`
-	Kind         string   `json:"kind"`
-	Task         string   `json:"task"`
-	Model        string   `json:"model"`
-	Steps        int      `json:"steps"`
-	Tokens       int      `json:"tokens"`
-	CachedTokens int      `json:"cached_tokens,omitempty"`
-	Cost         float64  `json:"cost"`
-	OK           bool     `json:"ok"`
-	Err          string   `json:"err,omitempty"`
-	ToolErrors   []string `json:"tool_errors,omitempty"`
+	TS               int64    `json:"ts"`
+	Kind             string   `json:"kind"`
+	Task             string   `json:"task"`
+	Model            string   `json:"model"`
+	Steps            int      `json:"steps"`
+	Tokens           int      `json:"tokens"`
+	PromptTokens     int      `json:"prompt_tokens,omitempty"`
+	CompletionTokens int      `json:"completion_tokens,omitempty"`
+	CachedTokens     int      `json:"cached_tokens,omitempty"`
+	Cost             float64  `json:"cost"`
+	OK               bool     `json:"ok"`
+	Err              string   `json:"err,omitempty"`
+	ToolErrors       []string `json:"tool_errors,omitempty"`
 }
 
 type Log struct {
