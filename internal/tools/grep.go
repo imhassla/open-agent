@@ -57,6 +57,7 @@ func Grep(ctx context.Context, pattern, root string, max int) (string, error) {
 	}
 
 	var b strings.Builder
+	var skipped []string
 	count := 0
 	walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -86,17 +87,29 @@ func Grep(ctx context.Context, pattern, root string, max int) (string, error) {
 				}
 			}
 		}
+		if err := sc.Err(); err != nil {
+			skipped = append(skipped, fmt.Sprintf("%s: scan stopped: %v", p, err))
+		}
 		return nil
 	})
 	if walkErr != nil && walkErr != filepath.SkipAll {
 		return "", walkErr
 	}
-	if count == 0 {
+	if count == 0 && len(skipped) == 0 {
 		return "(no matches)", nil
 	}
-	res := strings.TrimRight(b.String(), "\n")
+	res := "(no matches)"
+	if count > 0 {
+		res = strings.TrimRight(b.String(), "\n")
+	}
 	if count >= max {
 		res += fmt.Sprintf("\n…[capped at %d matches]", max)
+	}
+	if len(skipped) > 0 {
+		res += "\n…[warnings]"
+		for _, s := range skipped {
+			res += "\n" + s
+		}
 	}
 	return res, nil
 }

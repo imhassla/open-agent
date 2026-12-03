@@ -48,3 +48,24 @@ func TestGrep(t *testing.T) {
 		t.Fatalf("capped = %q", capped)
 	}
 }
+
+func TestGrepScanError(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir) // guardrails confine writes to cwd
+	content := "needle\n" + strings.Repeat("x", 2*1024*1024) + "\nneedle\n"
+	writeFile(t, filepath.Join(dir, "long.txt"), content)
+
+	out, err := Grep(context.Background(), "needle", dir, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, ":1:needle") {
+		t.Fatalf("missing first match: %q", out)
+	}
+	if !strings.Contains(out, "scan stopped") {
+		t.Fatalf("missing scan stopped note: %q", out)
+	}
+	if strings.Contains(out, ":3:needle") {
+		t.Fatalf("unexpected second match: %q", out)
+	}
+}
