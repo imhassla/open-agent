@@ -371,7 +371,8 @@ invalid regex is warned to stderr and skipped, never fatal.
 Related switches: `OPEN_AGENT_ADAPTIVE=0` turns off the per-model lab-recommended
 prompting/sampling layer; `OPEN_AGENT_DUMP_REQUESTS=<dir>` writes every request body and
 raw provider response there (diagnostics for a malformed answer); `OPEN_AGENT_NO_REASONING_REPLAY=1` turns off MiniMax
-interleaved-thinking replay.
+interleaved-thinking replay; `OPEN_AGENT_NO_ELIDE=1` turns off stubbing of old large tool
+results (which only engages once the transcript passes ~160 KB).
 
 ## The cost-ladder router
 
