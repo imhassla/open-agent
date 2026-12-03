@@ -55,7 +55,9 @@ func (h *History) Entries() []string {
 }
 
 // Add appends s (skipping an immediate repeat) and persists it.
-func (h *History) Add(s string) {
+func (h *History) Add(s string) { h.add(s, true) }
+
+func (h *History) add(s string, persist bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if n := len(h.entries); n > 0 && h.entries[n-1] == s {
@@ -65,7 +67,7 @@ func (h *History) Add(s string) {
 	if len(h.entries) > h.max {
 		h.entries = h.entries[len(h.entries)-h.max:]
 	}
-	if h.path == "" || len(s) > maxPersisted {
+	if !persist || h.path == "" || len(s) > maxPersisted {
 		return
 	}
 	_ = os.MkdirAll(filepath.Dir(h.path), 0o755)

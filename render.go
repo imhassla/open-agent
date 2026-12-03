@@ -154,6 +154,17 @@ func isTerminal(f *os.File) bool {
 
 // termWidth is the terminal's column count (stderr, then stdout), else
 // $COLUMNS, else 0 (the presenter's default).
+// termHeight is the terminal's row count (0 when unknown).
+func termHeight() int {
+	for _, f := range []*os.File{os.Stderr, os.Stdout} {
+		if ws, err := unix.IoctlGetWinsize(int(f.Fd()), unix.TIOCGWINSZ); err == nil && ws.Row > 0 {
+			return int(ws.Row)
+		}
+	}
+	n, _ := strconv.Atoi(os.Getenv("LINES"))
+	return n
+}
+
 func termWidth() int {
 	for _, f := range []*os.File{os.Stderr, os.Stdout} {
 		if ws, err := unix.IoctlGetWinsize(int(f.Fd()), unix.TIOCGWINSZ); err == nil && ws.Col > 0 {

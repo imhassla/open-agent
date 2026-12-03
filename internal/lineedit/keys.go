@@ -3,6 +3,7 @@ package lineedit
 import (
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -33,9 +34,11 @@ const (
 )
 
 type key struct {
-	kind keyKind
-	r    rune   // keyRune: the rune; keyCtrl: the lower-case letter
-	text string // keyPaste: the pasted text
+	kind    keyKind
+	r       rune   // keyRune: the rune; keyCtrl: the lower-case letter
+	text    string // keyPaste: the pasted text
+	partial bool   // keyPaste: the start of a paste whose rest is still coming
+	cont    bool   // keyPaste: the rest of a paste that timed out (see pasteCont)
 }
 
 const (
@@ -91,6 +94,15 @@ func parseEscape(b []byte, final bool) (key, int, bool) {
 	}
 	switch b[1] {
 	case '[':
+		if len(b) > 2 && b[2] == '[' { // Linux console F1–F5: ESC [ [ A..E
+			if len(b) < 4 {
+				if final {
+					return key{kind: keyEsc}, 1, false
+				}
+				return key{}, 0, true
+			}
+			return key{kind: keyNone}, 4, false
+		}
 		// CSI: parameters/intermediates up to a final byte 0x40–0x7e.
 		for i := 2; i < len(b); i++ {
 			if b[i] >= 0x40 && b[i] <= 0x7e {
@@ -107,6 +119,12 @@ func parseEscape(b []byte, final bool) (key, int, bool) {
 				return key{kind: keyEsc}, 1, false
 			}
 			return key{}, 0, true
+		}
+		switch b[2] {
+		case 'c': // rxvt Ctrl-Right / Ctrl-Left
+			return key{kind: keyWordRight}, 3, false
+		case 'd':
+			return key{kind: keyWordLeft}, 3, false
 		}
 		return csiKey("", b[2]), 3, false
 	case '\r', '\n':
@@ -150,6 +168,14 @@ func csiKey(params string, final byte) key {
 			return key{kind: keyWordLeft}
 		}
 		return key{kind: keyLeft}
+	case 'a': // rxvt Shift-arrows
+		return key{kind: keyUp}
+	case 'b':
+		return key{kind: keyDown}
+	case 'c':
+		return key{kind: keyRight}
+	case 'd':
+		return key{kind: keyLeft}
 	case 'H':
 		return key{kind: keyHome}
 	case 'F':
@@ -162,7 +188,7 @@ func csiKey(params string, final byte) key {
 			}
 			return key{kind: keyEnter}
 		}
-		if code > 0 && code < 0x110000 && mod <= 2 {
+		if code > 0 && code < 0x110000 && mod <= 2 && !unicode.IsControl(rune(code)) {
 			return key{kind: keyRune, r: rune(code)}
 		}
 	case '~':

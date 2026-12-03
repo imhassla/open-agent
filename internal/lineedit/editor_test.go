@@ -168,14 +168,14 @@ func TestLayoutWrapsByWidth(t *testing.T) {
 	e.buf = []rune("0123456789abcdef")
 	e.pos = len(e.buf)
 	e.tokens = map[rune]*token{}
-	out, crow, ccol, erow, _ := e.layout(12)
-	if erow != 1 || crow != 1 || ccol != 6 || strings.Count(out, "\r\n") != 1 {
-		t.Fatalf("wrap: rows=%d cursor=%d,%d out=%q", erow, crow, ccol, out)
+	d := e.layout(12)
+	if len(d.rows) != 2 || d.crow != 1 || d.ccol != 6 {
+		t.Fatalf("wrap: rows=%q cursor=%d,%d", d.rows, d.crow, d.ccol)
 	}
 	e.buf = []rune("0123456789") // exactly fills the first row with the prompt
 	e.pos = len(e.buf)
-	_, crow, ccol, _, _ = e.layout(12)
-	if crow != 1 || ccol != 0 {
-		t.Fatalf("cursor after a full row goes to the next row: %d,%d", crow, ccol)
+	d = e.layout(12)
+	if d.crow != 1 || d.ccol != 0 {
+		t.Fatalf("cursor after a full row goes to the next row: %d,%d", d.crow, d.ccol)
 	}
 }

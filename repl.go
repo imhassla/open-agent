@@ -162,9 +162,17 @@ var errIdleInterrupt = errors.New("idle interrupt")
 // the last turn first, then an edited line. Ctrl-C on an empty line explains
 // how to quit, twice within 2s quits.
 func (s *session) editInput() (inputLine, bool) {
-	s.drainLines()
-	if len(s.pending) > 0 {
-		return s.nextLine()
+	// Bytes typed right after the last Enter (still in the editor) came
+	// before anything typed in cooked mode during the turn: run them first.
+	if !s.editor.HasPending() {
+		s.drainLines()
+		if len(s.pending) > 0 {
+			in, ok := s.nextLine()
+			if ok && in.err == nil && s.editor.History != nil && strings.TrimSpace(in.text) != "" {
+				s.editor.History.Add(strings.TrimSpace(in.text)) // ↑ finds type-ahead too
+			}
+			return in, ok
+		}
 	}
 	fmt.Fprintf(os.Stderr, "\n%s\n", s.dim(statusLine(s.deps, s.pin, s.manual, s.model, s.tokens, s.cost)))
 	s.tty.editing.Store(true)
@@ -1313,7 +1321,7 @@ func (s *session) slash(line string) bool {
 	case "/exit", "/quit", "/q":
 		return true
 	case "/help", "/?":
-		printSessionHelp()
+		printSessionHelp(s.editor != nil)
 	case "/skills":
 		runSkillInventory(fields[1:], os.Stdout, os.Stderr, false)
 	case "/reset":
@@ -1420,7 +1428,7 @@ func (s *session) slash(line string) bool {
 	return false
 }
 
-func printSessionHelp() {
+func printSessionHelp(editor bool) {
 	fmt.Print(`commands:
   (just type)               intent is auto-detected: ask · code-edit · orchestrate
   /ask | /code | /research  pin intent to a role (re-issue to return to auto)
@@ -1438,7 +1446,11 @@ func printSessionHelp() {
   /cost                     session token/cost total
   /help                     this help
   /exit                     quit (Ctrl-D also works)
-
+`)
+	if !editor {
+		return
+	}
+	fmt.Print(`
 input line:
   ←/→ Home/End (Ctrl-A/E)   move; Alt/Ctrl+←/→ by word; ↑/↓ lines, then history
   Enter                     send; "\" + Enter, Alt+Enter or Ctrl-J add a new line

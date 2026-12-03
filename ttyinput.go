@@ -70,6 +70,7 @@ func newEditor(in *ttyInput, color bool) *lineedit.Editor {
 		In: in.raw, Out: os.Stderr, Fd: int(os.Stdin.Fd()),
 		Prompt: "› ", PromptStyle: "1", Color: color,
 		Width:          termWidth,
+		Height:         termHeight,
 		History:        lineedit.OpenHistory(filepath.Join(homeDir(), ".open-agent", "input_history.jsonl"), 500),
 		Complete:       completeSlash,
 		ClipboardImage: lineedit.ClipboardImage,

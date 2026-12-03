@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -72,6 +73,7 @@ type Editor struct {
 	PromptStyle string // ANSI SGR code for the prompt ("" = plain)
 	Color       bool
 	Width       func() int
+	Height      func() int // terminal rows (an input taller than this scrolls in a window)
 	History     *History
 	// Complete returns completions for a slash-command prefix ("/mo" → "/model").
 	Complete func(prefix string) []string
@@ -89,9 +91,12 @@ type Editor struct {
 	cursorRow int
 	hint      string
 	kill      []rune
+	killTok   map[rune]*token // chips in the kill buffer (re-created on yank)
 	histIdx   int
 	draft     []rune
 	pending   []byte
+	pasteCont bool   // a bracketed paste timed out mid-way: its rest is still coming
+	lastPaste *token // the chip a continued paste appends to
 }
 
 type token struct {
@@ -106,7 +111,7 @@ const tokenBase = rune(0xF0000)
 
 func (e *Editor) cols() int {
 	if e.Width != nil {
-		if w := e.Width(); w > 10 {
+		if w := e.Width(); w >= 4 {
 			return w
 		}
 	}
@@ -121,7 +126,7 @@ func (e *Editor) write(s string) { io.WriteString(e.Out, s) }
 func (e *Editor) ReadLine(prefill string) (Result, error) {
 	e.buf, e.pos, e.hint, e.cursorRow = []rune(prefill), len([]rune(prefill)), "", 0
 	e.tokens, e.nextTok, e.pastes, e.images = map[rune]*token{}, tokenBase, 0, 0
-	e.histIdx, e.draft = -1, nil
+	e.histIdx, e.draft, e.lastPaste = -1, nil, nil
 	restore := e.enterRaw()
 	defer restore()
 	e.redraw()
@@ -139,9 +144,37 @@ func (e *Editor) ReadLine(prefill string) (Result, error) {
 	}
 }
 
+// HasPending reports whether input bytes are left over from the last
+// ReadLine (typed after its Enter) — they come before anything typed later.
+func (e *Editor) HasPending() bool { return len(e.pending) > 0 }
+
+// pasteWait bounds the wait for the rest of a bracketed paste; past it the
+// text so far is taken as a paste and the rest still joins it (pasteCont).
+const pasteWait = 5 * time.Second
+
 // nextKey returns the next complete key, reading more input as needed.
 func (e *Editor) nextKey() (key, error) {
 	for {
+		if e.pasteCont {
+			if i := strings.Index(string(e.pending), pasteEnd); i >= 0 {
+				text := string(e.pending[:i])
+				e.pending = e.pending[i+len(pasteEnd):]
+				e.pasteCont = false
+				return key{kind: keyPaste, text: text, cont: true}, nil
+			}
+			select {
+			case chunk, ok := <-e.In:
+				if !ok {
+					return key{}, io.EOF
+				}
+				e.pending = append(e.pending, chunk...)
+			case <-time.After(pasteWait):
+				text := string(e.pending)
+				e.pending = nil
+				return key{kind: keyPaste, text: text, cont: true}, nil
+			}
+			continue
+		}
 		if len(e.pending) > 0 {
 			k, n, more := parseKey(e.pending, false)
 			if !more {
@@ -157,6 +190,15 @@ func (e *Editor) nextKey() (key, error) {
 				e.pending = append(e.pending, chunk...)
 				continue
 			case <-time.After(e.escWait()):
+				if strings.HasPrefix(string(e.pending), pasteStart) {
+					// A paste paused for long: what arrived is a paste, and so
+					// is the rest — never replay it as keys (its "\r" line
+					// breaks would submit each line).
+					text := string(e.pending[len(pasteStart):])
+					e.pending = nil
+					e.pasteCont = true
+					return key{kind: keyPaste, text: text, partial: true}, nil
+				}
 				k, n, _ := parseKey(e.pending, true)
 				if n == 0 {
 					n = 1
@@ -177,8 +219,14 @@ func (e *Editor) nextKey() (key, error) {
 // a lone ESC (the Esc key), long inside a bracketed paste (a big paste arrives
 // in many reads).
 func (e *Editor) escWait() time.Duration {
-	if strings.HasPrefix(string(e.pending), pasteStart) {
-		return 2 * time.Second
+	p := string(e.pending)
+	switch {
+	case strings.HasPrefix(p, pasteStart):
+		return pasteWait
+	case len(p) < len(pasteStart) && strings.HasPrefix(pasteStart, p) && len(p) > 1:
+		return time.Second // "\x1b[20" — likely a paste start split across reads
+	case p[0] >= 0x80:
+		return 500 * time.Millisecond // a UTF-8 rune split across reads
 	}
 	return 40 * time.Millisecond
 }
@@ -232,7 +280,12 @@ func (e *Editor) handle(k key) (done bool, res Result, err error) {
 		e.complete()
 	case keyEsc:
 	case keyPaste:
-		e.paste(k.text)
+		if k.cont && e.lastPaste != nil {
+			e.lastPaste.text += normalizeNewlines(k.text)
+			e.lastPaste.label = pasteLabel(e.lastPaste.n, e.lastPaste.text)
+			break
+		}
+		e.paste(k.text, k.partial)
 	case keyCtrl:
 		return e.control(k.r)
 	}
@@ -269,6 +322,11 @@ func (e *Editor) control(c rune) (bool, Result, error) {
 		e.cut(e.wordLeft(), e.pos)
 	case 'y':
 		for _, r := range e.kill {
+			if t, ok := e.killTok[r]; ok {
+				c := *t // a fresh chip (the original may belong to an earlier input)
+				e.addToken(&c)
+				continue
+			}
 			e.insert(r)
 		}
 	case 'l':
@@ -317,6 +375,12 @@ func (e *Editor) cut(from, to int) {
 		return
 	}
 	e.kill = append([]rune(nil), e.buf[from:to]...)
+	e.killTok = map[rune]*token{}
+	for _, r := range e.kill {
+		if t, ok := e.tokens[r]; ok {
+			e.killTok[r] = t
+		}
+	}
 	e.removeRange(from, to)
 }
 
@@ -464,24 +528,38 @@ func commonPrefix(ss []string) string {
 // pasteChipChars: a single-line paste longer than this becomes a chip.
 const pasteChipChars = 800
 
-func (e *Editor) paste(text string) {
-	text = strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
-	if img, ok := imageFromPath(text); ok {
-		e.addImage(img)
-		return
-	}
+func normalizeNewlines(s string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
+}
+
+func pasteLabel(n int, text string) string {
 	lines := strings.Count(strings.TrimRight(text, "\n"), "\n") + 1
-	if lines > 1 || len(text) > pasteChipChars {
-		e.pastes++
-		label := fmt.Sprintf("[Pasted text #%d +%d lines]", e.pastes, lines)
-		if lines == 1 {
-			label = fmt.Sprintf("[Pasted text #%d, %d chars]", e.pastes, len([]rune(text)))
+	if lines == 1 {
+		return fmt.Sprintf("[Pasted text #%d, %d chars]", n, len([]rune(text)))
+	}
+	return fmt.Sprintf("[Pasted text #%d +%d lines]", n, lines)
+}
+
+// paste inserts pasted text: an image path attaches the image; multi-line,
+// long or partial (still arriving) text becomes a chip; a short line is
+// typed in, minus control characters.
+func (e *Editor) paste(text string, partial bool) {
+	text = normalizeNewlines(text)
+	if !partial {
+		if img, ok := imageFromPath(text); ok {
+			e.addImage(img)
+			return
 		}
-		e.addToken(&token{label: label, text: text})
+	}
+	if partial || strings.Contains(strings.TrimRight(text, "\n"), "\n") || len(text) > pasteChipChars {
+		e.pastes++
+		t := &token{label: pasteLabel(e.pastes, text), text: text, n: e.pastes}
+		e.addToken(t)
+		e.lastPaste = t
 		return
 	}
-	for _, r := range text {
-		if r == '\t' || r >= 0x20 {
+	for _, r := range strings.TrimRight(text, "\n") {
+		if r == '\t' || !unicode.IsControl(r) {
 			e.insert(r)
 		}
 	}
@@ -529,7 +607,11 @@ func imageFromPath(text string) (Image, bool) {
 	p = strings.ReplaceAll(p, `\ `, " ")
 	if strings.HasPrefix(p, "file://") {
 		p = strings.TrimPrefix(p, "file://")
+		if u, err := url.PathUnescape(p); err == nil {
+			p = u
+		}
 	}
+	p = strings.ReplaceAll(p, `'\''`, "'")
 	if strings.HasPrefix(p, "~/") {
 		if home, err := os.UserHomeDir(); err == nil {
 			p = filepath.Join(home, p[2:])
@@ -570,7 +652,8 @@ func (e *Editor) submit() Result {
 	}
 	res.Text = b.String()
 	if e.History != nil && strings.TrimSpace(res.Text) != "" && len(res.Images) == 0 {
-		e.History.Add(res.Text)
+		// Pasted text (logs, keys, configs) stays in memory, off the disk.
+		e.History.add(res.Text, res.Pastes == 0)
 	}
 	return res
 }
