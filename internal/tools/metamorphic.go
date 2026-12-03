@@ -124,9 +124,6 @@ func changedTestFiles(root string) []string {
 	if err != nil {
 		return nil
 	}
-	if err != nil {
-		return nil
-	}
 	var out []string
 	for path := range st {
 		if isAnyTestFile(path) || isGoTestFile(path) {

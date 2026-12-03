@@ -34,9 +34,6 @@ func TestTamperCheck(ctx context.Context, root, command string, timeoutSec int) 
 	if err != nil {
 		return false, false
 	}
-	if err != nil {
-		return false, false
-	}
 	touched := false
 	for path, s := range st {
 		if !isGoTestFile(path) {

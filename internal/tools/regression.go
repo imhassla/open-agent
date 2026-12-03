@@ -35,9 +35,6 @@ func RegressionCheck(ctx context.Context, root string, timeoutSec int) (regresse
 	if err != nil {
 		return nil, false
 	}
-	if err != nil {
-		return nil, false
-	}
 	wtRoot := wt.Filesystem.Root()
 	if _, err := os.Stat(filepath.Join(wtRoot, "go.mod")); err != nil {
 		return nil, false // not a Go module at the worktree root

@@ -37,15 +37,9 @@ func HardcodeCheck(root string) (hardcoded bool, evidence string, ran bool) {
 	if err != nil {
 		return false, "", false
 	}
-	if err != nil {
-		return false, "", false
-	}
 
 	var changedSource []string
-	for path, s := range st {
-		if s.Worktree == '?' && s.Staging == '?' {
-			// untracked: still a change the worker made
-		}
+	for path := range st {
 		if isAnyTestFile(path) || isTestData(path) || isGoTestFile(path) {
 			continue
 		}
