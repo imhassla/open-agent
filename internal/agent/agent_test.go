@@ -725,3 +725,16 @@ func TestReasoningDetailsSurviveHistory(t *testing.T) {
 		t.Fatal("assistant tool-call message not found in second call's history")
 	}
 }
+
+// Re-registering a name replaces the tool in place: it must never be listed
+// twice (providers reject duplicate tool names, and every duplicate is paid for
+// in the tool prefix of every request).
+func TestRegisterReplacesWithoutDuplicating(t *testing.T) {
+	r := NewRegistry()
+	def := llm.Tool{Type: "function", Function: llm.ToolFunction{Name: "dup"}}
+	r.Register(Tool{Def: def})
+	r.Register(Tool{Def: def})
+	if n := len(r.Defs()); n != 1 {
+		t.Fatalf("Defs() has %d entries for one name, want 1", n)
+	}
+}

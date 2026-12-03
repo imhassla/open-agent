@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -21,11 +23,20 @@ var reToolUnsafe = regexp.MustCompile(`[^a-zA-Z0-9_-]`)
 // handler still dispatches by the ORIGINAL MCP tool name, so this only affects the
 // name advertised to the model.
 func sanitizeToolName(s string) string {
-	s = reToolUnsafe.ReplaceAllString(s, "_")
-	if len(s) > 64 {
-		s = s[:64]
+	clean := reToolUnsafe.ReplaceAllString(s, "_")
+	if clean == s && len(clean) <= 64 {
+		return clean
 	}
-	return s
+	// Replacing and truncating is not injective ("a.b" and "a?b" both become
+	// "a_b"), and a collision would silently overwrite one tool with another in
+	// the registry — so any name that had to change gets a short hash of the
+	// ORIGINAL appended.
+	sum := sha256.Sum256([]byte(s))
+	suffix := "_" + hex.EncodeToString(sum[:])[:12]
+	if limit := 64 - len(suffix); len(clean) > limit {
+		clean = clean[:limit]
+	}
+	return clean + suffix
 }
 
 // RegisterMCP registers every tool advertised by the given MCP clients into the

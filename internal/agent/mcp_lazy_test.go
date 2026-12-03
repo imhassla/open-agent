@@ -201,6 +201,25 @@ func TestRegisterMCPEagerUnchanged(t *testing.T) {
 	}
 }
 
+func TestSanitizeToolNameAvoidsCollisions(t *testing.T) {
+	pairs := [][2]string{
+		{"server/name__tool", "server?name__tool"},
+		{strings.Repeat("a", 70) + "x", strings.Repeat("a", 70) + "y"},
+	}
+	for _, pair := range pairs {
+		gotA, gotB := sanitizeToolName(pair[0]), sanitizeToolName(pair[1])
+		if gotA == gotB {
+			t.Fatalf("distinct names collided: %q", gotA)
+		}
+		if len(gotA) > 64 || len(gotB) > 64 {
+			t.Fatalf("name exceeds provider limit: %q %q", gotA, gotB)
+		}
+	}
+	if got := sanitizeToolName("plain_name"); got != "plain_name" {
+		t.Fatalf("unchanged safe name = %q", got)
+	}
+}
+
 func TestFilterMCPServers(t *testing.T) {
 	servers := []tools.MCPServer{{Name: "pdfcraft"}, {Name: "vectorcraft"}, {Name: "gridcraft"}}
 	kept, missing := tools.FilterMCPServers(servers, []string{"gridcraft", " pdfcraft ", "nope"})
