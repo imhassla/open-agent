@@ -4,12 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/imhassla/open-agent/internal/agent"
 	"github.com/imhassla/open-agent/internal/budget"
 	"github.com/imhassla/open-agent/internal/event"
 	"github.com/imhassla/open-agent/internal/skills"
 )
+
+// noOpFailureMarker is the stable prefix of noChangeFeedback as it appears in a
+// task's final verification error.
+const noOpFailureMarker = "your change was never written to disk"
 
 // maxReplanDepth bounds how deep a failed task may be re-decomposed. One level is
 // the meaningful case (try a different decomposition once); deeper recursion is a
@@ -76,6 +81,15 @@ func runTaskWithReplan(ctx context.Context, d *Deps, t Task, inputs map[string]A
 	}
 	if over, _ := bud.Exhausted(); over {
 		return art, err // no budget left to try an alternative
+	}
+	// A task whose every attempt (including the escalated retry) wrote NOTHING
+	// is not a decomposition problem: a sub-plan hands the same goal to the
+	// worker pool, which has already failed to apply anything, including on
+	// the escalated retry. (Trace corpus: 23 replans, 2 accepted; the one that
+	// followed a no-op failed.)
+	if strings.Contains(err.Error(), noOpFailureMarker) {
+		d.Emit.Emit(event.Event{Kind: "task", TaskID: t.ID, Text: "verify-exhausted on a no-op (nothing written); not replanning"})
+		return art, err
 	}
 
 	d.Emit.Emit(event.Event{Kind: "task", TaskID: t.ID, Text: "verify-exhausted; replanning"})
