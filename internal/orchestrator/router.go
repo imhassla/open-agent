@@ -39,10 +39,13 @@ const (
 	FamilyOpenAI   Family = "openai"
 	FamilyTencent  Family = "tencent"
 	FamilyXiaomi   Family = "xiaomi"
+	FamilyLean     Family = "lean"
 )
 
-// DefaultFamily is used when none is specified.
-const DefaultFamily = FamilyKimi
+// DefaultFamily is used when none is specified. lean (2026-12-03) won a
+// controlled bake-off on open-agent's own code: gpt-6-luna orchestrating at high
+// effort, deepseek-v4.1-flash executing at low — see familyModels[FamilyLean].
+const DefaultFamily = FamilyLean
 
 // Route is the resolved configuration for a role.
 type Route struct {
@@ -222,6 +225,23 @@ var familyModels = map[Family]map[Role]string{
 	},
 	// OpenAI: single-slug family — the luna tier is worker-priced post the 2026-08
 	// price cut and serves every role; terra/sol stay pin-only premium.
+	// lean is a deliberately CROSS-provider family: the cheapest reliable thinker
+	// orchestrates, the cheapest reliable executor codes. Measured 2026-12-03:
+	// - do (todo CLI, hidden 15-check test): a luna-only run matched the old
+	//   default's result at 1/5 the cost ($0.016 vs $0.079).
+	// - fixer bake-off (3 real open-agent defects × 2 reps, hidden behavioral
+	//   tests): deepseek-v4.1-flash at low effort fixed 6/6 at $0.0095/fix with
+	//   the smallest diffs; luna 4/6 (both reps of the subtle bounded-capture fix
+	//   wrong), tencent 5/6, qwen3-coder-next 5/6 at 4× the cost; deepseek at
+	//   high effort was no better and 2.7× pricier.
+	FamilyLean: {
+		RoleCode:     llm.DeepSeekCoder,
+		RoleAsk:      llm.OpenAILuna,
+		RoleResearch: llm.OpenAILuna,
+		RolePlan:     llm.OpenAILuna,
+		RoleJudge:    llm.OpenAILuna,
+		RoleCheap:    llm.DeepSeekCheap,
+	},
 	FamilyOpenAI: {
 		RoleCode:     llm.OpenAILuna,
 		RoleAsk:      llm.OpenAILuna,
@@ -287,9 +307,17 @@ func RoutesFor(f Family) map[Role]Route {
 		// Adaptive prompt/sampling adjustments are NOT baked in here: the route's
 		// model is only a prior (the ladder may substitute at pick time), so
 		// BuildWorker applies adaptiveForModel to the RESOLVED slug instead.
-		out[role] = Route{Model: liveRouteModel(models, role), System: sys}
+		out[role] = Route{Model: liveRouteModel(models, role), System: sys, Effort: familyEffort[f][role]}
 	}
 	return out
+}
+
+// familyEffort is a family's default reasoning effort per role (absent = the
+// provider default). --plan-effort / --effort override it run-wide. The level
+// rides on the ROLE, not the model: if the ladder substitutes another model it
+// still gets the effort, and models without the knob ignore it.
+var familyEffort = map[Family]map[Role]string{
+	FamilyLean: {RolePlan: "high", RoleCode: "low", RoleCheap: "low"},
 }
 
 // KnownRole reports whether r is a routable role.
@@ -306,7 +334,7 @@ func KnownFamily(f Family) bool {
 
 // Families returns the supported family names (for help/UX).
 func Families() []Family {
-	return []Family{FamilyKimi, FamilyGLM, FamilyGoogle, FamilyGrok, FamilyDeepSeek, FamilyQwen, FamilyMiniMax, FamilyMistral, FamilyOpenAI, FamilyTencent, FamilyXiaomi}
+	return []Family{FamilyLean, FamilyKimi, FamilyGLM, FamilyGoogle, FamilyGrok, FamilyDeepSeek, FamilyQwen, FamilyMiniMax, FamilyMistral, FamilyOpenAI, FamilyTencent, FamilyXiaomi}
 }
 
 const (

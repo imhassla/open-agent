@@ -199,7 +199,9 @@ func MakePlanConsensusWithRequest(ctx context.Context, d *Deps, goal string, req
 		} else if len(fams) == 1 {
 			rt.Model = d.pickModel(RolePlan, planClass, rt.Model, "")
 		}
-		rt.Effort = d.PlanEffort
+		if d.PlanEffort != "" {
+			rt.Effort = d.PlanEffort
+		}
 		wg.Add(1)
 		go func(i int, rt Route) {
 			defer wg.Done()
@@ -569,18 +571,41 @@ func judgePlans(ctx context.Context, d *Deps, goal, reference string, cands []fa
 	return cands[parsePlanChoice(resp.Message.Content, len(cands))].plan
 }
 
-// judgeModelExcluding returns a RoleJudge model from a family not in exclude (and
-// not the default fallback collision), or "" if every family is excluded.
+// judgeModelExcluding returns a RoleJudge model independent of every excluded
+// family, or "" if none is. Independence is by PROVIDER, not family name: the
+// composite lean family runs openai and deepseek models, so the openai family's
+// judge (the same luna) would otherwise grade lean's own plan.
 func judgeModelExcluding(exclude map[Family]bool) string {
+	used := map[string]bool{}
+	for f := range exclude {
+		for p := range familyProviders(f) {
+			used[p] = true
+		}
+	}
 	for _, f := range Families() {
 		if exclude[f] {
 			continue
 		}
-		if r, ok := RoutesFor(f)[RoleJudge]; ok && r.Model != "" {
+		if r, ok := RoutesFor(f)[RoleJudge]; ok && r.Model != "" && !used[modelProvider(r.Model)] {
 			return r.Model
 		}
 	}
 	return ""
+}
+
+// modelProvider is the provider prefix of a slug ("openai/gpt-6-luna" → "openai").
+func modelProvider(slug string) string {
+	p, _, _ := strings.Cut(slug, "/")
+	return p
+}
+
+// familyProviders is the set of providers a family's routes run on.
+func familyProviders(f Family) map[string]bool {
+	out := map[string]bool{}
+	for _, m := range familyModels[f] {
+		out[modelProvider(m)] = true
+	}
+	return out
 }
 
 // parsePlanChoice extracts a 1-based {"choice": n} into a 0-based index clamped to

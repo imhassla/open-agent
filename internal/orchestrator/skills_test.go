@@ -1031,6 +1031,7 @@ func TestPlanConsensusJudgeReceivesSkillRequirementsAsTaskEvidence(t *testing.T)
 	original := "Use /workflow to research the archive and then write a report"
 	var planners, judges, loads atomic.Int32
 	firstModel := RoutesFor(FamilyKimi)[RolePlan].Model
+	var candidates []Family // set once d exists; read by the judge check below
 	model := &inspectSkillModel{inspect: func(msgs []llm.Message, opts llm.ChatOptions) (*llm.Response, error) {
 		var user strings.Builder
 		for _, msg := range msgs {
@@ -1046,9 +1047,9 @@ func TestPlanConsensusJudgeReceivesSkillRequirementsAsTaskEvidence(t *testing.T)
 		}
 		if strings.Contains(msgs[0].Content, "strict planning reviewer") {
 			judges.Add(1)
-			for _, f := range []Family{FamilyKimi, FamilyGLM} {
-				if opts.Model == RoutesFor(f)[RoleJudge].Model {
-					t.Error("judge reused a candidate's family")
+			for _, f := range candidates {
+				if familyProviders(f)[modelProvider(opts.Model)] {
+					t.Errorf("judge %s shares a provider with candidate family %s", opts.Model, f)
 				}
 			}
 			if !strings.Contains(msgs[0].Content, "each code task verifiable, exactly one final synthesizer") || strings.Contains(msgs[0].Content, body) {
@@ -1074,6 +1075,7 @@ func TestPlanConsensusJudgeReceivesSkillRequirementsAsTaskEvidence(t *testing.T)
 	}}
 	d := testDeps(t, model)
 	d.Family = FamilyKimi
+	candidates = planFamilies(d, 2)
 	d.Emit = event.NewBus(func(ev event.Event) {
 		if ev.Kind == "skill_load" {
 			loads.Add(1)

@@ -757,9 +757,11 @@ Commands:
   (no command) → interactive code session
 
 Flags:
-  -f, --family <name>  Model family: kimi (default), glm, google, grok, deepseek, qwen,
-                       minimax, mistral, openai, tencent, xiaomi (the family is the router's cold-start prior
-                       and the static route set under --no-route)
+  -f, --family <name>  Model family: lean (default — gpt-6-luna orchestrates at high
+                       effort, deepseek-v4.1-flash executes at low), kimi, glm, google,
+                       grok, deepseek, qwen, minimax, mistral, openai, tencent, xiaomi
+                       (the family is the router's cold-start prior and the static
+                       route set under --no-route)
   -m, --model <slug>   Override the model for a single-role run
   -v, --verbose        Show tool calls and token/cost summary
       --steps <n>      Max agent steps (default 50; for "do", global budget default 150)
@@ -829,13 +831,21 @@ In an interactive session, type /help for commands (including /family).
 
 func listModels() {
 	for _, fam := range orchestrator.Families() {
-		fmt.Printf("family %q:\n", fam)
+		mark := ""
+		if fam == orchestrator.DefaultFamily {
+			mark = " (default)"
+		}
+		fmt.Printf("family %q%s:\n", fam, mark)
 		routes := orchestrator.RoutesFor(fam)
 		for _, role := range []orchestrator.Role{
 			orchestrator.RoleCode, orchestrator.RoleAsk, orchestrator.RoleResearch,
 			orchestrator.RolePlan, orchestrator.RoleJudge, orchestrator.RoleCheap,
 		} {
-			fmt.Printf("  %-9s %s\n", role, routes[role].Model)
+			effort := ""
+			if e := routes[role].Effort; e != "" {
+				effort = "  @" + e
+			}
+			fmt.Printf("  %-9s %s%s\n", role, routes[role].Model, effort)
 		}
 	}
 	// Fault profile: HOW models misuse tools in recent runs (recovered errors

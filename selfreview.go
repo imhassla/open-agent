@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -79,15 +80,11 @@ type verdictTrace struct {
 // but noisy (it flagged intended behavior and misread an invariant), so nothing
 // is trusted until an independent pass fails to refute it.
 func runSelfReview(deps *orchestrator.Deps, opts options, focus string) {
-	reviewEffort = opts.planEffort
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	start := time.Now()
 
-	model := opts.model
-	if model == "" {
-		model = llm.GLMCoder // fast + capable code reader (override with -m for a slower/stronger reviewer)
-	}
+	model := reviewerFor(deps, opts)
 	bud := budget.New(0, opts.maxTokens, opts.maxCostUSD, opts.deadline)
 
 	scope := "the whole codebase"
@@ -413,6 +410,23 @@ func readOnlyAgent(client llm.Doer, model, system string, bud *budget.Budget, ve
 	reg.Remove("write_file", "edit_file")
 	return &agent.Agent{Client: client, Model: model, System: system, Registry: reg, MaxSteps: maxSteps, Budget: bud, Verbose: verbose, Label: label,
 		ReasoningEffort: reviewEffort}
+}
+
+// reviewerFor picks the model of the reviewer/verifiers and sets reviewEffort.
+// -m wins. Otherwise a family that configures its planner's effort (lean: luna
+// at high) reviews with that planner — the same "cheap thinker" that
+// orchestrates do — while every other family keeps the fast GLM code reader.
+// --plan-effort overrides the effort either way.
+func reviewerFor(deps *orchestrator.Deps, opts options) string {
+	reviewEffort = opts.planEffort
+	if opts.model != "" {
+		return opts.model
+	}
+	if rt := orchestrator.RoutesFor(deps.Family)[orchestrator.RolePlan]; rt.Effort != "" {
+		reviewEffort = cmp.Or(opts.planEffort, rt.Effort)
+		return rt.Model
+	}
+	return llm.GLMCoder // fast + capable code reader (override with -m for a slower/stronger reviewer)
 }
 
 // reviewEffort is the reasoning effort of the read-only THINKING roles of

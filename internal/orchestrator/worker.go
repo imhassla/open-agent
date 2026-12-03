@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -238,7 +239,7 @@ func BuildWorker(role Role, d *Deps, o Options) (*agent.Agent, error) {
 		CompactModel:    compactModel,
 		System:          rt.System + addendum,
 		Temperature:     samp.Temp,
-		ReasoningEffort: d.WorkerEffort,
+		ReasoningEffort: cmp.Or(d.WorkerEffort, rt.Effort),
 		TopP:            samp.TopP,
 		TopK:            samp.TopK,
 		Preamble:        preamble,

@@ -95,8 +95,8 @@ func TestBuildWorkerParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ag.Model != llm.ModelFlagship {
-		t.Errorf("ask model = %q, want %q", ag.Model, llm.ModelFlagship)
+	if ag.Model != llm.OpenAILuna {
+		t.Errorf("ask model = %q, want the default (lean) family's %q", ag.Model, llm.OpenAILuna)
 	}
 	res, err := ag.Run(context.Background(), "hi")
 	if err != nil {
@@ -280,5 +280,44 @@ func TestRegistryForResearchReadOnly(t *testing.T) {
 		if names[banned] {
 			t.Errorf("research (read-only) must NOT have %q", banned)
 		}
+	}
+}
+
+// The lean family's per-role effort reaches workers; a run-wide --effort wins.
+func TestLeanRouteEffort(t *testing.T) {
+	d := testDeps(t, &fakeDoer{})
+	d.Family = FamilyLean
+	ag, err := BuildWorker(RoleCode, d, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ag.Model != llm.DeepSeekCoder || ag.ReasoningEffort != "low" {
+		t.Errorf("lean code worker = %s @ %q, want %s @ low", ag.Model, ag.ReasoningEffort, llm.DeepSeekCoder)
+	}
+	if rt := RoutesFor(FamilyLean)[RolePlan]; rt.Model != llm.OpenAILuna || rt.Effort != "high" {
+		t.Errorf("lean plan route = %s @ %q, want luna @ high", rt.Model, rt.Effort)
+	}
+	d.WorkerEffort = "medium"
+	if ag, _ = BuildWorker(RoleCode, d, Options{}); ag.ReasoningEffort != "medium" {
+		t.Errorf("--effort must override the route default, got %q", ag.ReasoningEffort)
+	}
+	d.Family = FamilyKimi
+	d.WorkerEffort = ""
+	if ag, _ = BuildWorker(RoleCode, d, Options{}); ag.ReasoningEffort != "" {
+		t.Errorf("families without a configured effort send none, got %q", ag.ReasoningEffort)
+	}
+}
+
+// A judge for the composite lean family must come from a provider lean does not
+// run (not openai's luna, not deepseek) — family names alone would allow it.
+func TestJudgeIndependentByProvider(t *testing.T) {
+	jm := judgeModelExcluding(map[Family]bool{FamilyLean: true})
+	if p := modelProvider(jm); jm == "" || p == "openai" || p == "deepseek" {
+		t.Errorf("judge for lean = %q, want a provider lean does not use", jm)
+	}
+	d := testDeps(t, &fakeDoer{})
+	d.Family = FamilyLean
+	if p := modelProvider(d.crossFamilyJudgeModel()); p == "openai" || p == "deepseek" {
+		t.Errorf("cross-family judge for lean shares its provider: %s", d.crossFamilyJudgeModel())
 	}
 }

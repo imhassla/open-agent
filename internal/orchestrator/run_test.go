@@ -234,8 +234,8 @@ func TestRunMultiModel(t *testing.T) {
 	}
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
-	if !rec.seen[llm.ModelFlagship] || !rec.seen[llm.ModelCoder] {
-		t.Fatalf("expected ModelFlagship (ask) and ModelCoder (code) on the wire, saw %v", rec.seen)
+	if !rec.seen[llm.OpenAILuna] || !rec.seen[llm.DeepSeekCoder] {
+		t.Fatalf("expected the default (lean) family's ask (luna) and code (deepseek) models on the wire, saw %v", rec.seen)
 	}
 }
 

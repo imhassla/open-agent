@@ -79,6 +79,11 @@
 "pass_rate": 0.564649,
 "samples": 7
 },
+"code|deepseek/deepseek-v4.1-flash-1017": {
+"avg_cost": 0.0095,
+"pass_rate": 1,
+"samples": 6
+},
 "code|minimax/minimax-m3": {
 "avg_cost": 0.007338671907233999,
 "pass_rate": 0.7899999999999999,

@@ -34,7 +34,6 @@ type improveResult struct {
 // Publication-grade regression (the bench matrix) deliberately stays outside:
 // that is `make preflight`'s job.
 func runImprove(deps *orchestrator.Deps, opts options, focus string) {
-	reviewEffort = opts.planEffort
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	start := time.Now()
@@ -52,10 +51,7 @@ func runImprove(deps *orchestrator.Deps, opts options, focus string) {
 		os.Exit(2)
 	}
 
-	model := opts.model
-	if model == "" {
-		model = llm.GLMCoder
-	}
+	model := reviewerFor(deps, opts)
 	bud := budget.New(0, opts.maxTokens, opts.maxCostUSD, opts.deadline)
 	scope := "the whole codebase"
 	if focus != "" {

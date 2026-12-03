@@ -321,12 +321,9 @@ func (d *Deps) CheapModel() string {
 // self-grading bias). Falls back to the active family's judge model.
 func (d *Deps) crossFamilyJudgeModel() string {
 	if !d.singleFamily() {
-		for _, f := range Families() {
-			if f != d.Family {
-				if r, ok := RoutesFor(f)[RoleJudge]; ok {
-					return r.Model
-				}
-			}
+		// Same provider-level independence as judgeModelExcluding.
+		if m := judgeModelExcluding(map[Family]bool{d.Family: true}); m != "" {
+			return m
 		}
 	}
 	if r, ok := d.route(RoleJudge); ok {
