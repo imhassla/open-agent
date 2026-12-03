@@ -12,6 +12,7 @@ import (
 	"github.com/imhassla/open-agent/internal/agent"
 	"github.com/imhassla/open-agent/internal/budget"
 	"github.com/imhassla/open-agent/internal/llm"
+	"github.com/imhassla/open-agent/internal/memory"
 	"github.com/imhassla/open-agent/internal/skills"
 	"github.com/imhassla/open-agent/internal/telemetry"
 )
@@ -228,6 +229,17 @@ func BuildWorker(role Role, d *Deps, o Options) (*agent.Agent, error) {
 	}
 	agent.GateEdits(reg, o.ApproveEdit)
 
+	// Memory is consulted HERE, before the first call, instead of asking the model
+	// to spend a step on memory_retrieve (traces: that call matched nothing in
+	// 57/57 runs). Only entries relevant to the task cost prompt space; an empty
+	// store gets a one-liner so the model still knows memory_store exists.
+	system := rt.System + addendum
+	if d.Mem != nil {
+		if note := memoryPrompt(d.Mem, workerTask(o)); note != "" {
+			system += "\n\n" + note
+		}
+	}
+
 	worker := &agent.Agent{
 		Client: d.Client,
 		// Apply guard (gated code tasks only): enforced via Options.RequireApply, which
@@ -237,7 +249,7 @@ func BuildWorker(role Role, d *Deps, o Options) (*agent.Agent, error) {
 		RequireApply:    o.RequireApply && role == RoleCode,
 		Model:           model,
 		CompactModel:    compactModel,
-		System:          rt.System + addendum,
+		System:          system,
 		Temperature:     samp.Temp,
 		ReasoningEffort: cmp.Or(d.WorkerEffort, rt.Effort),
 		TopP:            samp.TopP,
@@ -255,4 +267,93 @@ func BuildWorker(role Role, d *Deps, o Options) (*agent.Agent, error) {
 		worker.ConfigureSkills(catalog, o.Request, o.InheritedRequest)
 	}
 	return worker, nil
+}
+
+// workerTask returns the task text the worker will receive. A delegated request
+// carries the original instructions; without one the task is the Run argument,
+// which BuildWorker cannot see, so the prompt falls back to store-wide recall.
+func workerTask(o Options) string {
+	if o.Request != nil {
+		return o.Request.Instructions
+	}
+	return ""
+}
+
+// memoryPrompt renders the memory section appended to a worker's system prompt.
+// It replaces the old "call memory_retrieve at the start" instruction: the
+// relevant entries are injected up front, so the model spends no step on an
+// empty recall. An empty store gets a single memory_store sentence (no retrieve
+// nudge); a non-empty store with no task-relevant hits gets only the availability
+// sentence.
+func memoryPrompt(mem *memory.Store, task string) string {
+	all, err := mem.List("")
+	if err != nil {
+		return ""
+	}
+	if len(all) == 0 {
+		return "You can call memory_store to save durable facts worth keeping for future sessions."
+	}
+	const available = "You can call memory_retrieve to search this store and memory_store to save durable facts worth keeping."
+	entries := recallForTask(mem, task)
+	if len(entries) == 0 {
+		return available
+	}
+	var b strings.Builder
+	b.WriteString("Relevant memory from earlier sessions:")
+	for _, e := range entries {
+		fmt.Fprintf(&b, "\n- %s: %s", e.Key, e.Value)
+	}
+	b.WriteString("\n" + available)
+	return b.String()
+}
+
+// recallForTask looks up at most 5 stored entries relevant to the task: an entry
+// matches when a task keyword occurs in its key/value/tags (the same substring
+// ranking the memory_retrieve tool uses). It reads via List rather than Retrieve
+// so building a worker never bumps hit counters or rewrites the store.
+func recallForTask(mem *memory.Store, task string) []memory.Entry {
+	kws := taskKeywords(task)
+	if len(kws) == 0 {
+		return nil
+	}
+	all, err := mem.List("")
+	if err != nil {
+		return nil
+	}
+	var out []memory.Entry
+	for _, e := range all {
+		hay := strings.ToLower(e.Key + " " + e.Value + " " + strings.Join(e.Tags, " "))
+		for _, kw := range kws {
+			if strings.Contains(hay, kw) {
+				out = append(out, e)
+				break
+			}
+		}
+		if len(out) == 5 {
+			break
+		}
+	}
+	return out
+}
+
+// taskKeywords picks the distinct, lowercase words of the task worth searching
+// memory for — long enough to be discriminative, minus the usual filler.
+func taskKeywords(task string) []string {
+	stop := map[string]bool{"the": true, "and": true, "that": true, "this": true, "with": true,
+		"from": true, "into": true, "your": true, "when": true, "then": true, "only": true,
+		"have": true, "must": true, "each": true, "keep": true, "file": true, "code": true}
+	var out []string
+	seen := map[string]bool{}
+	for _, w := range strings.Fields(strings.ToLower(task)) {
+		w = strings.Trim(w, "`.,:;()[]{}\"'")
+		if len(w) < 5 || stop[w] || seen[w] {
+			continue
+		}
+		seen[w] = true
+		out = append(out, w)
+		if len(out) == 8 {
+			break
+		}
+	}
+	return out
 }

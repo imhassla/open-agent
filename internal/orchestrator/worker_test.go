@@ -12,6 +12,7 @@ import (
 	"github.com/imhassla/open-agent/internal/llm"
 	"github.com/imhassla/open-agent/internal/memory"
 	"github.com/imhassla/open-agent/internal/rating"
+	"github.com/imhassla/open-agent/internal/skills"
 	"github.com/imhassla/open-agent/internal/telemetry"
 )
 
@@ -319,5 +320,55 @@ func TestJudgeIndependentByProvider(t *testing.T) {
 	d.Family = FamilyLean
 	if p := modelProvider(d.crossFamilyJudgeModel()); p == "openai" || p == "deepseek" {
 		t.Errorf("cross-family judge for lean shares its provider: %s", d.crossFamilyJudgeModel())
+	}
+}
+
+// An empty memory store must not tell the worker to spend a step on
+// memory_retrieve (traces: it matched nothing in 57/57 calls); it only advertises
+// memory_store so durable facts can still be saved.
+func TestBuildWorkerEmptyMemoryPrompt(t *testing.T) {
+	d := testDeps(t, &fakeDoer{})
+	ag, err := BuildWorker(RoleCode, d, Options{Request: &skills.Request{Instructions: "refactor the parser"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(ag.System, "memory_retrieve at the start") {
+		t.Errorf("system prompt still asks for an up-front memory_retrieve:\n%s", ag.System)
+	}
+	if strings.Contains(ag.System, "Relevant memory from earlier sessions:") {
+		t.Error("empty store must not inject a relevant-memory list")
+	}
+	if !strings.Contains(ag.System, "memory_store") {
+		t.Errorf("empty store should still advertise memory_store:\n%s", ag.System)
+	}
+}
+
+// A stored entry relevant to the task is injected into the system prompt before
+// the first call, so the worker does not need a recall step at all.
+func TestBuildWorkerRelevantMemoryPrompt(t *testing.T) {
+	d := testDeps(t, &fakeDoer{})
+	if err := d.Mem.Store("build-command", "run make check before claiming success", []string{"build"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Mem.Store("user-pref-style", "tabs over spaces", nil); err != nil {
+		t.Fatal(err)
+	}
+	ag, err := BuildWorker(RoleCode, d, Options{Request: &skills.Request{Instructions: "fix the build command wrapper"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(ag.System, "Relevant memory from earlier sessions:") {
+		t.Fatalf("missing relevant-memory section:\n%s", ag.System)
+	}
+	if !strings.Contains(ag.System, "run make check before claiming success") {
+		t.Errorf("relevant entry text missing from system prompt:\n%s", ag.System)
+	}
+	if strings.Contains(ag.System, "tabs over spaces") {
+		t.Errorf("irrelevant entry leaked into the system prompt:\n%s", ag.System)
+	}
+	// Both memory tools stay registered exactly as before.
+	names := toolNames(ag.Registry)
+	if !names["memory_retrieve"] || !names["memory_store"] {
+		t.Errorf("memory tools must stay registered, got %v", names)
 	}
 }

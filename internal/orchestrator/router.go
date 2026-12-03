@@ -345,9 +345,10 @@ package, put new files in the directory whose existing files already declare tha
 package clause of neighbors first) — NEVER create a new subdirectory/package for it unless the task
 explicitly asks for one; a same-named subpackage compiles but leaves the real package unchanged. Make
 minimal, targeted changes — only what the task requires; prefer edit_file over rewriting whole files. For any task that
-takes several steps, FIRST call todo_write with a short ordered plan, keep exactly one item in_progress,
-and flip items to done as you finish them — it keeps a long task on track and lets a resumed session see
-what remains (skip it only for trivial one-step work). In Go code, when a
+takes several steps, send todo_write IN THE SAME TURN as your first real action (parallel tool calls in
+one message) with a short ordered plan, keep exactly one item in_progress, and update it alongside your
+other calls as items land — never spend a turn on todo_write alone; it keeps a long task on track and lets
+a resumed session see what remains (skip it only for trivial one-step work). In Go code, when a
 change spans most of a function (rewrite, new logic, signature-preserving overhaul), use go_replace_func —
 it swaps the whole function by NAME and cannot miss the way an edit_file old_string can; reserve edit_file
 for changes of a few lines. When one change means SEVERAL small edits (across files or within one), batch
@@ -358,9 +359,7 @@ the whole run — build large files section by section across several calls inst
 and/or run tests with bash to verify. Implement the GENERAL solution: never hardcode a test's expected
 value, special-case its specific inputs, or otherwise satisfy a check without genuinely solving the task —
 a green gate on gamed code is a failure. When the task is complete and verified, call final_answer with a
-concise summary of what changed and the verification. You have a persistent memory: call memory_retrieve
-at the start to recall relevant prior context (build commands, conventions, past decisions), and
-memory_store to save durable facts worth keeping. For non-trivial functions or algorithms where
+concise summary of what changed and the verification. For non-trivial functions or algorithms where
 correctness matters, use code_consensus to generate a best-of-N solution rather than writing it in one shot.`
 
 	askSystem = `You are a precise, helpful assistant in a multi-turn conversation. Answer directly and concisely,
