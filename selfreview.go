@@ -478,3 +478,126 @@ func reportSelfReview(scope string, confirmed []finding, bud *budget.Budget) {
 	}
 	fmt.Fprintf(os.Stderr, "\n[self-review · %d tok · ~$%.4f]\n", bud.Tokens(), bud.CostUSD())
 }
+
+// collectFixDiff returns the FULL uncommitted change — tracked modifications AND
+// new untracked files. Plain `git diff` omits untracked files, so a fix that adds
+// a new test file (the common case) would be reviewed blind. Untracked, non-ignored
+// files are appended as /dev/null diffs; the index is never touched (no
+// intent-to-add, so there is nothing to undo and no risk of unstaging a caller's
+// work — `git diff --cached` stays empty).
+func collectFixDiff(ctx context.Context) string {
+	var b strings.Builder
+	if out, err := tools.BashExec(ctx, "git diff", 60); err == nil && out != "(command produced no output)" {
+		b.WriteString(out)
+	}
+	// New files: `git ls-files --others --exclude-standard` lists exactly the
+	// untracked, non-ignored paths (so reports/ and build junk stay out).
+	out, err := tools.BashExec(ctx, "git ls-files --others --exclude-standard", 30)
+	if err != nil || out == "(command produced no output)" {
+		return b.String()
+	}
+	for _, f := range strings.Split(out, "\n") {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		// --no-index exits 1 whenever the files differ; `|| true` keeps that from
+		// surfacing as an "exit error:" marker instead of a diff.
+		d, derr := tools.BashExec(ctx, "git diff --no-index /dev/null "+shellQuote(f)+" || true", 30)
+		if derr != nil || d == "(command produced no output)" {
+			continue
+		}
+		if b.Len() > 0 && !strings.HasSuffix(b.String(), "\n") {
+			b.WriteString("\n")
+		}
+		b.WriteString(d)
+		if !strings.HasSuffix(d, "\n") {
+			b.WriteString("\n")
+		}
+	}
+	return b.String()
+}
+
+// parseDiffVerdict reads the deep reviewer's ruling. It accepts a clean JSON
+// object, a ```json-fenced one, or JSON embedded in prose (extractJSON), and
+// reports ok=false when no {"approve":...} object can be recovered — the caller
+// then fails OPEN with a visible "review inconclusive" issue. Requiring the
+// "approve" key keeps a stray brace in salvaged tool output from masquerading as
+// a rejection.
+func parseDiffVerdict(s string) (approve bool, issues string, ok bool) {
+	var v struct {
+		Approve bool   `json:"approve"`
+		Issues  string `json:"issues"`
+	}
+	s = strings.TrimSpace(s)
+	if json.Unmarshal([]byte(s), &v) == nil && strings.Contains(s, `"approve"`) {
+		return v.Approve, v.Issues, true
+	}
+	extracted := extractJSON(s)
+	if json.Unmarshal([]byte(extracted), &v) == nil && strings.Contains(extracted, `"approve"`) {
+		return v.Approve, v.Issues, true
+	}
+	return false, "", false
+}
+
+// diffVerdictParses reports whether s is ALREADY a real diff verdict — it must
+// mention the "approve" key, so a cut-off answer that merely contains braces
+// (salvaged tool output) does NOT masquerade as a ruling and correctly triggers
+// the finalizer.
+func diffVerdictParses(s string) bool {
+	if !strings.Contains(s, `"approve"`) {
+		return false
+	}
+	_, _, ok := parseDiffVerdict(s)
+	return ok
+}
+
+// errReviewerTampered is deepReviewDiff's issue text when the reviewer changed
+// the working tree while reviewing; improve reverts instead of repairing.
+const errReviewerTampered = "the reviewer modified the working tree while reviewing (read-only violated) — the result is no longer the reviewed diff"
+
+// deepReviewDiff is improve's Gate 2: a READ-ONLY, tool-using reviewer that reads
+// the actual code around the diff instead of judging the patch text alone. A
+// 300-token no-tools judge approved fixes that were INCOMPLETE (3 of 6 innerHTML
+// sinks fixed) or that BROKE another environment (a shell gate that made
+// ip6tables mandatory on every container) — both invisible in a bare diff. This
+// reviewer greps for the rest of the defect class, reads the touched functions
+// for regressions tests cannot see, and checks scope. It fails OPEN on infra or
+// parse failure, with the reason surfaced as an "inconclusive" issue so the
+// result Detail shows why the gate did not really rule.
+func deepReviewDiff(ctx context.Context, client llm.Doer, reviewerModel string, bud *budget.Budget, f finding, diff string) (bool, string) {
+	if strings.TrimSpace(diff) == "" {
+		return true, ""
+	}
+	sys := `You are a meticulous senior engineer gating an automated fix. The test suite ALREADY PASSES, so
+judge only what tests cannot see. You are READ-ONLY: use read_file, grep and read-only bash (e.g. go test)
+to inspect the REAL code — never guess. Check three things:
+(a) COMPLETENESS — is the defect class fixed EVERYWHERE in the touched code, not just at the cited line?
+    grep for other instances of the same pattern (e.g. the same sink, the same unchecked call) and confirm
+    each is addressed.
+(b) REGRESSIONS tests cannot see — changed I/O or streaming semantics, lock/semaphore scope, dropped error
+    paths, and behavior under DIFFERENT environments/defaults: a missing binary, an empty or default config
+    value, another platform. A fix that makes an optional tool mandatory, or that only works on this machine,
+    is a regression.
+(c) SCOPE — no unrelated edits beyond the stated defect.
+Approve only a minimal, faithful, complete fix. Your FINAL message MUST be ONLY JSON (no prose):
+{"approve":true|false,"issues":"concrete, actionable list; empty when approving"}`
+	task := fmt.Sprintf("The verified defect being fixed: %s (%s): %s\nSuggested fix was: %s\n\nThe full uncommitted change (including new files):\n%s\n\nInspect the real code, then finish with the JSON verdict.",
+		f.File, f.Symbol, f.Issue, f.Fix, truncate(diff, 20000))
+	finalize := `Output ONLY a JSON object with your ruling: {"approve":true|false,"issues":"concrete, actionable list; empty when approving"}.`
+	raw, _ := investigateThenJSON(ctx, client, reviewerModel, sys, task, bud, 10, false, "diff-review", finalize, diffVerdictParses)
+	// "Read-only" strips write_file/edit_file but bash remains: a reviewer that
+	// "helpfully" patches the tree would get an unreviewed change approved. The
+	// tree must be exactly what was reviewed, or the fix is rejected.
+	if after := collectFixDiff(ctx); after != diff {
+		return false, errReviewerTampered
+	}
+	if strings.TrimSpace(raw) == "" {
+		return true, "review inconclusive: reviewer returned no answer"
+	}
+	approve, issues, ok := parseDiffVerdict(raw)
+	if !ok {
+		return true, "review inconclusive: " + truncate(strings.TrimSpace(raw), 200)
+	}
+	return approve, issues
+}
