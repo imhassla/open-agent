@@ -183,6 +183,7 @@ func executePlan(ctx context.Context, deps *orchestrator.Deps, plan *orchestrato
 	deps.Tlog.Record(telemetry.Record{
 		Kind: "do", Task: truncate(plan.Goal, 200),
 		Steps: int(bud.Steps()), Tokens: int(bud.Tokens()), Cost: bud.CostUSD(),
+		PromptTokens: int(bud.PromptTokens()), CompletionTokens: int(bud.CompletionTokens()),
 		OK: runErr == nil, Err: errStr(runErr),
 	})
 	return terminal, runErr

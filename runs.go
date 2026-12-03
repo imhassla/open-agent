@@ -58,6 +58,76 @@ type runStats struct {
 	steps, tokens, cached   int
 	cost                    float64
 	tasksStarted, tasksDone int
+	phases                  map[string]phaseStat // cost by phase: "workers" plus each "llm" event Phase
+}
+
+// phaseStat is the spend of one phase of a run (calls, tokens, USD).
+type phaseStat struct {
+	calls, tokens int
+	cost          float64
+}
+
+// addCost folds one cost-bearing event into the totals and the per-phase map:
+// "step" events are the workers' model calls, "llm" events are every other call
+// (plan, plan-judge, critic, replan, intent, compact, web_search, consensus-*).
+// It reports whether e was cost-bearing.
+func (st *runStats) addCost(e event.Event) bool {
+	phase := "workers"
+	switch e.Kind {
+	case "step":
+		st.steps++
+	case "llm":
+		phase = e.Phase
+		if phase == "" {
+			phase = "other"
+		}
+	default:
+		return false
+	}
+	st.tokens += e.Tokens
+	st.cached += e.CachedTokens
+	st.cost += e.Cost
+	if st.phases == nil {
+		st.phases = map[string]phaseStat{}
+	}
+	ps := st.phases[phase]
+	ps.calls++
+	ps.tokens += e.Tokens
+	ps.cost += e.Cost
+	st.phases[phase] = ps
+	return true
+}
+
+// phaseSummary renders the cost-by-phase table (workers first, then phases by
+// descending cost), or "" when the trace has no cost-bearing events.
+func (st runStats) phaseSummary() string {
+	if len(st.phases) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(st.phases))
+	for n := range st.phases {
+		names = append(names, n)
+	}
+	sort.Slice(names, func(i, j int) bool {
+		if (names[i] == "workers") != (names[j] == "workers") {
+			return names[i] == "workers"
+		}
+		if ci, cj := st.phases[names[i]].cost, st.phases[names[j]].cost; ci != cj {
+			return ci > cj
+		}
+		return names[i] < names[j]
+	})
+	var b strings.Builder
+	fmt.Fprintf(&b, "cost by phase:\n  %-14s %6s %9s %10s %6s\n", "PHASE", "CALLS", "TOKENS", "COST", "SHARE")
+	for _, n := range names {
+		ps := st.phases[n]
+		share := 0.0
+		if st.cost > 0 {
+			share = ps.cost / st.cost * 100
+		}
+		fmt.Fprintf(&b, "  %-14s %6d %9d %10.4f %5.0f%%\n", n, ps.calls, ps.tokens, ps.cost, share)
+	}
+	return b.String()
 }
 
 // scanEvents aggregates a run's events.jsonl trace.
@@ -76,11 +146,8 @@ func scanEvents(path string) runStats {
 			return true
 		}
 		switch e.Kind {
-		case "step":
-			st.steps++
-			st.tokens += e.Tokens
-			st.cached += e.CachedTokens
-			st.cost += e.Cost
+		case "step", "llm":
+			st.addCost(e)
 		case "task":
 			switch e.Text {
 			case "start":
@@ -153,6 +220,9 @@ func replayRun(id string) {
 		ratio = float64(st.cached) / float64(st.tokens) * 100
 	}
 	fmt.Printf("\n[%d steps · %d tok · %d cached (%.0f%%) · ~$%.4f]\n", st.steps, st.tokens, st.cached, ratio, st.cost)
+	if sum := st.phaseSummary(); sum != "" {
+		fmt.Print(sum)
+	}
 }
 
 // renderTrace streams a run's events.jsonl from r, printing each event to w as
@@ -170,11 +240,15 @@ func renderTrace(r io.Reader, w io.Writer, path string) runStats {
 		case "plan":
 			fmt.Fprintf(w, "  plan %s [%s] %s\n", e.TaskID, e.Model, e.Text)
 		case "step":
-			st.steps++
-			st.tokens += e.Tokens
-			st.cached += e.CachedTokens
-			st.cost += e.Cost
+			st.addCost(e)
 			fmt.Fprintf(w, "  step %d (%s · %d tok · ~$%.4f)\n", e.Step, e.Model, e.Tokens, e.Cost)
+		case "llm":
+			st.addCost(e)
+			who := e.Phase
+			if e.TaskID != "" {
+				who += " " + e.TaskID
+			}
+			fmt.Fprintf(w, "  llm  %s (%s · %d tok · ~$%.4f)\n", who, e.Model, e.Tokens, e.Cost)
 		case "skill_load", "skill_read":
 			(&sessionRenderer{w: w}).Emit(e)
 		case "tool":

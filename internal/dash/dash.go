@@ -166,7 +166,8 @@ func (s *Server) readRunInfo(runsPath, runID string) (RunInfo, error) {
 	return result, nil
 }
 
-// scanEventsCostTokens sums per-step cost/tokens from a run's event trace — the
+// scanEventsCostTokens sums cost/tokens of every cost-bearing event ("step" worker
+// steps and "llm" orchestrator/auxiliary calls) from a run's event trace — the
 // cost source for one-shot/bench runs that have no blackboard.
 func scanEventsCostTokens(path string) (float64, int) {
 	f, err := os.Open(path)
@@ -183,7 +184,7 @@ func scanEventsCostTokens(path string) (float64, int) {
 			Cost   float64 `json:"Cost"`
 			Tokens int     `json:"Tokens"`
 		}
-		if json.Unmarshal(line, &e) == nil && e.Kind == "step" {
+		if json.Unmarshal(line, &e) == nil && (e.Kind == "step" || e.Kind == "llm") {
 			cost += e.Cost
 			tokens += e.Tokens
 		}
