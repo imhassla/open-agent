@@ -79,6 +79,7 @@ type verdictTrace struct {
 // but noisy (it flagged intended behavior and misread an invariant), so nothing
 // is trusted until an independent pass fails to refute it.
 func runSelfReview(deps *orchestrator.Deps, opts options, focus string) {
+	reviewEffort = opts.planEffort
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	start := time.Now()
@@ -410,8 +411,15 @@ func verdictParses(s string) bool {
 func readOnlyAgent(client llm.Doer, model, system string, bud *budget.Budget, verbose bool, label string, maxSteps int) *agent.Agent {
 	reg := agent.CoreTools()
 	reg.Remove("write_file", "edit_file")
-	return &agent.Agent{Client: client, Model: model, System: system, Registry: reg, MaxSteps: maxSteps, Budget: bud, Verbose: verbose, Label: label}
+	return &agent.Agent{Client: client, Model: model, System: system, Registry: reg, MaxSteps: maxSteps, Budget: bud, Verbose: verbose, Label: label,
+		ReasoningEffort: reviewEffort}
 }
+
+// reviewEffort is the reasoning effort of the read-only THINKING roles of
+// self-review and improve — the reviewer and the adversarial verifiers — set
+// from --plan-effort, mirroring do's planner. improve's fixer is a regular
+// worker and takes --effort through Deps.WorkerEffort.
+var reviewEffort string
 
 // parseFindings parses the reviewer answer; the bool is false when the (non-fenced)
 // text was not valid JSON — letting the caller tell "clean scope" (valid []) from
