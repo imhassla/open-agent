@@ -9,7 +9,7 @@ package rating
 //     first candidate.
 //
 // PickCostAware chooses a model for role from a COST-ASCENDING candidate ladder
-// (caller contract: candidates sorted cheapest→priciest, free models first). The
+// (caller contract: candidates sorted cheapest→priciest). The
 // policy realizes "use the cheapest adequate model, escalate on evidence":
 //
 //   - Walk the ladder from the cheapest rung. The first rung that is UNPROVEN

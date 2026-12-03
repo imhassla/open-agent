@@ -8,7 +8,7 @@ import (
 )
 
 // seedRatings is a curated starter rating table shipped with the binary so a
-// fresh install does not cold-start every task on the free rung. It encodes
+// fresh install does not cold-start every task on the cheapest rung. It encodes
 // modest learned pass-rates/costs per (role, class, model) from real runs; the
 // ladder keeps adapting from it. Excludes single-sample noise and legacy roles.
 //

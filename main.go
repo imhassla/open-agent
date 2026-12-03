@@ -801,7 +801,7 @@ Flags:
                        Models without a reasoning knob ignore both.
       --no-route      Disable the dynamic model router (ON by default) and use
                        static per-family selection. The router climbs a COST LADDER
-                       per (role, class): free/cheapest models first, escalating to
+                       per (role, class): cheapest models first, escalating to
                        pricier ones only when the learned pass-rate proves a rung
                        inadequate (failures recorded mid-run too). --model still wins.
       --no-stream      Disable token-by-token streaming

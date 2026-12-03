@@ -141,7 +141,7 @@ func Remove(env string) error {
 
 // SeedRatings copies a host ratings.json into an environment's persistent /work
 // volume at /work/.open-agent/ratings.json (HOME=/work inside), so a FRESH env
-// starts with learned pass-rates instead of cold-starting at the free rung. It
+// starts with learned pass-rates instead of cold-starting at the cheapest rung. It
 // runs a short helper container that mounts ONLY that env's own volume — no host
 // path is exposed to the sandbox. Idempotent-ish: overwrites the seed file.
 func SeedRatings(ctx context.Context, env, ratingsPath string) error {

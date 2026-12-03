@@ -5,7 +5,7 @@ models through [OpenRouter](https://openrouter.ai). Written in Go.
 
 Its defining feature is a **cost-ladder router**: per task class, open-agent tries the
 cheapest adequate model first and escalates to a pricier one only when the _learned_
-pass-rate proves the cheap one inadequate — so routine work runs on free/cheap models and
+pass-rate proves the cheap one inadequate — so routine work runs on cheap models and
 only genuinely hard tasks reach expensive ones. It learns which model is "minimally
 sufficient" for each kind of task from an execution-grounded verification gate, and shows
 you the whole thing in a built-in dashboard.

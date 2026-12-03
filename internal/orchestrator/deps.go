@@ -95,7 +95,7 @@ func (d *Deps) effectiveTaskCost(role Role, m string) float64 {
 // candidateModelsForRole returns the distinct model slugs that can serve role —
 // every family's model for the role — sorted by EFFECTIVE
 // per-task cost ASCENDING (observed AvgCost when warm, list-price estimate when
-// cold; free first either way). This is the cost ladder PickCostAware climbs:
+// cold). This is the cost ladder PickCostAware climbs:
 // the router defaults to the cheapest candidate and escalates only when the
 // learned pass-rate for the bucket says a rung is inadequate.
 func (d *Deps) candidateModelsForRole(role Role) []string {

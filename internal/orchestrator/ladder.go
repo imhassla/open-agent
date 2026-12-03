@@ -22,7 +22,7 @@ type Rung struct {
 }
 
 // RoleLadder is the cost ladder for one role: the role name and its candidate
-// models sorted by price ascending (free first).
+// models sorted by price ascending (cheapest first).
 type RoleLadder struct {
 	Role  string `json:"role"`
 	Rungs []Rung `json:"rungs"`
