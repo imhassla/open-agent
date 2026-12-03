@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -69,8 +70,9 @@ type session struct {
 	busy       bool               // a submitted line is being handled (not waiting at the prompt)
 	preCancel  bool               // Ctrl-C while busy before the turn's context existed
 
-	traceID       string      // run id of this session's events.jsonl trace
-	orchestrating atomic.Bool // an orchestrated run is in progress (its cost is traced in its own run)
+	traceID       string            // run id of this session's events.jsonl trace
+	lastRole      orchestrator.Role // role of the last conversational turn ("continue" resumes it)
+	orchestrating atomic.Bool       // an orchestrated run is in progress (its cost is traced in its own run)
 }
 
 // dim wraps s with the ANSI dim sequence only when color is enabled (interactive
@@ -261,7 +263,9 @@ const pasteGap = 25 * time.Millisecond
 //
 // Gaps are measured on arrival (inputLine.at), not on read: lines typed one
 // by one while a turn runs queue up and are read back-to-back afterwards, yet
-// stay separate requests. A slash command is never merged with what follows.
+// stay separate requests. A paste that starts with "/" (a path, an error line
+// like "/usr/bin/env: …") is still one paste; the prompt loop only treats a
+// single typed line as a slash command.
 func coalescePaste(raw <-chan inputLine, gap time.Duration) <-chan inputLine {
 	out := make(chan inputLine)
 	go func() {
@@ -283,7 +287,7 @@ func coalescePaste(raw <-chan inputLine, gap time.Duration) <-chan inputLine {
 			}
 			merged, last := in, in
 			merged.pasted = 1
-			for !strings.HasPrefix(strings.TrimSpace(in.text), "/") {
+			for {
 				wait := time.Until(last.at.Add(gap))
 				if wait < 0 {
 					wait = 0
@@ -413,7 +417,7 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 			continue
 		}
 		s.setBusy(true)
-		if strings.HasPrefix(line, "/") {
+		if strings.HasPrefix(line, "/") && in.pasted <= 1 {
 			if s.slash(line) {
 				break
 			}
@@ -511,6 +515,11 @@ func (s *session) compactHistory() {
 	// oldest tail messages — keeping the summary — always converges).
 	for historyChars(rebuilt) > historyBudget && len(rebuilt) > 2 {
 		rebuilt = append(rebuilt[:1], rebuilt[2:]...) // drop the oldest tail message
+	}
+	// The kept tail must start at a user turn: an answer whose question went
+	// into the summary (or was dropped above) reads as a reply to the summary.
+	for len(rebuilt) > 1 && rebuilt[1].Role == "assistant" {
+		rebuilt = append(rebuilt[:1], rebuilt[2:]...)
 	}
 	s.history = rebuilt
 }
@@ -764,23 +773,39 @@ func (s *session) turn(line string) {
 		s.converse(ctx, s.pin, line)
 		return
 	}
+	// The previous turn was cut short: a follow-up ("continue", "and the
+	// tests?", a correction) belongs to that worker with its context —
+	// whatever a classifier would make of the short line on its own (it sent
+	// "continue" to the planner, which had no context and failed). /do still
+	// forces a planned run.
+	if len(s.carry) > 0 {
+		s.converse(ctx, s.carryRole, line)
+		return
+	}
+	// A bare "continue" resumes whatever the last turn was doing.
+	if reContinue.MatchString(line) {
+		role := s.lastRole
+		if role == "" {
+			role = orchestrator.RoleCode
+		}
+		s.converse(ctx, role, line)
+		return
+	}
 	intent, usage := orchestrator.ClassifyIntent(ctx, s.deps, line, s.history)
 	s.tokens += usage.EffectiveTotal()
 	s.cost += usage.Cost
 	switch {
 	case intent == orchestrator.IntentOrchestrate:
 		s.orchestrate(ctx, line)
-	case len(s.carry) > 0:
-		// The previous turn was cut short: a follow-up ("continue", "and the
-		// tests?") belongs to that worker's role, whatever the classifier says
-		// about the short line on its own.
-		s.converse(ctx, s.carryRole, line)
 	case intent == orchestrator.IntentCodeEdit:
 		s.converse(ctx, orchestrator.RoleCode, line)
 	default:
 		s.converse(ctx, orchestrator.RoleAsk, line)
 	}
 }
+
+// reContinue matches a bare "continue" in English or Russian.
+var reContinue = regexp.MustCompile(`(?i)^\s*(ok[,.]?\s*|ок[,.]?\s*|давай[,.]?\s*)?(continue|go on|keep going|resume|carry on|продолжай|продолжи|продолжить|продолжаем|дальше|давай дальше)\s*[.!]*\s*$`)
 
 // converse runs a single conversational turn (ask or code-edit) on an ephemeral
 // worker seeded from the transcript, then folds the exchange back into history.
@@ -801,6 +826,7 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 		return
 	}
 	s.lastModel = w.Model
+	s.lastRole = role
 	prompt := line
 	prevCarry, prevRole, prevReason := s.carry, s.carryRole, s.carryReason
 	continuing := len(s.carry) > 0 && s.carryRole == role
@@ -892,6 +918,7 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 // orchestrate runs a multi-step goal as one super-turn: plan → (manual gate) → execute
 // → fold the terminal deliverable back into the conversation as one assistant turn.
 func (s *session) orchestrate(ctx context.Context, line string) {
+	s.lastRole = orchestrator.RoleCode // a "continue" afterwards picks the work up as code
 	s.orchestrating.Store(true)
 	defer s.orchestrating.Store(false)
 	s.dropCarry() // a planned run starts from the dialog, not a cut-short worker
@@ -902,7 +929,11 @@ func (s *session) orchestrate(ctx context.Context, line string) {
 			references.WriteString(message.Content + "\n")
 		}
 	}
-	request := skills.Request{Instructions: line, WorkflowContext: agent.WorkflowContext(s.history), ReferenceContext: references.String()}
+	// The planner started without the dialog; a request that refers back to it
+	// ("add a --json flag to it", "and the tests") was planned blind. The
+	// recent exchange goes in as reference context — not into the
+	// instructions, whose wording decides the single-plan fast path.
+	request := skills.Request{Instructions: line, WorkflowContext: agent.WorkflowContext(s.history), ReferenceContext: references.String() + dialogContext(s.history)}
 	// Planning and the approval gate print plain lines and read input: no live
 	// status line under them.
 	s.render.Pause()
@@ -960,7 +991,7 @@ func (s *session) orchestrate(ctx context.Context, line string) {
 	switch {
 	case runErr != nil && ctx.Err() != nil:
 		folded = fmt.Sprintf("(note: the user interrupted this planned run (%s) before it finished; its completed tasks' changes are on disk)", runID)
-		s.render.Printf("%s", s.dim(fmt.Sprintf("(run interrupted — resume it with: open-agent do --resume %s)", runID)))
+		s.render.Printf("%s", s.dim("(run interrupted)")) // executePlan printed the resume command
 	case runErr != nil:
 		// A failed orchestration must be distinguishable from a quiet success in
 		// both the console and the folded transcript the next turns build on.
@@ -974,6 +1005,30 @@ func (s *session) orchestrate(ctx context.Context, line string) {
 	}
 	charge()
 	s.foldHistory(line, folded, planningSkillHistory(plan, s.history)...)
+}
+
+// dialogContext renders the last few user/assistant messages (skill blocks
+// excluded) as a context note for a planned run, bounded to ~3k chars.
+func dialogContext(history []llm.Message) string {
+	var parts []string
+	size := 0
+	for i := len(history) - 1; i >= 0 && len(parts) < 6; i-- {
+		m := history[i]
+		if m.Name != "" || (m.Role != "user" && m.Role != "assistant") || strings.TrimSpace(m.Content) == "" {
+			continue
+		}
+		p := m.Role + ": " + truncate(strings.TrimSpace(m.Content), 600)
+		if size+len(p) > 3000 {
+			break
+		}
+		parts = append([]string{p}, parts...)
+		size += len(p)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "\n\n(Context — the conversation before this request, most recent last; use it to resolve references, do not redo finished work:\n" +
+		strings.Join(parts, "\n") + ")"
 }
 
 func planningSkillHistory(plan *orchestrator.Plan, prior []llm.Message) []llm.Message {

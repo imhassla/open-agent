@@ -85,6 +85,15 @@ func RegistryFor(role Role, d *Deps, bud *budget.Budget, taskID string) *agent.R
 		// chat turns remain a single fast call.
 		reg := agent.AskTools()
 		agent.RegisterWebSearch(reg, d.Client, d.Search, bud, d.Emit, taskID)
+		// Read-only workspace tools: "how many tests are in test_wc.py?" was
+		// answered from stale dialog ("I have no tools to read files"). Reading
+		// is still answering, not building.
+		core := agent.CoreTools()
+		for _, name := range []string{"read_file", "glob", "grep", "git_status", "git_log"} {
+			if t, ok := core.Get(name); ok {
+				reg.Register(t)
+			}
+		}
 		if d.Mem != nil {
 			agent.RegisterMemory(reg, d.Mem)
 			agent.RegisterSemanticRecall(reg, d.Client, d.Mem, llm.ModelEmbed, bud, d.Emit, taskID)

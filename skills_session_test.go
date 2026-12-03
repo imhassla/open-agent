@@ -88,7 +88,7 @@ func TestSkillConversationPersistsHistoryWithoutAutomaticRefreshAndResetSaves(t 
 		t.Fatal("another actual load did not read current bytes")
 	}
 	resumed.slash("/reset")
-	if state, ok := loadSession(); ok || len(state.History) > 0 {
+	if state, _ := loadSession(); len(state.History) > 0 {
 		t.Fatal("reset resurrects history after immediate restart")
 	}
 }

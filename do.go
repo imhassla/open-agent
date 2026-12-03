@@ -18,7 +18,6 @@ import (
 	"github.com/imhassla/open-agent/internal/orchestrator"
 	"github.com/imhassla/open-agent/internal/skills"
 	"github.com/imhassla/open-agent/internal/telemetry"
-	"github.com/imhassla/open-agent/internal/tools"
 )
 
 // taskEmitter renders orchestrator task events as live progress on stderr.
@@ -120,6 +119,7 @@ func buildOrResumePlanRequest(ctx context.Context, deps *orchestrator.Deps, requ
 // scoped to this call (turns are single-threaded), so the session's renderer is
 // restored afterward.
 func executePlan(ctx context.Context, deps *orchestrator.Deps, plan *orchestrator.Plan, bb *orchestrator.Blackboard, dir, runID string, bud *budget.Budget, render event.Emitter) (terminal string, runErr error) {
+	preDirty := dirtySet(".")
 	prev := deps.Emit
 	deps.Emit = event.NewBus(render.Emit, event.StampRunID(runID, event.JSONLSink(filepath.Join(dir, "events.jsonl"))))
 	defer func() { deps.Emit = prev }()
@@ -173,8 +173,9 @@ func executePlan(ctx context.Context, deps *orchestrator.Deps, plan *orchestrato
 	}
 	deps.RecordPlanOutcome(plan.PlannerModel, plan.PlanClass, runErr == nil)
 	printRollup(bb, bud)
-	if st, gerr := tools.GitStatus("."); gerr == nil && st != "" && st != "clean" {
-		fmt.Fprintf(os.Stderr, "\ndeliverables (changed/created files):\n%s\n", st)
+	// What THIS run changed — not every untracked file already in the tree.
+	if changed := changedSince(preDirty, dirtySet(".")); len(changed) > 0 {
+		fmt.Fprintf(os.Stderr, "\ndeliverables (files this run changed or created):\n  %s\n", strings.Join(changed, "\n  "))
 	}
 	fmt.Fprintf(os.Stderr, "run %s — trace: %s\n", runID, filepath.Join(dir, "events.jsonl"))
 	if runErr != nil {

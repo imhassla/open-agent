@@ -99,5 +99,5 @@ func loadSession() (sessionState, bool) {
 	if json.Unmarshal(data, &st) != nil {
 		return sessionState{}, false
 	}
-	return st, len(st.History) > 0 || st.Tokens != 0 || st.Cost != 0
+	return st, len(st.History) > 0 || st.Tokens != 0 || st.Cost != 0 || st.Settings != nil
 }

@@ -149,7 +149,15 @@ func runTaskWithReplan(ctx context.Context, d *Deps, t Task, inputs map[string]A
 	// sub-plan may have satisfied its own (planner-generated) gates without
 	// actually meeting the original contract.
 	if cfg.Verifier != nil {
-		if v := cfg.Verifier.Verify(ctx, t, final); !v.Pass {
+		v := cfg.Verifier.Verify(ctx, t, final)
+		if v.Broken {
+			// Same rule as runWithVerify: an acceptance that cannot run here is
+			// the planner's mistake — judge the result by the critic gate.
+			d.Emit.Emit(event.Event{Kind: "task", TaskID: t.ID, Text: "acceptance unusable on this machine — falling back to the critic gate: " + truncate(v.Feedback, 200)})
+			t.Acceptance = ""
+			v = cfg.Verifier.Verify(ctx, t, final)
+		}
+		if !v.Pass && !v.Flaky && !v.Advisory {
 			return art, fmt.Errorf("replan did not satisfy original acceptance: %s", truncate(v.Feedback, 200))
 		}
 	}

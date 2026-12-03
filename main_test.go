@@ -283,9 +283,12 @@ func TestCoalescePasteMergesBurstButNotTyping(t *testing.T) {
 	// ARRIVED seconds apart — separate requests.
 	raw <- inputLine{text: "and add tests\n", at: at(3000)}
 	raw <- inputLine{text: "then run vet\n", at: at(5000)}
-	// A slash command is never merged with what follows.
+	// A typed slash command and a typed line after it stay separate…
 	raw <- inputLine{text: "/code\n", at: at(9000)}
-	raw <- inputLine{text: "fix x\n", at: at(9001)}
+	raw <- inputLine{text: "fix x\n", at: at(9800)}
+	// …but a paste that starts with "/" is one input.
+	raw <- inputLine{text: "/usr/bin/env: python: not found\n", at: at(12000)}
+	raw <- inputLine{text: "what does it mean?\n", at: at(12000)}
 	want := []struct {
 		text   string
 		pasted int
@@ -295,6 +298,7 @@ func TestCoalescePasteMergesBurstButNotTyping(t *testing.T) {
 		{"then run vet\n", 1},
 		{"/code\n", 1},
 		{"fix x\n", 1},
+		{"/usr/bin/env: python: not found\nwhat does it mean?\n", 2},
 	}
 	for _, w := range want {
 		in := <-out

@@ -72,6 +72,9 @@ func acceptanceBroken(out string) bool {
 		"ModuleNotFoundError", "No module named", "ImportError: cannot import",
 		"command not found", ": not found", "is not recognized as", "No such file or directory: 'python",
 		"Cannot find module", "cannot find package", "pip: command not found",
+		// exit 127 = the command itself does not exist (a planner acceptance like
+		// "N/A - textual output only" run as shell); a Go check in a non-Go tree.
+		"exit status 127", "does not contain main module", "cannot find main module", "go.mod file not found",
 	} {
 		if strings.Contains(out, m) {
 			return true

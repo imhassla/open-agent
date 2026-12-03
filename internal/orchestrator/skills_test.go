@@ -808,7 +808,8 @@ func TestWorkersSelectAndReadSkillsWithoutChangingRoleTools(t *testing.T) {
 				t.Fatalf("answer = %q", result.Answer)
 			}
 			if role == RoleAsk {
-				for _, name := range []string{"bash", "read_file", "write_file"} {
+				// Ask reads the workspace (read_file/grep/glob) but never runs or writes.
+				for _, name := range []string{"bash", "write_file", "edit_file", "apply_patch"} {
 					if _, ok := ag.Registry.Get(name); ok {
 						t.Errorf("ask gained %s", name)
 					}

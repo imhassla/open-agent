@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"sync"
+	"time"
 )
 
 // Bus fans each event out to its sinks. Safe for concurrent use (parallel
@@ -18,6 +19,9 @@ func NewBus(sinks ...func(Event)) *Bus {
 }
 
 func (b *Bus) Emit(e Event) {
+	if e.TS == 0 {
+		e.TS = time.Now().Unix() // most emitters leave it unset; traces need wall-clock order
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, s := range b.sinks {

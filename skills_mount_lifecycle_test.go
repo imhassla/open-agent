@@ -106,7 +106,7 @@ func TestSessionResetRemovesSkillMounts(t *testing.T) {
 	mounts("first")
 	s.slash("/reset")
 	mounts()
-	if _, ok := loadSession(); ok {
+	if st, _ := loadSession(); len(st.History) > 0 {
 		t.Fatal("reset did not persist empty history")
 	}
 }
