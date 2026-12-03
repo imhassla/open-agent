@@ -3,12 +3,13 @@
 package telemetry
 
 import (
-	"bufio"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/imhassla/open-agent/internal/jsonl"
 )
 
 type Record struct {
@@ -77,19 +78,20 @@ func (l *Log) Recent(n int, kind string) ([]Record, error) {
 	defer f.Close()
 
 	var all []Record
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for sc.Scan() {
+	// Oversized records are skipped by the reader (no fixed 1 MiB ceiling);
+	// blank/malformed lines are ignored as before.
+	_, err = jsonl.ForEachLine(f, 0, func(line []byte) bool {
 		var r Record
-		if json.Unmarshal(sc.Bytes(), &r) != nil {
-			continue
+		if json.Unmarshal(line, &r) != nil {
+			return true
 		}
 		if kind != "" && r.Kind != kind {
-			continue
+			return true
 		}
 		all = append(all, r)
-	}
-	if err := sc.Err(); err != nil {
+		return true
+	})
+	if err != nil {
 		return nil, err
 	}
 	if n > 0 && len(all) > n {
