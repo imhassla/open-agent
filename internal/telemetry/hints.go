@@ -1,7 +1,6 @@
 package telemetry
 
 import (
-	"fmt"
 	"strings"
 )
 
@@ -34,24 +33,4 @@ func Hints(records []Record) []string {
 		}
 	}
 	return out
-}
-
-// Summary returns a one-line pass-rate / cost digest, or "" if no records.
-func Summary(records []Record) string {
-	if len(records) == 0 {
-		return ""
-	}
-	var ok, steps, tokens int
-	var cost float64
-	for _, r := range records {
-		if r.OK {
-			ok++
-		}
-		steps += r.Steps
-		tokens += r.Tokens
-		cost += r.Cost
-	}
-	n := len(records)
-	return fmt.Sprintf("last %d runs: %d%% ok · avg %.1f steps · avg %.1f tok · ~$%.4f total",
-		n, ok*100/n, float64(steps)/float64(n), float64(tokens)/float64(n), cost)
 }

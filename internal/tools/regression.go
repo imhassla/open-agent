@@ -19,7 +19,8 @@ import (
 // packages / no baseline-passing tests) and the caller should skip it.
 //
 // Scoped to the CHANGED Go packages so it stays cheap; the live tree is never
-// mutated (the baseline runs in its own temp checkout, like RunOnBaseline) and
+// mutated (the baseline runs in its own temp checkout, like
+// RunWorktreeTestsOnBaselineCode) and
 // both runs go through the active sandbox. Known scope limits (the Tier-2
 // single-checkout substrate is the proper fix): it does not catch regressions in
 // OTHER packages that import a changed one, attributes all currently-changed

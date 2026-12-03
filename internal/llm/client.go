@@ -86,9 +86,6 @@ func WithConcurrency(n int) Option {
 // WithBaseURL overrides the API endpoint (used by tests to point at httptest).
 func WithBaseURL(u string) Option { return func(c *Client) { c.BaseURL = u } }
 
-// WithHTTPClient injects a custom *http.Client.
-func WithHTTPClient(h *http.Client) Option { return func(c *Client) { c.HTTP = h } }
-
 func New(apiKey string, opts ...Option) *Client {
 	c := &Client{
 		APIKey:  apiKey,

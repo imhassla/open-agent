@@ -80,77 +80,12 @@ func extraIgnorePatterns(root string) []gitignore.Pattern {
 	return out
 }
 
-// Deprecated: superseded in production by RunWorktreeTestsOnBaselineCode (the D12
-// test-delta gate), which fixes the feature-add false-reject (a whole-suite
-// acceptance is green on a feature-add's baseline). Retained for reference and its
-// own tests; do NOT rewire it into the gate. RunOnBaseline runs the WHOLE acceptance
-// against pure HEAD (a stricter, feature-add-hostile FAIL_TO_PASS).
-//
-// RunOnBaseline implements the FAIL_TO_PASS half of the verification gate: it
-// materializes the committed HEAD state into a throwaway temp directory and runs
-// the acceptance command there. The live working tree is NEVER mutated, so this
-// is crash-safe (a SIGKILL/panic mid-run can't lose uncommitted work) and free of
-// concurrency races (each call gets its own isolated checkout — parallel verifies
-// no longer clobber each other). baselineFailed=true means the test failed at the
-// baseline (the change is what made it pass). established=false means no git repo,
-// no HEAD commit, or a clean tree (caller falls back to the post-change-only gate).
-//
-// The acceptance command runs with the temp checkout as its working directory, so
-// it must address the repo with relative paths (e.g. `go test ./...`) — the same
-// way it is run for the post-change gate at the repo root. Modules that use a
-// `replace` directive pointing outside the repo won't resolve in the isolated
-// checkout; such repos degrade to the post-change-only gate's verdict.
-func RunOnBaseline(ctx context.Context, root, command string, timeoutSec int) (baselineFailed, established bool) {
-	repo, err := openRepo(root)
-	if err != nil {
-		return false, false
-	}
-	wt, st, err := worktreeStatus(repo)
-	if err != nil {
-		return false, false
-	}
-	// A baseline is only meaningful if the tree differs from HEAD (there is a
-	// change to undo). A clean tree has nothing to gate against.
-	if st.IsClean() {
-		return false, false
-	}
-	tree := headTree(repo)
-	if tree == nil {
-		return false, false // no HEAD commit to use as a baseline
-	}
-
-	dir, err := os.MkdirTemp("", "open-agent-baseline-")
-	if err != nil {
-		return false, false
-	}
-	defer os.RemoveAll(dir)
-	if err := materializeTree(tree, dir); err != nil {
-		return false, false
-	}
-	overlayDeps(wt.Filesystem.Root(), dir) // so non-Go baselines have their deps
-
-	runDir := func() bool {
-		out, err := BashExecDir(ctx, dir, command, timeoutSec)
-		return err == nil && !strings.HasPrefix(out, "exit error:")
-	}
-	if runDir() {
-		return false, true // baseline passes → not a FAIL_TO_PASS (caller rejects)
-	}
-	// Confirm the baseline failure is deterministic. A flip (fail→pass) means the
-	// baseline is flaky and the FAIL_TO_PASS signal can't be trusted, so report
-	// not-established and let the caller fall back to the post-change-only gate.
-	if runDir() {
-		return false, false
-	}
-	return true, true
-}
-
 // RunWorktreeTestsOnBaselineCode implements TEST-DELTA FAIL_TO_PASS (the D12 gate):
 // it runs the WORKTREE's test files (and test fixtures) against HEAD's NON-test
 // PRODUCTION code — an isolated checkout of HEAD code plus only the change's test
-// edits — and reports whether they FAIL there. This generalizes the whole-suite
-// FAIL_TO_PASS (RunOnBaseline) to the TEST DIFF, so it is satisfied by (a) a bugfix
-// whose failing test is committed-red at HEAD, (b) a bugfix that writes its own repro
+// edits — and reports whether they FAIL there. This is the TEST-DELTA form of
+// FAIL_TO_PASS, so it is satisfied by (a) a bugfix whose failing test is
+// committed-red at HEAD, (b) a bugfix that writes its own repro
 // test, and (c) a feature-add whose new test references not-yet-existing symbols
 // (compile-fails on HEAD code) — while a change with NO distinguishing test (a vacuous
 // feature-add, or a behavior-preserving refactor) stays GREEN on baseline, so the
@@ -167,7 +102,7 @@ func RunOnBaseline(ctx context.Context, root, command string, timeoutSec int) (b
 // BUG-FIXES, but a non-Go green-baseline feature-add can false-reject (its new test
 // is restored away). A per-language test predicate is a documented follow-up.
 //
-// Like RunOnBaseline: the live tree is never mutated, each call is an isolated
+// The live tree is never mutated, each call is an isolated
 // checkout (crash- and concurrency-safe), a clean tree is unestablished, and a flaky
 // baseline (fail→pass on rerun) reports established=false so the caller falls back.
 func RunWorktreeTestsOnBaselineCode(ctx context.Context, root, command string, timeoutSec int) (baselineFailed, established bool) {
