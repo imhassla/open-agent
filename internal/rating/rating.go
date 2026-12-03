@@ -48,12 +48,28 @@ func Open(path string) *Store {
 		return s
 	}
 	if data, err := os.ReadFile(path); err == nil {
-		var loaded map[string]*Stat
-		if json.Unmarshal(data, &loaded) == nil && loaded != nil {
+		if loaded, ok := parseStats(data); ok {
 			s.stats = loaded
 		}
 	}
 	return s
+}
+
+// parseStats decodes a ratings file into a key→Stat map, dropping entries whose
+// value is JSON null (e.g. {"r|m":null}). Such entries are syntactically valid
+// but would leave a nil *Stat in the table, which Get dereferences and panics on.
+// ok is false when the data is not a JSON object (caller keeps its current state).
+func parseStats(data []byte) (map[string]*Stat, bool) {
+	var loaded map[string]*Stat
+	if json.Unmarshal(data, &loaded) != nil || loaded == nil {
+		return nil, false
+	}
+	for k, st := range loaded {
+		if st == nil {
+			delete(loaded, k)
+		}
+	}
+	return loaded, true
 }
 
 // Observation is one (bucket, model, outcome) sample for batch recording.
@@ -78,6 +94,11 @@ func (s *Store) Update(role, model string, passed bool, costUSD float64) {
 // one-shot workers) can no longer lose each other's recorded outcomes — the
 // on-disk state is re-read at the last moment and only THIS call's observations
 // are layered on top. In-memory readers (picks) tolerate a slightly stale copy.
+//
+// If the lock cannot be acquired the call is a no-op: without it we cannot
+// reload the latest on-disk state, so folding into (and saving) our possibly
+// stale in-memory map could overwrite another process's updates. Dropping this
+// batch is the safe choice — the same trade-off SeedIfAbsent makes.
 func (s *Store) UpdateMany(obs []Observation) {
 	if len(obs) == 0 {
 		return
@@ -85,10 +106,12 @@ func (s *Store) UpdateMany(obs []Observation) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.path != "" {
-		if fl, err := lockRatings(s.path); err == nil {
-			defer fl.unlock()
-			s.reloadLocked()
+		fl, err := lockRatings(s.path)
+		if err != nil {
+			return // cannot serialize with other processes — do not clobber them
 		}
+		defer fl.unlock()
+		s.reloadLocked()
 	}
 	for _, o := range obs {
 		s.foldLocked(o.Bucket, o.Model, o.Passed, o.CostUSD)
@@ -103,8 +126,7 @@ func (s *Store) reloadLocked() {
 	if err != nil {
 		return
 	}
-	var loaded map[string]*Stat
-	if json.Unmarshal(data, &loaded) == nil && loaded != nil {
+	if loaded, ok := parseStats(data); ok {
 		s.stats = loaded
 	}
 }

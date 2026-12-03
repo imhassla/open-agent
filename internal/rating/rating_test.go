@@ -234,3 +234,89 @@ func TestConcurrentStoresDoNotLoseUpdates(t *testing.T) {
 		t.Fatalf("s2's update missing")
 	}
 }
+
+// TestOpenDropsNullStats guards against a syntactically valid ratings file whose
+// values are JSON null ({"r|m":null}): the nil *Stat must never reach the table,
+// or Get/foldLocked would dereference it and panic.
+func TestOpenDropsNullStats(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "r.json")
+	if err := os.WriteFile(path, []byte(`{"code|m":null,"code|ok":{"samples":2,"pass_rate":1,"avg_cost":0.1}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := Open(path)
+	if _, ok := s.Get("code", "m"); ok {
+		t.Error("null-valued entry should be dropped, not loaded as a nil Stat")
+	}
+	if st, ok := s.Get("code", "ok"); !ok || st.Samples != 2 {
+		t.Errorf("valid entry lost: %+v ok=%v", st, ok)
+	}
+	// Folding into the previously-null key must start a fresh Stat, not panic.
+	s.Update("code", "m", true, 0.05)
+	if st, ok := s.Get("code", "m"); !ok || st.Samples != 1 {
+		t.Errorf("after update: %+v ok=%v, want 1 sample", st, ok)
+	}
+	// The reload path (UpdateMany) must drop nulls too: put one back on disk.
+	if err := os.WriteFile(path, []byte(`{"code|m":null,"code|ok":{"samples":2,"pass_rate":1,"avg_cost":0.1}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s.UpdateMany([]Observation{{Bucket: "code", Model: "ok", Passed: true, CostUSD: 0.1}})
+	if _, ok := s.Get("code", "m"); ok {
+		t.Error("reload should drop null-valued entries")
+	}
+	if st, ok := s.Get("code", "ok"); !ok || st.Samples != 3 {
+		t.Errorf("after reload+fold: %+v ok=%v, want 3 samples", st, ok)
+	}
+}
+
+// TestSeedIfAbsentSerializedWithUpdates pins the fix for the first-start race: a
+// seed that begins while the file is still absent must not clobber ratings written
+// after another process seeded and updated it. We hold the ratings file lock, start
+// SeedIfAbsent (it must block on that lock), write a user-learned file, then release
+// the lock. SeedIfAbsent must re-check absence under the lock, see the file, and
+// back off — leaving the learned data intact.
+func TestSeedIfAbsentSerializedWithUpdates(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "ratings.json")
+	// Take the same lock SeedIfAbsent/UpdateMany use, simulating a concurrent
+	// process that is mid-update while our seed is waiting.
+	fl, err := lockRatings(p)
+	if err != nil {
+		t.Fatalf("lockRatings: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		SeedIfAbsent(p) // must block until we release the lock
+		close(done)
+	}()
+	// While the seed is blocked, another process seeds+updates the file.
+	learned := []byte(`{"code|learned":{"samples":7,"pass_rate":0.9,"avg_cost":0.02}}`)
+	if err := os.WriteFile(p, learned, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fl.unlock()
+	<-done
+
+	st, ok := Open(p).Get("code", "learned")
+	if !ok || st.Samples != 7 {
+		t.Fatalf("delayed seed clobbered learned ratings: %+v ok=%v", st, ok)
+	}
+}
+
+// TestSeedIfAbsentConcurrentFirstStarts runs many first-start seeds alongside an
+// update on a fresh path; the recorded update must always survive.
+func TestSeedIfAbsentConcurrentFirstStarts(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "ratings.json")
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); SeedIfAbsent(p) }()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		Open(p).Update("code", "mine", true, 0.01)
+	}()
+	wg.Wait()
+	if st, ok := Open(p).Get("code", "mine"); !ok || st.Samples != 1 {
+		t.Fatalf("update lost to a concurrent seed: %+v ok=%v", st, ok)
+	}
+}
