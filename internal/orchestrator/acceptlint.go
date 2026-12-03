@@ -245,6 +245,13 @@ func vacuousTail(acc string) bool {
 		return true
 	}
 
+	// Rule 2b: the last statement is an AND-list made only of commands that
+	// cannot fail ("…; test -d . && ls >/dev/null" was a live planner acceptance:
+	// whatever precedes the ';' is discarded, and the rest always exits 0).
+	if allTriviallyTrue(lastStmt) {
+		return true
+	}
+
 	// Rule 3: the last pipeline stage of the last statement is vacuous and there
 	// is more than one stage ("cmd | true").
 	stages := splitShellTop(lastStmt, func(i int, c byte) bool {
@@ -264,8 +271,66 @@ func vacuousTail(acc string) bool {
 		if last == "true" || last == ":" || last == "/bin/true" {
 			return true
 		}
+		// Rule 4: a pipeline fed by a constant ("printf '%s\n' noted | grep -qx
+		// noted" was a live acceptance): its result never depends on the work.
+		if constantProducer(stages[0]) {
+			return true
+		}
 	}
 	return false
+}
+
+// constantProducer reports whether a pipeline stage prints a literal: echo or
+// printf with no expansion ($, backtick) and no redirection reading a file.
+func constantProducer(stage string) bool {
+	f := strings.Fields(trimStatement(stage))
+	if len(f) == 0 || (f[0] != "echo" && f[0] != "printf") {
+		return false
+	}
+	return !strings.ContainsAny(stage, "$`<")
+}
+
+// allTriviallyTrue reports whether every "&&"-joined part of stmt is a command
+// that always succeeds: echo/printf/pwd/true/:, a bare "ls" of the current
+// directory, or "test -d ." / "[ -d . ]". Redirections are ignored.
+func allTriviallyTrue(stmt string) bool {
+	if strings.Contains(stmt, "|") {
+		return false // pipelines and OR-lists are handled by rules 1 and 3
+	}
+	parts := strings.Split(stmt, "&&")
+	for _, part := range parts {
+		var words []string
+		for _, w := range strings.Fields(trimStatement(part)) {
+			if strings.HasPrefix(w, ">") || strings.HasPrefix(w, "2>") || strings.HasPrefix(w, "1>") || strings.HasPrefix(w, "&>") {
+				continue
+			}
+			words = append(words, w)
+		}
+		if len(words) == 0 {
+			return false
+		}
+		switch words[0] {
+		case "echo", "printf", "pwd", "true", ":":
+			continue
+		case "ls":
+			for _, a := range words[1:] {
+				if a != "." && !strings.HasPrefix(a, "-") {
+					return false
+				}
+			}
+			continue
+		case "test":
+			if strings.Join(words, " ") == "test -d ." {
+				continue
+			}
+		case "[":
+			if strings.Join(words, " ") == "[ -d . ]" {
+				continue
+			}
+		}
+		return false
+	}
+	return true
 }
 
 // repairAcceptanceSpacing fixes the common planner typo where a shell command

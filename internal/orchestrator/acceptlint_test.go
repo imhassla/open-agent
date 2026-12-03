@@ -324,3 +324,29 @@ func TestLintAcceptanceCheckOrder(t *testing.T) {
 		t.Fatalf("expected inverted error before shell check, got %q", err.Error())
 	}
 }
+
+func TestLintRejectsTriviallyTrueTail(t *testing.T) {
+	bad := []string{
+		"grep -rq -- '--json' . >/dev/null 2>&1; test -d . && ls >/dev/null",
+		"echo ok",
+		"python3 t.py; pwd",
+		"printf '%s\\n' noted | grep -qx noted",
+	}
+	for _, a := range bad {
+		if err := lintAcceptance(a); err == nil {
+			t.Errorf("vacuous acceptance passed lint: %q", a)
+		}
+	}
+	good := []string{
+		"grep -q 'func SumTo' sum.go && echo 'SumTo function found'",
+		"go build ./... && go test ./... && echo done",
+		"ls out/report.pdf",
+		"python3 -m unittest discover -v",
+		"echo \"$(python3 wc.py -l a.txt)\" | grep -q 2",
+	}
+	for _, a := range good {
+		if err := lintAcceptance(a); err != nil {
+			t.Errorf("real acceptance rejected: %q: %v", a, err)
+		}
+	}
+}
