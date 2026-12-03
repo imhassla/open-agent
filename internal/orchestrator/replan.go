@@ -45,9 +45,12 @@ func DefaultReplanner(ctx context.Context, d *Deps, t Task, failure string, bud 
 	}
 	prepared.EmitLoads(d.Emit, t.ID)
 	rt, _ := d.route(RolePlan)
-	p, err := makePlanWithRoute(ctx, d.Client, rt, goal, bud, d.Emit, "replan", t.ID, reference)
+	prof := probeProjectFn()
+	p, err := makePlanGrounded(ctx, d.Client, rt, goal, bud, d.Emit, "replan", t.ID, reference, prof)
 	if err != nil {
 		p = singleTaskPlan(goal)
+	} else {
+		finishPlan(p, goal, reference, prof, d.Emit)
 	}
 	p.Request = &request
 	return p, nil

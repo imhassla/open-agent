@@ -55,7 +55,7 @@ Decompose this goal into a minimal, dependency-aware task graph. Respond with ON
 "output_format":"<what the result should contain>","boundaries":"<what NOT to do / scope limits>"}]}
 
 Rules:
-- 2 to 5 tasks; ids unique; non-empty goal each; deps reference other task ids only; the graph MUST be acyclic.
+- 1 to 5 tasks (ONE task is the normal case — see TASK SIZING); ids unique; non-empty goal each; deps reference other task ids only; the graph MUST be acyclic.
 - role "code" = WRITING or EDITING files/code (also inspection that needs to READ files); "ask" = pure
   reasoning/synthesis that returns TEXT only; "research" = read-only web investigation (grounded, cited search).
 - Use a "research" task ONLY when the goal needs CURRENT EXTERNAL knowledge a code worker would otherwise guess
@@ -65,16 +65,26 @@ Rules:
 - CRITICAL: "ask" tasks have NO tools — they cannot write files, run commands, or produce code. Any task whose
   deliverable is a FILE or code (e.g. writing main.go, assembling/wiring the program, creating a config file)
   MUST be role "code", never "ask". If the goal's end product is a program/files, the FINAL assembly task is "code".
+- If the goal only wants a TEXT answer (a question, an explanation, a summary, a reply to send back), return
+  exactly ONE "ask" task whose goal is the user's request — no code task, no multi-step chain.
 - For every "code" task, set "acceptance" to a concrete shell command that verifies success (build/test);
-  it is run after the task and the task is only accepted if it exits 0. For Go, ALWAYS target the whole module
-  (go build ./... && go test ./...) — never guess a specific package directory, it is usually wrong.
-- Give each task a clear "output_format" and "boundaries" so the worker is not under-specified.
+  it is run after the task and the task is only accepted if it exits 0. GROUND IT IN THE PROJECT CONTEXT below:
+  use the project's whole-suite test command (or a narrower command of the SAME toolchain); never use another
+  ecosystem's toolchain (no go build/test without a go.mod, no pytest when it is not installed). For Go, ALWAYS
+  target the whole module (go build ./... && go test ./...) — never guess a specific package directory.
+  "acceptance" is a SHELL COMMAND or the empty string — never prose such as "N/A" or "manual verification".
+- Give each task a clear "output_format" and "boundaries" so the worker is not under-specified. Boundaries must
+  name the files the task may touch and forbid unrequested changes: no new dependency manifests or config
+  (requirements.txt, pyproject.toml, package.json, go.mod), no installing packages, no switching the test
+  framework, no edits to files outside the task's scope.
 - For code tasks set "kind":"refactor" ONLY when the task is purely behavior-preserving (refactor, rename,
   dead-code removal, formatting, comment/doc change, pure perf with identical outputs) and needs no new test;
   set "behavior" for anything that adds or changes observable behavior (feature, bugfix, API change). When
   unsure use "behavior" or omit "kind".
 - Use a FINAL "ask" task ONLY when the user wants a textual answer/report; for a code/file deliverable, end with
   a "code" task that writes and verifies the final artifact instead.
+- Do NOT create investigate/locate/survey tasks, and never a task whose deliverable is notes, a findings report
+  or a scratch file unless the user asked for that file: the code worker reads the code it needs itself.
 - Do NOT create a task whose only job is to run tests, verify, or check that the build passes — EVERY code task is
   automatically verified by running its acceptance command, so a separate "verify"/"check tests pass" task is pure
   waste. Likewise do not add a separate task just to read a file the code worker will read anyway.
@@ -108,7 +118,7 @@ on the extracted XML) — NEVER on internal structure you are guessing at (XML t
 counts, slide-file heuristics): a wrong structural assumption makes the worker fake the deliverable to satisfy
 it. When a task is to be done through an MCP server, NAME that server in the task goal ("… using deckcraft").
 
-EXAMPLE — goal "Add a rate limiter to the HTTP client and a CLI flag to configure it, with tests":
+EXAMPLE (a Go module) — goal "Add a rate limiter to the HTTP client and a CLI flag to configure it, with tests":
 {"goal":"...","tasks":[
  {"id":"t1","goal":"Implement a token-bucket rate limiter in the http client package with unit tests","role":"code","deps":[],"acceptance":"go build ./... && go test ./...","output_format":"limiter type + tests","boundaries":"do not change the CLI yet"},
  {"id":"t2","goal":"Add a --rate CLI flag wiring the limiter, with a test","role":"code","deps":["t1"],"acceptance":"go build ./... && go test ./...","output_format":"flag parsing + wiring + test","boundaries":"reuse t1's limiter; no new deps"}]}
@@ -120,8 +130,10 @@ func MakePlanWithRequest(ctx context.Context, d *Deps, goal string, request skil
 		return nil, err
 	}
 	rt, _ := d.route(RolePlan)
-	if p, err := makePlanWithRoute(ctx, d.Client, rt, goal, nil, d.Emit, "plan", "", reference); err == nil {
+	prof := probeProjectFn()
+	if p, err := makePlanGrounded(ctx, d.Client, rt, goal, nil, d.Emit, "plan", "", reference, prof); err == nil {
 		p.Request = &request
+		finishPlan(p, goal, reference, prof, d.Emit)
 		return p, nil
 	}
 	p := singleTaskPlan(goal)
@@ -129,15 +141,52 @@ func MakePlanWithRequest(ctx context.Context, d *Deps, goal string, request skil
 	return p, nil
 }
 
+// finishPlan applies the deterministic post-processing every top-level plan gets:
+// acceptance grounding against the project (groundPlan), pruning of inspect/
+// verify-only tasks, and collapsing a linear chain of tool-less ask tasks. Each
+// repair is traced as a "planfix" event so plan quality stays auditable.
+//
+// The ask-chain collapse only runs for a plain request (planning text == goal):
+// with skill/workflow context attached, ask workers carry skill tools and a
+// chain may stage skill reads deliberately.
+func finishPlan(p *Plan, goal, planningText string, prof ProjectProfile, em event.Emitter) {
+	if p == nil {
+		return
+	}
+	notes := groundPlan(p, prof)
+	if n := len(p.Tasks); n > 0 {
+		pruneRedundantTasks(p)
+		if len(p.Tasks) < n {
+			notes = append(notes, fmt.Sprintf("pruned %d inspect/verify-only task(s)", n-len(p.Tasks)))
+		}
+	}
+	if planningText == goal && collapseAskChain(p, goal) {
+		notes = append(notes, "collapsed a linear ask-only chain into one ask task")
+	}
+	if em != nil {
+		for _, n := range notes {
+			em.Emit(event.Event{Kind: "planfix", Text: n, TS: time.Now().Unix()})
+		}
+	}
+}
+
 // makePlanWithRoute generates ONE validated plan via a specific route (model +
 // system prompt), with a single parse-error repair retry, charging the (nil-safe)
 // budget for each call. It returns an error (rather than the single-task fallback)
 // so callers can distinguish a real plan from a degradation — consensus needs that.
 func makePlanWithRoute(ctx context.Context, client llm.Doer, rt Route, goal string, bud *budget.Budget, em event.Emitter, phase, taskID, requestText string) (*Plan, error) {
+	return makePlanGrounded(ctx, client, rt, goal, bud, em, phase, taskID, requestText, probeProjectFn())
+}
+
+// makePlanGrounded is makePlanWithRoute with an explicit project profile, whose
+// PROJECT CONTEXT block is appended to the planning prompt (after the fixed
+// rules, so the static prefix stays cache-friendly).
+func makePlanGrounded(ctx context.Context, client llm.Doer, rt Route, goal string, bud *budget.Budget, em event.Emitter, phase, taskID, requestText string, prof ProjectProfile) (*Plan, error) {
+	projectBlock := "\n\n" + prof.PromptBlock()
 	ask := func(extra string) (*Plan, error) {
 		resp, err := client.Chat(ctx, []llm.Message{
 			{Role: "system", Content: rt.System},
-			{Role: "user", Content: fmt.Sprintf(planTemplate, requestText) + extra},
+			{Role: "user", Content: fmt.Sprintf(planTemplate, requestText) + projectBlock + extra},
 		}, llm.ChatOptions{Model: rt.Model, MaxTokens: llm.EffortMaxTokens(2048, rt.Effort), JSONObject: true,
 			ReasoningEffort: rt.Effort})
 		if err != nil {
@@ -204,17 +253,19 @@ func MakePlanConsensusWithRequest(ctx context.Context, d *Deps, goal string, req
 	if atomic {
 		planClass = ClassPlanAtomic
 	}
+	prof := probeProjectFn()
 	stamp := func(p *Plan) *Plan {
 		if p != nil {
 			p.Request = &request // overwrite any model-generated provenance
 			p.PlanClass = string(planClass)
-			pruneRedundantTasks(p)
+			finishPlan(p, goal, reference, prof, d.Emit)
 		}
 		return p
 	}
 	fams := planFamilies(d, k)
 	plans := make([]*Plan, len(fams))
-	var wg sync.WaitGroup
+	routes := make([]Route, len(fams))
+	have := make([]bool, len(fams))
 	for i, f := range fams {
 		rt, ok := RoutesFor(f)[RolePlan]
 		if !ok {
@@ -233,13 +284,37 @@ func MakePlanConsensusWithRequest(ctx context.Context, d *Deps, goal string, req
 		if d.PlanEffort != "" {
 			rt.Effort = d.PlanEffort
 		}
+		routes[i], have[i] = rt, true
+	}
+	gen := func(i int) {
+		if p, err := makePlanGrounded(ctx, d.Client, routes[i], goal, bud, d.Emit, "plan", "", reference, prof); err == nil {
+			plans[i] = p
+		}
+	}
+	// Adaptive consensus: the primary family plans FIRST. A plan of at most
+	// adaptiveConsensusMaxTasks tasks is a simple goal where alternative
+	// decompositions barely differ, so it is accepted as is — the 3-planner
+	// fan-out + judge only runs for genuinely multi-part plans. (Live traces: the
+	// fan-out tripled planning spend on 1–2 task goals and its judge call alone
+	// cost more than the worker on a short answer.)
+	start := 0
+	if len(fams) > 1 && have[0] {
+		gen(0)
+		if p := plans[0]; p != nil && len(p.Tasks) <= adaptiveConsensusMaxTasks {
+			return stamp(p), nil
+		}
+		start = 1
+	}
+	var wg sync.WaitGroup
+	for i := start; i < len(fams); i++ {
+		if !have[i] {
+			continue
+		}
 		wg.Add(1)
-		go func(i int, rt Route) {
+		go func(i int) {
 			defer wg.Done()
-			if p, err := makePlanWithRoute(ctx, d.Client, rt, goal, bud, d.Emit, "plan", "", reference); err == nil {
-				plans[i] = p
-			}
-		}(i, rt)
+			gen(i)
+		}(i)
 	}
 	wg.Wait()
 
@@ -276,6 +351,10 @@ func MakePlanConsensusWithRequest(ctx context.Context, d *Deps, goal string, req
 	}
 	return stamp(best.plan), nil
 }
+
+// adaptiveConsensusMaxTasks is the largest primary plan accepted without the
+// cross-family consensus fan-out.
+const adaptiveConsensusMaxTasks = 2
 
 // famPlan pairs a candidate plan with the family that generated it.
 type famPlan struct {
@@ -470,7 +549,7 @@ func pruneRedundantTasks(p *Plan) {
 			if t.ID == terminal || t.Role != RoleCode {
 				continue
 			}
-			if !isRedundantVerifyTask(t.Goal) && !isInvestigateOnlyTask(t.Goal) {
+			if !isRedundantVerifyTask(t.Goal) && !isInvestigateOnlyTask(t.Goal) && !isReadOnlyTask(t) {
 				continue
 			}
 			pruned := t
@@ -516,7 +595,8 @@ func contractDeps(deps []string, removedID string, inherited []string) []string 
 func isInvestigateOnlyTask(goal string) bool {
 	g := strings.ToLower(goal)
 	investigate := false
-	for _, w := range []string{"inspect", "investigate", "analyze", "analyse", "understand", "examine", "diagnose", "identify", "look at", "review"} {
+	for _, w := range []string{"inspect", "investigate", "analyze", "analyse", "understand", "examine", "diagnose", "identify", "look at", "review",
+		"locate", "find out", "determine", "explore", "survey", "map out", "figure out", "gather", "study"} {
 		if strings.Contains(g, w) {
 			investigate = true
 			break
@@ -528,6 +608,19 @@ func isInvestigateOnlyTask(goal string) bool {
 	// Word-boundary verb forms, NOT substrings: "inspect the implementation" must
 	// prune, while "implement the function" must survive.
 	return !mutationVerbRe.MatchString(g)
+}
+
+// isReadOnlyTask reports whether the planner itself scoped a code task as
+// read-only ("Read-only inspection plus optionally a scratch note") and its goal
+// names no mutation. Such a task cannot satisfy the code gate honestly — the
+// no-op gate fails a clean tree and the apply-nudge pushes the worker to write
+// SOMETHING, which is how scratch-note-*.md files ended up in user trees.
+func isReadOnlyTask(t Task) bool {
+	b := strings.ToLower(t.Boundaries)
+	if !strings.Contains(b, "read-only") && !strings.Contains(b, "read only") {
+		return false
+	}
+	return !mutationVerbRe.MatchString(strings.ToLower(t.Goal))
 }
 
 var mutationVerbRe = regexp.MustCompile(`\b(fix(es|ed|ing)?|implement(s|ed|ing)?|add(s|ed|ing)?|write(s)?|wrote|writing|creat(e|es|ed|ing)|refactor(s|ed|ing)?|chang(e|es|ed|ing)|updat(e|es|ed|ing)|modif(y|ies|ied|ying)|remov(e|es|ed|ing)|delet(e|es|ed|ing)|renam(e|es|ed|ing)|appl(y|ies|ied|ying)|generat(e|es|ed|ing))\b`)

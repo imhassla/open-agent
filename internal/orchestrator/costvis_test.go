@@ -29,7 +29,7 @@ func (phaseDoer) reply(msgs []llm.Message, opt llm.ChatOptions) *llm.Response {
 	case strings.Contains(sys, "strict, independent reviewer"):
 		return mk(`{"pass":true,"feedback":"ok"}`, 300, 10, 0.0007)
 	case opt.JSONObject:
-		return mk(`{"goal":"g","tasks":[{"id":"t1","goal":"explain A","role":"ask","deps":[]},{"id":"t2","goal":"summarize","role":"ask","deps":["t1"]}]}`, 900, 120, 0.0031)
+		return mk(`{"goal":"g","tasks":[{"id":"t1","goal":"explain A","role":"ask","deps":[]},{"id":"t2","goal":"explain B","role":"ask","deps":[]},{"id":"t3","goal":"summarize","role":"ask","deps":["t1","t2"]}]}`, 900, 120, 0.0031)
 	default:
 		return mk("an answer", 500, 40, 0.0013)
 	}

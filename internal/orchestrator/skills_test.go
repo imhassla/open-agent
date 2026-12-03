@@ -1068,11 +1068,13 @@ func TestPlanConsensusJudgeReceivesSkillRequirementsAsTaskEvidence(t *testing.T)
 		// The source disappears after preparation. The tie-break must reuse the
 		// accepted reference, without another invocation or name resolution.
 		_ = os.Remove(filepath.Join(dir, "SKILL.md"))
+		// Three tasks: adaptive consensus only fans out beyond the primary
+		// planner for plans larger than adaptiveConsensusMaxTasks.
 		goal := "Publish archive manifest and report"
 		if opts.Model == firstModel {
 			goal = "Publish report only"
 		}
-		return &llm.Response{Message: llm.Message{Role: "assistant", Content: fmt.Sprintf(`{"goal":"archive","tasks":[{"id":"research","goal":"Research archive","role":"research","deps":[]},{"id":"answer","goal":%q,"role":"ask","deps":["research"]}]}`, goal)}}, nil
+		return &llm.Response{Message: llm.Message{Role: "assistant", Content: fmt.Sprintf(`{"goal":"archive","tasks":[{"id":"research","goal":"Research archive","role":"research","deps":[]},{"id":"research2","goal":"Research manifest format","role":"research","deps":[]},{"id":"answer","goal":%q,"role":"ask","deps":["research","research2"]}]}`, goal)}}, nil
 	}}
 	d := testDeps(t, model)
 	d.Family = FamilyKimi
