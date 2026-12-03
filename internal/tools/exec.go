@@ -1,7 +1,6 @@
 package tools
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -9,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -218,13 +218,16 @@ func execCapture(ctx context.Context, timeoutSec int, dir, name string, args ...
 	defer cancel()
 
 	cmd := groupCmd(cctx, dir, name, args...)
-	out, err := cmd.CombinedOutput()
-	return finalizeResult(string(out), cctx.Err() == context.DeadlineExceeded, timeoutSec, err)
+	var capture boundedCapture
+	cmd.Stdout = &capture
+	cmd.Stderr = &capture
+	err := cmd.Run()
+	return finalizeResult(capture.String(), cctx.Err() == context.DeadlineExceeded, timeoutSec, err)
 }
 
 // execCaptureStream is execCapture that ALSO tees combined stdout/stderr to w as
-// it runs, so the caller sees live progress. It still captures the full output
-// and returns the identical (capped, error-wrapped) result.
+// it runs, so the caller sees live progress. Capture remains bounded regardless
+// of how much output the command produces.
 func execCaptureStream(ctx context.Context, timeoutSec int, dir string, w io.Writer, name string, args ...string) (string, error) {
 	if timeoutSec <= 0 {
 		timeoutSec = 30
@@ -233,18 +236,63 @@ func execCaptureStream(ctx context.Context, timeoutSec int, dir string, w io.Wri
 	defer cancel()
 
 	cmd := groupCmd(cctx, dir, name, args...)
-	var buf bytes.Buffer
-	mw := io.MultiWriter(&buf, w) // capture + live
+	var capture boundedCapture
+	mw := io.MultiWriter(&capture, w) // bounded capture + live output
 	cmd.Stdout = mw
 	cmd.Stderr = mw
 
-	var runErr error
-	if err := cmd.Start(); err != nil {
-		runErr = err
-	} else {
-		runErr = cmd.Wait()
+	runErr := cmd.Run()
+	return finalizeResult(capture.String(), cctx.Err() == context.DeadlineExceeded, timeoutSec, runErr)
+}
+
+// boundedCapture retains only enough bytes to produce capOutput's head/tail
+// representation while always reporting the full write as consumed.
+type boundedCapture struct {
+	mu    sync.Mutex
+	head  []byte
+	tail  []byte
+	total int
+}
+
+func (c *boundedCapture) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := len(p)
+	c.total += n
+	half := maxBashBytes / 2
+	if len(c.head) < half {
+		take := half - len(c.head)
+		if take > len(p) {
+			take = len(p)
+		}
+		c.head = append(c.head, p[:take]...)
+		p = p[take:]
 	}
-	return finalizeResult(buf.String(), cctx.Err() == context.DeadlineExceeded, timeoutSec, runErr)
+	if len(p) >= half {
+		c.tail = append(c.tail[:0], p[len(p)-half:]...)
+	} else if len(p) > 0 {
+		if overflow := len(c.tail) + len(p) - half; overflow > 0 {
+			copy(c.tail, c.tail[overflow:])
+			c.tail = c.tail[:len(c.tail)-overflow]
+		}
+		c.tail = append(c.tail, p...)
+	}
+	return n, nil
+}
+
+func (c *boundedCapture) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.total <= maxBashBytes {
+		return string(append(append([]byte(nil), c.head...), c.tail...))
+	}
+	// Shrink head and tail so head+marker+tail stays within maxBashBytes:
+	// finalizeResult runs capOutput again, and an over-limit string would be
+	// re-capped through the middle — dropping this marker and reporting a bogus
+	// "[~30 bytes capped]" instead of the real count.
+	keep := maxBashBytes/2 - 32
+	head, tail := c.head[:min(keep, len(c.head))], c.tail[len(c.tail)-min(keep, len(c.tail)):]
+	return fmt.Sprintf("%s\n…[%d bytes capped]…\n%s", head, c.total-len(head)-len(tail), tail)
 }
 
 // capOutput keeps the head and tail of oversized output with a marker between.

@@ -89,6 +89,43 @@ func TestMCPReadOnlyCache(t *testing.T) {
 	}
 }
 
+func TestMCPReadCacheInvalidationOnMutation(t *testing.T) {
+	c := NewMCPClientForTest("w", false, []MCPTool{
+		{Name: "read", Annotations: map[string]any{"readOnlyHint": true}},
+		{Name: "edit"},
+	})
+	calls := 0
+	read := func() (string, error) { calls++; return fmt.Sprint(calls), nil }
+	c.cachedCall("read", nil, read)
+	if _, err := c.cachedCall("edit", nil, func() (string, error) {
+		return "", fmt.Errorf("mutated, then failed")
+	}); err == nil {
+		t.Fatal("expected mutating call error")
+	}
+	if out, _ := c.cachedCall("read", nil, read); out != "2" || calls != 2 {
+		t.Fatalf("read cache survived failed mutation: out=%q calls=%d", out, calls)
+	}
+
+	started, release := make(chan struct{}), make(chan struct{})
+	result := make(chan struct{})
+	go func() {
+		c.cachedCall("read", map[string]any{"inflight": true}, func() (string, error) {
+			close(started)
+			<-release
+			return "stale", nil
+		})
+		close(result)
+	}()
+	<-started
+	c.cachedCall("edit", nil, func() (string, error) { return "ok", nil })
+	close(release)
+	<-result
+	callsBefore := calls
+	if out, _ := c.cachedCall("read", map[string]any{"inflight": true}, read); out == "stale" || calls != callsBefore+1 {
+		t.Fatalf("in-flight read repopulated invalidated cache: out=%q calls=%d", out, calls)
+	}
+}
+
 func TestLoadMCPServers(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir) // guardrails confine writes to cwd

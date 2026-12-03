@@ -61,9 +61,10 @@ type MCPClient struct {
 	// next non-read-only call on this server. Cheap workers re-issue the same
 	// lookup (wordcraft list_commands, 154 KB) several steps apart; the server
 	// then does the work again and the whole text re-enters the context.
-	mu       sync.Mutex
-	readOnly map[string]bool
-	cache    map[string]string
+	mu         sync.Mutex
+	readOnly   map[string]bool
+	cache      map[string]string
+	generation uint64
 
 	// protocolVersion is what the server answered initialize with (it picks, per
 	// spec); empty when the server was reached via server/discover.
@@ -250,17 +251,16 @@ const cacheRepeatMin = 4 << 10
 
 func (c *MCPClient) cachedCall(name string, args map[string]any, do func() (string, error)) (string, error) {
 	if !c.readOnly[name] {
-		out, err := do()
-		if err == nil {
-			c.mu.Lock()
-			c.cache = nil
-			c.mu.Unlock()
-		}
-		return out, err
+		c.mu.Lock()
+		c.generation++
+		c.cache = nil
+		c.mu.Unlock()
+		return do()
 	}
 	key := name + "\x00" + canonicalArgs(args)
 	c.mu.Lock()
 	hit, ok := c.cache[key]
+	generation := c.generation
 	c.mu.Unlock()
 	if ok {
 		if len(hit) < cacheRepeatMin {
@@ -274,10 +274,12 @@ func (c *MCPClient) cachedCall(name string, args map[string]any, do func() (stri
 		return out, err
 	}
 	c.mu.Lock()
-	if c.cache == nil {
-		c.cache = map[string]string{}
+	if c.generation == generation {
+		if c.cache == nil {
+			c.cache = map[string]string{}
+		}
+		c.cache[key] = out
 	}
-	c.cache[key] = out
 	c.mu.Unlock()
 	return out, nil
 }
