@@ -458,6 +458,8 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 	res, rerr := w.Send(ctx, line)
 	if rerr != nil {
 		fmt.Fprintln(os.Stderr, "\nerror:", rerr)
+		// Charge the turn's spend BEFORE folding: foldHistory persists the
+		// session, so a restart with --continue must restore this turn's cost.
 		s.tokens += w.TotalTokens
 		s.cost += w.TotalCost
 		// Record the interrupted/failed turn in the transcript so a follow-up
@@ -486,9 +488,12 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 		fmt.Fprintf(os.Stderr, "(turn %s — partial; type a follow-up to continue)\n", reason)
 		answer += fmt.Sprintf("\n\n(note: this turn was cut short: %s — continue from here)", reason)
 	}
-	s.foldHistory(line, answer, w.SkillHistory()...)
+	// Charge the turn's spend BEFORE folding: foldHistory persists the session,
+	// so a restart with --continue must restore this turn's cost (and /cost must
+	// include it).
 	s.tokens += w.TotalTokens
 	s.cost += w.TotalCost
+	s.foldHistory(line, answer, w.SkillHistory()...)
 	s.deps.Tlog.Record(telemetry.Record{
 		Kind: string(role), Task: truncate(line, 200), Model: w.Model,
 		Steps: res.Steps, Tokens: w.TotalTokens, Cost: w.TotalCost, OK: true, ToolErrors: w.ToolErrors,
@@ -516,7 +521,9 @@ func (s *session) orchestrate(ctx context.Context, line string) {
 	}
 	// Account for the run budget on EVERY exit after planning — planning (the
 	// cross-family consensus) is already-spent API cost even if the plan is rejected.
-	defer func() { s.tokens += int(bud.Tokens()); s.cost += bud.CostUSD() }()
+	// Charge it BEFORE each foldHistory (which persists the session) so a restart
+	// with --continue restores this run's spend and /cost includes it.
+	charge := func() { s.tokens += int(bud.Tokens()); s.cost += bud.CostUSD() }
 	s.lastRun = runID
 
 	printPlan(os.Stderr, plan)
@@ -524,6 +531,7 @@ func (s *session) orchestrate(ctx context.Context, line string) {
 		switch askApproval(ctx, s.lines) {
 		case approveReject:
 			fmt.Fprintln(os.Stderr, "(skipped)")
+			charge()
 			s.foldHistory(line, "(plan skipped by the user)", planningSkillHistory(plan, s.history)...)
 			return
 		case approveAuto:
@@ -544,6 +552,7 @@ func (s *session) orchestrate(ctx context.Context, line string) {
 	default:
 		folded = "(orchestrated run produced no terminal output)"
 	}
+	charge()
 	s.foldHistory(line, folded, planningSkillHistory(plan, s.history)...)
 }
 

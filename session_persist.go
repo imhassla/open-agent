@@ -48,7 +48,9 @@ func saveSession(s *session) error {
 
 // loadSession restores a previously saved transcript ("" path = default). A
 // missing file yields an empty state and no error — a first --continue is not an
-// error, just an empty history.
+// error, just an empty history. A state with an empty history is still loadable
+// when it carries spend: /reset clears only the transcript and saves the
+// unchanged totals, so --continue must restore that spend rather than zero it.
 func loadSession() (sessionState, bool) {
 	data, err := os.ReadFile(sessionStatePath())
 	if err != nil {
@@ -58,5 +60,5 @@ func loadSession() (sessionState, bool) {
 	if json.Unmarshal(data, &st) != nil {
 		return sessionState{}, false
 	}
-	return st, len(st.History) > 0
+	return st, len(st.History) > 0 || st.Tokens != 0 || st.Cost != 0
 }
