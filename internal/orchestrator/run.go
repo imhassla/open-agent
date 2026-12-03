@@ -249,12 +249,16 @@ func buildTaskPrompt(t Task, inputs map[string]Artifact) string {
 	// correctly, and the run shipped a Word file under a .pdf name.
 	sb.WriteString("\n\nFile ownership: other tasks run in parallel in this directory and own the other deliverables. " +
 		"Create or modify ONLY the files your goal names; never write, overwrite, copy, rename or delete any other file, " +
-		"even to help — a sibling's verification depends on it.")
+		"even to help — a sibling's verification depends on it. " +
+		"Do not leave side files: no notes, scratch or report files, no new dependency manifests or config " +
+		"(requirements.txt, pyproject.toml, setup.cfg, package.json, go.mod), no installing packages, and do not " +
+		"convert existing tests to another test framework — unless your goal explicitly asks for that.")
 	if t.Acceptance != "" {
 		fmt.Fprintf(&sb, "\n\nAcceptance: your work will be verified by running `%s`; make it pass. "+
 			"If that command contradicts the goal (it treats a PDF as a zip, asserts a format or tag the goal does not call for), "+
 			"deliver what the GOAL asks for in the correct format and state the contradiction in your answer — never fake the "+
-			"deliverable to satisfy the check.", t.Acceptance)
+			"deliverable to satisfy the check. If the command cannot run because a tool or module is missing, do NOT add "+
+			"manifests/config or change the test framework to make it run — do the task and report the missing tool.", t.Acceptance)
 	}
 	return sb.String()
 }
