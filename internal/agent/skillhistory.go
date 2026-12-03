@@ -293,7 +293,7 @@ func (a *Agent) ConfigureSkills(catalog *skills.Catalog, request *skills.Request
 		}
 		retainedSources := len(a.skillMemory.Sources) > 0
 		a.skillMu.Unlock()
-		prepared := skills.Prepared{Request: original}
+		var prepared skills.Prepared
 		if !inherited {
 			prepared, err = catalog.Prepare(original)
 		} else if !retainedSources {

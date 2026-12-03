@@ -541,7 +541,7 @@ func toolArgs(tc llm.ToolCall) map[string]any {
 // agent's stream target, each line dim-prefixed so it reads as tool progress
 // (not the model's answer), and mutex-guarded so concurrent tool calls in one
 // step keep their lines intact.
-func (a *Agent) toolStreamWriter(tool string) io.Writer {
+func (a *Agent) toolStreamWriter() io.Writer {
 	return &prefixWriter{w: a.streamOut(), mu: &a.streamMu, prefix: "  │ "}
 }
 
@@ -685,7 +685,7 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) llm.Message {
 	var res string
 	var err error
 	if tool.Stream != nil && a.Streaming {
-		res, err = tool.Stream(ctx, args, a.toolStreamWriter(tc.Function.Name))
+		res, err = tool.Stream(ctx, args, a.toolStreamWriter())
 	} else {
 		res, err = tool.Handler(ctx, args)
 	}
