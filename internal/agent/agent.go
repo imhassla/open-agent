@@ -81,6 +81,7 @@ type Agent struct {
 	emptyNudges         int        // empty-answer re-prompts issued this Send (bounded to 1)
 	poisonNudges        int        // poisoned-tool-call recoveries this Send (bounded to 1)
 	guardRecoveries     int        // GuardRecovery rounds used this Send (bounded to 1)
+	sendInput           string     // the current Send's user message (thisSend finds where the Send began)
 	lengthRetries       int        // max_tokens-truncation retries this Send (bounded by maxLengthRetries)
 	editsApplied        int        // successful mutating tool calls this Send (envelope observability)
 
@@ -266,6 +267,7 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 	// Retain one current copy rather than every obsolete prefix.
 	a.msgs = WithSkillReminder(a.msgs, a.skillReminder())
 	a.msgs = append(a.msgs, llm.Message{Role: "user", Content: userInput})
+	a.sendInput = userInput
 
 	// Per-Send apply tracking (RequireApply). Reset each turn so a multi-turn REPL
 	// judges each turn independently; a no-op for one-shot orchestrator workers.
@@ -287,6 +289,10 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 	a.repeatMu.Lock()
 	a.abortReason = ""
 	a.noopEdits = 0
+	// Repeat/stuck history too: a reused worker (improve, selfreview) must not
+	// abort on its FIRST identical call of a new Send because an earlier Send
+	// made it twice — nor report "since step N" in another Send's numbering.
+	a.repeats, a.stuck = nil, nil
 	a.repeatMu.Unlock()
 
 	opts := llm.ChatOptions{Model: a.Model, Temperature: a.Temperature, TopP: a.TopP, TopK: a.TopK,
@@ -361,13 +367,18 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 				a.poisonNudges++
 				a.msgs = append(a.msgs, llm.Message{Role: "user", Content: "(your previous tool call was rejected by the provider as invalid or too large, and has been removed — retry with SMALL incremental edits: create or modify large files in parts, at most ~150 lines per tool call)"})
 				continue
-			case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
-				// The turn was INTERRUPTED (Ctrl-C) or timed out mid-flight.
-				// Salvage the best partial instead of discarding the whole turn —
-				// otherwise the interrupted work never enters the transcript and the
-				// next "continue" turn has no context to act on (it just emits a
-				// do-nothing acknowledgment).
-				return a.partial("interrupted", step), nil
+			case ctx.Err() != nil:
+				// The CALLER's context ended: Ctrl-C ("interrupted") or the run's
+				// deadline ("timeout"). Salvage the best partial instead of
+				// discarding the whole turn — otherwise the interrupted work never
+				// enters the transcript and the next "continue" turn has no context
+				// to act on. Only the caller's context counts: the HTTP client's own
+				// timeout also unwraps to DeadlineExceeded, and a hung provider is a
+				// failure to report, not the user pressing Ctrl-C.
+				if errors.Is(ctx.Err(), context.Canceled) {
+					return a.partial("interrupted", step), nil
+				}
+				return a.partial("timeout", step), nil
 			default:
 				return nil, fmt.Errorf("step %d: %w", step, err)
 			}
@@ -564,18 +575,37 @@ func (a *Agent) partial(reason string, steps int) *Result {
 
 // bestPartialAnswer returns the best salvageable text and whether it came from an
 // assistant message (vs a synthesized tool-output fallback).
+//
+// Only the current Send counts: with a loaded history (every session turn) an
+// earlier turn's answer would otherwise be returned — and folded into the
+// transcript — as this turn's.
 func (a *Agent) bestPartialAnswer() (string, bool) {
-	for i := len(a.msgs) - 1; i >= 0; i-- {
-		if a.msgs[i].Role == "assistant" && strings.TrimSpace(a.msgs[i].Content) != "" {
-			return stripThink(a.msgs[i].Content), true
+	msgs := a.thisSend()
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "assistant" && strings.TrimSpace(msgs[i].Content) != "" {
+			return stripThink(msgs[i].Content), true
 		}
 	}
-	for i := len(a.msgs) - 1; i >= 0; i-- {
-		if a.msgs[i].Role == "tool" && strings.TrimSpace(a.msgs[i].Content) != "" {
-			return "(stopped before a final answer; last tool output below)\n\n" + a.msgs[i].Content, false
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "tool" && strings.TrimSpace(msgs[i].Content) != "" {
+			return "(stopped before a final answer; last tool output below)\n\n" + msgs[i].Content, false
 		}
 	}
 	return "(stopped before producing any output)", false
+}
+
+// thisSend returns the messages after the current Send's user message. A
+// compaction that folded that message into its summary starts the Send at
+// the summary. Indexes are not kept: compaction and skill reminders reshape
+// a.msgs mid-Send.
+func (a *Agent) thisSend() []llm.Message {
+	for i := len(a.msgs) - 1; i >= 0; i-- {
+		m := a.msgs[i]
+		if m.Role == "user" && (m.Content == a.sendInput || strings.HasPrefix(m.Content, "[Summary of earlier context]")) {
+			return a.msgs[i+1:]
+		}
+	}
+	return nil
 }
 
 func (a *Agent) chat(ctx context.Context, opts llm.ChatOptions) (*llm.Response, error) {

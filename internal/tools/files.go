@@ -363,6 +363,9 @@ func editPlan(path, oldStr, newStr string, replaceAll bool) (before, after strin
 		if !ok {
 			return "", "", 0, "", missError("old_string", path, hint)
 		}
+		if out == before {
+			return "", "", 0, "", fmt.Errorf("old_string and new_string differ only in whitespace the file does not have, so nothing would change in %s", path)
+		}
 		return before, out, 1, how, nil
 	case n > 1 && !replaceAll:
 		return "", "", 0, "", fmt.Errorf("old_string occurs %d times in %s; add surrounding context to make it unique, or set replace_all=true", n, path)

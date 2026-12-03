@@ -38,7 +38,7 @@ func ContinuationNoteFor(reason string) string {
 
 // interruptedToolNote is appended to the result of a tool call that was
 // running when the turn was canceled.
-const interruptedToolNote = "[interrupted: the user stopped the turn (Ctrl-C) while this call was running — it may not have finished]"
+const interruptedToolNote = "[interrupted: the turn was stopped (Ctrl-C or cancellation) while this call was running — it may not have finished]"
 
 // guardRecoveryNote is the one recovery round GuardRecovery grants.
 func guardRecoveryNote(reason string) string {

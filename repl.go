@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/imhassla/open-agent/internal/agent"
@@ -65,8 +66,11 @@ type session struct {
 	cancelTurn context.CancelFunc // the running turn's cancel (nil when idle)
 	canceledAt time.Time          // when Ctrl-C canceled the running turn
 	idleIntAt  time.Time          // last Ctrl-C at the idle prompt
+	busy       bool               // a submitted line is being handled (not waiting at the prompt)
+	preCancel  bool               // Ctrl-C while busy before the turn's context existed
 
-	traceID string // run id of this session's events.jsonl trace
+	traceID       string      // run id of this session's events.jsonl trace
+	orchestrating atomic.Bool // an orchestrated run is in progress (its cost is traced in its own run)
 }
 
 // dim wraps s with the ANSI dim sequence only when color is enabled (interactive
@@ -83,7 +87,8 @@ func (s *session) dim(text string) string {
 type inputLine struct {
 	text   string
 	err    error
-	pasted int // lines merged into this input (coalescePaste); 0/1 = typed
+	pasted int       // lines merged into this input (coalescePaste); 0/1 = typed
+	at     time.Time // when the pump read it (coalescePaste measures gaps on arrival)
 }
 
 // holdTypeahead moves lines the user typed while the turn was running out of
@@ -125,12 +130,51 @@ func (s *session) nextLine() (inputLine, bool) {
 	return in, ok
 }
 
+// setBusy marks the session as handling a submitted line (true) or waiting at
+// the prompt (false); a new line starts with no Ctrl-C pending.
+func (s *session) setBusy(b bool) {
+	s.intMu.Lock()
+	s.busy = b
+	if b {
+		s.canceledAt, s.preCancel = time.Time{}, false
+	}
+	s.intMu.Unlock()
+}
+
+// quit ends the process from the signal goroutine. MCP servers run in their
+// own process group (they must survive the terminal's Ctrl-C), so they are
+// closed here rather than left to notice stdin EOF — a wrapper script that
+// ignores EOF would be orphaned.
+func (s *session) quit() {
+	if s.traceID != "" {
+		fmt.Fprintf(os.Stderr, "%s\n", s.dim("trace: open-agent show "+s.traceID))
+	}
+	done := make(chan struct{})
+	go func() {
+		for _, cl := range s.deps.MCP {
+			cl.Close()
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+	}
+	os.Exit(130)
+}
+
 // turnContext returns the context for one turn, canceled by Ctrl-C (see
 // handleInterrupts), and the func that ends the turn.
 func (s *session) turnContext() (context.Context, func()) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s.intMu.Lock()
-	s.cancelTurn, s.canceledAt = cancel, time.Time{}
+	s.cancelTurn = cancel
+	if s.preCancel {
+		// Ctrl-C landed after Enter but before the turn began (checkpoint
+		// snapshot, intent routing): it was meant for this turn.
+		s.preCancel = false
+		cancel()
+	}
 	s.intMu.Unlock()
 	return ctx, func() {
 		s.intMu.Lock()
@@ -154,17 +198,22 @@ func (s *session) handleInterrupts() {
 			now := time.Now()
 			s.intMu.Lock()
 			switch {
-			case s.cancelTurn != nil && s.canceledAt.IsZero():
+			case (s.cancelTurn != nil || s.busy) && s.canceledAt.IsZero():
 				s.canceledAt = now
-				s.cancelTurn()
-			case s.cancelTurn != nil && now.Sub(s.canceledAt) > 3*time.Second:
-				fmt.Fprintln(os.Stderr, "\n(the turn did not stop — quitting)")
-				os.Exit(130)
-			case s.cancelTurn != nil:
-				// still stopping: the first Ctrl-C is being handled
+				if s.cancelTurn != nil {
+					s.cancelTurn()
+				} else {
+					s.preCancel = true
+				}
+			case s.cancelTurn != nil || s.busy:
+				if now.Sub(s.canceledAt) > 3*time.Second {
+					fmt.Fprintln(os.Stderr, "\n(the turn did not stop — quitting)")
+					s.quit()
+				}
+				// else: still stopping — the first Ctrl-C is being handled
 			case now.Sub(s.idleIntAt) < 2*time.Second:
-				fmt.Fprintf(os.Stderr, "\nbye — session used %d tokens (~$%.4f)\n", s.tokens, s.cost)
-				os.Exit(130)
+				fmt.Fprintln(os.Stderr, "\nbye")
+				s.quit()
 			default:
 				s.idleIntAt = now
 				fmt.Fprint(os.Stderr, "\n"+s.dim("(Ctrl-C again to quit, or /exit)")+"\n› ")
@@ -186,7 +235,7 @@ func startInputPump() <-chan inputLine {
 		r := bufio.NewReader(os.Stdin)
 		for {
 			text, err := r.ReadString('\n')
-			raw <- inputLine{text: text, err: err}
+			raw <- inputLine{text: text, err: err, at: time.Now()}
 			if err != nil {
 				close(raw)
 				return
@@ -204,44 +253,65 @@ func startInputPump() <-chan inputLine {
 // once.
 const pasteGap = 25 * time.Millisecond
 
-// coalescePaste merges lines that arrive within gap of each other into ONE
+// coalescePaste merges lines that ARRIVED within gap of each other into ONE
 // input. Without it a pasted multi-line block (a stack trace, a spec) became
 // one request PER LINE: each ran as its own turn after the current one
 // finished, re-entering the work again and again — which looked like the agent
 // looping on its own.
+//
+// Gaps are measured on arrival (inputLine.at), not on read: lines typed one
+// by one while a turn runs queue up and are read back-to-back afterwards, yet
+// stay separate requests. A slash command is never merged with what follows.
 func coalescePaste(raw <-chan inputLine, gap time.Duration) <-chan inputLine {
 	out := make(chan inputLine)
 	go func() {
 		defer close(out)
+		var held *inputLine // read from raw but not part of the current input
 		for {
-			in, ok := <-raw
-			if !ok {
-				return
+			var in inputLine
+			if held != nil {
+				in, held = *held, nil
+			} else {
+				var ok bool
+				if in, ok = <-raw; !ok {
+					return
+				}
 			}
 			if in.err != nil {
 				out <- in
 				return
 			}
-			text, n := in.text, 1
-		merge:
-			for {
+			merged, last := in, in
+			merged.pasted = 1
+			for !strings.HasPrefix(strings.TrimSpace(in.text), "/") {
+				wait := time.Until(last.at.Add(gap))
+				if wait < 0 {
+					wait = 0
+				}
+				var nx inputLine
+				var ok bool
 				select {
-				case nx, ok := <-raw:
-					if !ok {
-						break merge
-					}
-					text += nx.text
-					n++
-					if nx.err != nil {
-						out <- inputLine{text: text, pasted: n}
-						out <- inputLine{err: nx.err}
-						return
-					}
-				case <-time.After(gap):
-					break merge
+				case nx, ok = <-raw:
+				case <-time.After(wait):
+				}
+				if !ok {
+					break // gap elapsed, or raw closed (its EOF is read next round)
+				}
+				if nx.at.Sub(last.at) >= gap {
+					held = &nx
+					break
+				}
+				merged.text += nx.text
+				merged.pasted++
+				last = nx
+				if nx.err != nil {
+					merged.err = nil
+					out <- merged
+					out <- inputLine{err: nx.err}
+					return
 				}
 			}
-			out <- inputLine{text: text, pasted: n}
+			out <- merged
 		}
 	}()
 	return out
@@ -270,7 +340,16 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 		if meta, err := json.Marshal(runMeta{Goal: "interactive session", Kind: "session"}); err == nil {
 			_ = os.WriteFile(filepath.Join(dir, "meta.json"), meta, 0o644)
 		}
-		deps.Emit = event.NewBus(event.StampRunID(id, event.JSONLSink(filepath.Join(dir, "events.jsonl"))), s.render.Emit)
+		trace := event.StampRunID(id, event.JSONLSink(filepath.Join(dir, "events.jsonl")))
+		deps.Emit = event.NewBus(func(e event.Event) {
+			if s.orchestrating.Load() {
+				// An orchestrated run keeps its own trace and books its spend
+				// there; the session trace records its cells (so `show` numbers
+				// them like the live /show) but not its cost a second time.
+				e.Cost = 0
+			}
+			trace(e)
+		}, s.render.Emit)
 		s.traceID = id
 	}
 
@@ -305,23 +384,34 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 	fmt.Fprintln(os.Stderr, "Type a request; intent is auto-detected. /help for commands, /exit (or Ctrl-D) to quit.")
 
 	if strings.TrimSpace(seed) != "" {
+		s.setBusy(true)
 		s.checkpointTurn()
 		s.turn(seed)
 	}
 	for {
+		s.setBusy(false)
 		fmt.Fprintf(os.Stderr, "\n%s\n› ", s.dim(statusLine(deps, s.pin, s.manual, s.model, s.tokens, s.cost)))
 		in, ok := s.nextLine()
 		if !ok || in.err != nil { // EOF / Ctrl-D / read error → end the session
 			fmt.Println()
 			break
 		}
+		if in.pasted > 1 {
+			// A paste never submits by itself: its last line is often still
+			// in the terminal's line editor (copied without a trailing
+			// newline) and would otherwise arrive later as a separate request.
+			// The next Enter completes and sends it.
+			fmt.Fprint(os.Stderr, s.dim(fmt.Sprintf("(pasted %d lines — press Enter to send)", in.pasted)))
+			if nx, ok := s.nextLine(); ok && nx.err == nil {
+				in.text += nx.text
+			}
+			fmt.Fprintln(os.Stderr)
+		}
 		line := strings.TrimSpace(in.text)
 		if line == "" {
 			continue
 		}
-		if in.pasted > 1 {
-			fmt.Fprintln(os.Stderr, s.dim(fmt.Sprintf("(pasted %d lines — sent as one message)", in.pasted)))
-		}
+		s.setBusy(true)
 		if strings.HasPrefix(line, "/") {
 			if s.slash(line) {
 				break
@@ -633,6 +723,10 @@ func (s *session) turn(line string) {
 	s.traceUser(line)
 	ctx, done := s.turnContext()
 	defer done()
+	if ctx.Err() != nil {
+		s.render.Printf("%s", s.dim("(canceled before it started)"))
+		return
+	}
 	defer s.beginTurn()()
 	if s.pin != "" {
 		s.converse(ctx, s.pin, line)
@@ -753,6 +847,8 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 // orchestrate runs a multi-step goal as one super-turn: plan → (manual gate) → execute
 // → fold the terminal deliverable back into the conversation as one assistant turn.
 func (s *session) orchestrate(ctx context.Context, line string) {
+	s.orchestrating.Store(true)
+	defer s.orchestrating.Store(false)
 	s.dropCarry() // a planned run starts from the dialog, not a cut-short worker
 	s.reconcileSkillMounts()
 	var references strings.Builder
@@ -797,7 +893,13 @@ func (s *session) orchestrate(ctx context.Context, line string) {
 	// keep flowing, the live status line stays off until it is done.
 	s.render.StatusOff()
 	s.render.Resume()
-	terminal, runErr := executePlan(ctx, s.deps, plan, bb, dir, runID, bud, s.render)
+	// The session bus (trace + UI), so the run's cells land in the session
+	// trace too and `show <session> N` numbers them like the live /show.
+	var sink event.Emitter = s.render
+	if s.deps.Emit != nil {
+		sink = s.deps.Emit
+	}
+	terminal, runErr := executePlan(ctx, s.deps, plan, bb, dir, runID, bud, sink)
 	s.render.StatusOn()
 	var folded string
 	switch {

@@ -284,3 +284,27 @@ func TestInterruptedToolIsMarked(t *testing.T) {
 		t.Fatalf("a budget stop keeps the plain continue note")
 	}
 }
+
+// A provider timeout (the HTTP client's own deadline, which unwraps to
+// DeadlineExceeded) is a failure — not the user pressing Ctrl-C.
+func TestProviderTimeoutIsNotAnInterrupt(t *testing.T) {
+	a := &Agent{Client: &scriptDoer{fn: func(int) (*llm.Response, error) {
+		return nil, fmt.Errorf("m: chat failed after 3 attempts: %w", context.DeadlineExceeded)
+	}}, Registry: NewRegistry(), MaxSteps: 5}
+	res, err := a.Run(context.Background(), "hi")
+	if err == nil || (res != nil && res.StopReason == "interrupted") {
+		t.Fatalf("want an error, got res=%+v err=%v", res, err)
+	}
+}
+
+// An interrupted turn must not return an EARLIER turn's answer as its own.
+func TestInterruptedPartialIgnoresLoadedHistory(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	a := &Agent{Client: &scriptDoer{fn: func(int) (*llm.Response, error) { return nil, context.Canceled }}, Registry: NewRegistry(), MaxSteps: 5}
+	a.LoadHistory([]llm.Message{{Role: "user", Content: "q1"}, {Role: "assistant", Content: "OLD ANSWER"}})
+	res, err := a.Send(ctx, "q2")
+	if err != nil || res.StopReason != "interrupted" || strings.Contains(res.Answer, "OLD ANSWER") {
+		t.Fatalf("got %+v err=%v", res, err)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/imhassla/open-agent/internal/llm"
@@ -99,6 +100,9 @@ func newCheckpointStore() *checkpointStore {
 func (s *checkpointStore) git(args ...string) (string, error) {
 	full := append([]string{"--git-dir=" + s.gitDir, "--work-tree=" + s.workTree}, args...)
 	cmd := exec.Command("git", full...)
+	// Own process group: a Ctrl-C meant for the session must not kill a
+	// snapshot or a /rewind checkout halfway.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
 }

@@ -72,6 +72,9 @@ func planPatch(edits []PatchEdit) (order []string, before, after map[string]stri
 			if !ok {
 				return nil, nil, nil, fmt.Errorf("edit %d: %w (nothing was written)", i+1, missError("search text", e.Path, hint))
 			}
+			if out == cur {
+				return nil, nil, nil, fmt.Errorf("edit %d: search and replace differ only in whitespace %s does not have, so nothing would change (nothing was written)", i+1, e.Path)
+			}
 			after[e.Path] = out
 			continue
 		case n > 1:

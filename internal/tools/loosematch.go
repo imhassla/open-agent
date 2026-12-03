@@ -38,10 +38,18 @@ func stripGutter(s string) (string, bool) {
 	if !seen {
 		return s, false
 	}
+	return stripGutterLines(s), true
+}
+
+// stripGutterLines removes the gutter from every line that has one. A
+// replacement often mixes copied (guttered) lines with newly typed ones, so it
+// is stripped line by line once the search proved to be guttered.
+func stripGutterLines(s string) string {
+	lines := strings.Split(s, "\n")
 	for i, l := range lines {
 		lines[i] = gutterRe.ReplaceAllString(l, "")
 	}
-	return strings.Join(lines, "\n"), true
+	return strings.Join(lines, "\n")
 }
 
 // lineMatch finds whole-line windows of content equal to old's lines under
@@ -81,39 +89,48 @@ func lineMatch(content string, oldLines []string, norm func(string) string) [][2
 
 func trimRightWS(s string) string { return strings.TrimRight(s, " \t\r") }
 
-// splitBody drops one trailing newline shared by old and repl, so a line-span
-// replacement (which excludes the last line's newline) keeps the file's.
-func splitBody(old, repl string) (oldBody, replBody string) {
-	if strings.HasSuffix(old, "\n") && strings.HasSuffix(repl, "\n") {
-		return strings.TrimSuffix(old, "\n"), strings.TrimSuffix(repl, "\n")
-	}
-	return strings.TrimSuffix(old, "\n"), repl
-}
-
 // looseReplace retries a search that has no exact occurrence in content. When
-// one safe normalization yields exactly one occurrence it returns the edited
-// content and a short note on what was tolerated. Otherwise it returns
-// ok=false and a hint for the error message ("" when it has none).
+// one safe normalization yields exactly one WHOLE-LINE occurrence it returns
+// the edited content and a short note on what was tolerated. Otherwise it
+// returns ok=false and a hint for the error message ("" when it has none).
+//
+// Matching is always line-aligned: a normalized search that only occurs inside
+// a longer line ("x := 1" in "max := 1") is not a match.
 func looseReplace(content, old, repl string) (out, note string, ok bool, hint string) {
+	var notes []string
 	if o, stripped := stripGutter(old); stripped {
-		r, _ := stripGutter(repl)
-		if n := strings.Count(content, o); n == 1 {
-			return strings.Replace(content, o, r, 1), "ignored the line-number prefixes copied from read_file", true, ""
-		}
-		old, repl = o, r
+		old, repl = o, stripGutterLines(repl)
+		notes = append(notes, "ignored the line-number prefixes copied from read_file")
 	}
-	oldBody, replBody := splitBody(old, repl)
-	oldLines := strings.Split(oldBody, "\n")
+	// A search ending in a newline covers whole lines including the last
+	// one's ending; a replacement without one deletes that ending too.
+	eatEnding := strings.HasSuffix(old, "\n") && !strings.HasSuffix(repl, "\n")
+	oldBody, replBody := strings.TrimSuffix(old, "\n"), repl
+	if strings.HasSuffix(old, "\n") {
+		replBody = strings.TrimSuffix(repl, "\n")
+	}
 	if strings.TrimSpace(oldBody) == "" {
 		return "", "", false, ""
 	}
+	oldLines := strings.Split(oldBody, "\n")
 	switch hits := lineMatch(content, oldLines, trimRightWS); len(hits) {
 	case 1:
-		h := hits[0]
-		if strings.Contains(content[h[0]:h[1]], "\r\n") && !strings.Contains(replBody, "\r\n") {
+		start, end := hits[0][0], hits[0][1]
+		crlf := strings.HasPrefix(content[end:], "\r\n") || strings.Contains(content[start:end], "\r\n")
+		if eatEnding {
+			if strings.HasPrefix(content[end:], "\r\n") {
+				end += 2
+			} else if strings.HasPrefix(content[end:], "\n") {
+				end++
+			}
+		}
+		if crlf && !strings.Contains(replBody, "\r\n") {
 			replBody = strings.ReplaceAll(replBody, "\n", "\r\n") // keep a CRLF file CRLF
 		}
-		return content[:h[0]] + replBody + content[h[1]:], "matched ignoring trailing whitespace", true, ""
+		if len(notes) == 0 {
+			notes = append(notes, "matched ignoring trailing whitespace")
+		}
+		return content[:start] + replBody + content[end:], strings.Join(notes, "; "), true, ""
 	case 0:
 	default:
 		return "", "", false, fmt.Sprintf("ignoring whitespace it matches %d places — add surrounding lines to make it unique", len(hits))

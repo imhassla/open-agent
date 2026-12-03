@@ -271,19 +271,38 @@ func TestEditApproverDecisions(t *testing.T) {
 }
 
 func TestCoalescePasteMergesBurstButNotTyping(t *testing.T) {
-	raw := make(chan inputLine, 8)
+	t0 := time.Now()
+	at := func(ms int) time.Time { return t0.Add(time.Duration(ms) * time.Millisecond) }
+	raw := make(chan inputLine, 16)
 	out := coalescePaste(raw, 20*time.Millisecond)
-	raw <- inputLine{text: "fix this:\n"}
-	raw <- inputLine{text: "panic: boom\n"}
-	raw <- inputLine{text: "main.go:12\n"}
-	if in := <-out; in.text != "fix this:\npanic: boom\nmain.go:12\n" || in.pasted != 3 {
-		t.Fatalf("a burst must arrive as one input, got %q (%d)", in.text, in.pasted)
+	// A paste: three lines arriving within a millisecond.
+	raw <- inputLine{text: "fix this:\n", at: at(0)}
+	raw <- inputLine{text: "panic: boom\n", at: at(1)}
+	raw <- inputLine{text: "main.go:12\n", at: at(1)}
+	// Typed while a turn ran: queued, read back-to-back later, but they
+	// ARRIVED seconds apart — separate requests.
+	raw <- inputLine{text: "and add tests\n", at: at(3000)}
+	raw <- inputLine{text: "then run vet\n", at: at(5000)}
+	// A slash command is never merged with what follows.
+	raw <- inputLine{text: "/code\n", at: at(9000)}
+	raw <- inputLine{text: "fix x\n", at: at(9001)}
+	want := []struct {
+		text   string
+		pasted int
+	}{
+		{"fix this:\npanic: boom\nmain.go:12\n", 3},
+		{"and add tests\n", 1},
+		{"then run vet\n", 1},
+		{"/code\n", 1},
+		{"fix x\n", 1},
 	}
-	raw <- inputLine{text: "next\n"}
-	if in := <-out; in.text != "next\n" || in.pasted != 1 {
-		t.Fatalf("a typed line stays its own input, got %q", in.text)
+	for _, w := range want {
+		in := <-out
+		if in.text != w.text || in.pasted != w.pasted {
+			t.Fatalf("got %q (%d), want %q (%d)", in.text, in.pasted, w.text, w.pasted)
+		}
 	}
-	raw <- inputLine{text: "tail", err: io.EOF}
+	raw <- inputLine{text: "tail", err: io.EOF, at: at(20000)}
 	if in := <-out; in.text != "tail" || in.err == nil {
 		t.Fatalf("EOF must pass through, got %+v", in)
 	}

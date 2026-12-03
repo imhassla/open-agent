@@ -2,6 +2,7 @@ package agent
 
 import (
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -78,7 +79,11 @@ func (a *Agent) snapshotEditTargets(tc llm.ToolCall) []fileSnap {
 	var snaps []fileSnap
 	seen := map[string]bool{}
 	for _, p := range paths {
-		if p == "" || seen[p] {
+		if p == "" {
+			continue
+		}
+		p = filepath.Clean(p) // "./x" and "x" are one file (planPatch cleans too)
+		if seen[p] {
 			continue
 		}
 		seen[p] = true
