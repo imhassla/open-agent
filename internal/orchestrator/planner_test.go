@@ -240,8 +240,8 @@ type planDoer struct{ json string }
 func (p planDoer) Chat(context.Context, []llm.Message, llm.ChatOptions) (*llm.Response, error) {
 	return &llm.Response{Message: llm.Message{Role: "assistant", Content: p.json}}, nil
 }
-func (p planDoer) ChatStream(_ context.Context, _ []llm.Message, _ llm.ChatOptions, _ llm.StreamHandler) (*llm.Response, error) {
-	return p.Chat(nil, nil, llm.ChatOptions{})
+func (p planDoer) ChatStream(ctx context.Context, _ []llm.Message, _ llm.ChatOptions, _ llm.StreamHandler) (*llm.Response, error) {
+	return p.Chat(ctx, nil, llm.ChatOptions{})
 }
 func (planDoer) Embed(context.Context, string, []string) ([][]float32, error) { return nil, nil }
 

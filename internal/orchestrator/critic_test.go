@@ -46,8 +46,8 @@ type criticDoer struct{ json string }
 func (c criticDoer) Chat(context.Context, []llm.Message, llm.ChatOptions) (*llm.Response, error) {
 	return &llm.Response{Message: llm.Message{Role: "assistant", Content: c.json}}, nil
 }
-func (c criticDoer) ChatStream(context.Context, []llm.Message, llm.ChatOptions, llm.StreamHandler) (*llm.Response, error) {
-	return c.Chat(nil, nil, llm.ChatOptions{})
+func (c criticDoer) ChatStream(ctx context.Context, _ []llm.Message, _ llm.ChatOptions, _ llm.StreamHandler) (*llm.Response, error) {
+	return c.Chat(ctx, nil, llm.ChatOptions{})
 }
 func (criticDoer) Embed(context.Context, string, []string) ([][]float32, error) { return nil, nil }
 

@@ -79,7 +79,7 @@ type labelDoer struct{ label string }
 func (l labelDoer) Chat(context.Context, []llm.Message, llm.ChatOptions) (*llm.Response, error) {
 	return &llm.Response{Message: llm.Message{Role: "assistant", Content: l.label}}, nil
 }
-func (l labelDoer) ChatStream(context.Context, []llm.Message, llm.ChatOptions, llm.StreamHandler) (*llm.Response, error) {
-	return l.Chat(nil, nil, llm.ChatOptions{})
+func (l labelDoer) ChatStream(ctx context.Context, _ []llm.Message, _ llm.ChatOptions, _ llm.StreamHandler) (*llm.Response, error) {
+	return l.Chat(ctx, nil, llm.ChatOptions{})
 }
 func (labelDoer) Embed(context.Context, string, []string) ([][]float32, error) { return nil, nil }

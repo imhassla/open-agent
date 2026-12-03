@@ -60,12 +60,12 @@ func TestViewAllowsInternalSymlinksAndRejectsRedirectedBundle(t *testing.T) {
 		t.Skip("symlink creation requires host privileges")
 	}
 	root, home, outside := t.TempDir(), t.TempDir(), t.TempDir()
-	dir := bundle(t, root, "links", "---\ndescription: links fixture\n---\nbody")
+	_ = bundle(t, root, "links", "---\ndescription: links fixture\n---\nbody")
 	meta, err := skills.Discover(root, home).Resolve("links")
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir = meta.BaseDir
+	dir := meta.BaseDir
 	if err := os.Mkdir(filepath.Join(dir, "nested"), 0700); err != nil {
 		t.Fatal(err)
 	}

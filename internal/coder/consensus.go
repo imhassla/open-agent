@@ -151,7 +151,7 @@ func SelfConsistency(ctx context.Context, c llm.Doer, genModels []string, judgeM
 // sound candidate, but loses to neutral candidates too and survives only when it
 // is all there is.
 func execRerank(cands []string) []string {
-	var sound, neutral, broken []string
+	var sound, neutral []string
 	for _, cand := range cands {
 		ok, known := goSyntaxOK(cand)
 		switch {
@@ -160,8 +160,7 @@ func execRerank(cands []string) []string {
 		case ok:
 			sound = append(sound, cand)
 		default:
-			// known && !ok => syntactically broken Go
-			broken = append(broken, cand)
+			// known && !ok => syntactically broken Go: dropped from the pool
 		}
 	}
 	if len(sound) > 0 {
