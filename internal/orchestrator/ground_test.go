@@ -335,3 +335,35 @@ func TestAdaptiveConsensusSkipsFanOutForSmallPlans(t *testing.T) {
 		t.Fatalf("a multi-part plan must still get consensus: %d calls", cd2.calls)
 	}
 }
+
+// TestDualGateTestsOnlyChange: adding tests for EXISTING behavior has no code
+// delta, so the gate must not demand FAIL_TO_PASS — except for a bugfix, where a
+// tests-only "fix" is exactly what the gate exists to reject.
+func TestDualGateTestsOnlyChange(t *testing.T) {
+	for _, tool := range []string{"git", "python3"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip(tool + " not on PATH")
+		}
+	}
+	dir := t.TempDir()
+	t.Chdir(dir)
+	writeFiles(t, dir, map[string]string{
+		"wc.py":      "def count(s):\n    return len(s.split())\n",
+		"test_wc.py": "from wc import count\n\ndef test_count():\n    assert count('a b') == 2\n",
+	})
+	for _, args := range [][]string{{"init", "-q"}, {"add", "-A"}, {"-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "-m", "init"}} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	writeFiles(t, dir, map[string]string{"test_wc.py": "from wc import count\n\ndef test_count():\n    assert count('a b') == 2\n\ndef test_empty():\n    assert count('') == 0\n"})
+	v := DualGateVerifier{RepoRoot: dir, TimeoutSec: 60}
+	task := Task{ID: "t1", Role: RoleCode, Goal: "Add tests in test_wc.py", Acceptance: pyFuncRunner, Class: ClassCodegen}
+	if got := v.Verify(context.Background(), task, Artifact{}); !got.Pass {
+		t.Fatalf("tests-only change rejected: %+v", got)
+	}
+	task.Class = ClassBugfix
+	if got := v.Verify(context.Background(), task, Artifact{}); got.Pass {
+		t.Fatal("a bugfix that only edits tests must stay under the test-delta gate")
+	}
+}

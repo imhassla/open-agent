@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -180,5 +181,64 @@ func TestGitStatusRespectsGitignore(t *testing.T) {
 	st, _ = GitStatus(dir)
 	if !strings.Contains(st, "new.go") || strings.Contains(st, "junk") {
 		t.Fatalf("status wrong:\n%s", st)
+	}
+}
+
+// initPyRepo commits a tiny Python project: wc.py + a passing test_wc.py.
+func initPyRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Chdir(dir)
+	repo, err := git.PlainInit(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dir, "wc.py"), "def count(s):\n    return len(s.split())\n")
+	writeFile(t, filepath.Join(dir, "test_wc.py"), "from wc import count\n\ndef test_count():\n    assert count('a b') == 2\n")
+	wt, _ := repo.Worktree()
+	for _, f := range []string{"wc.py", "test_wc.py"} {
+		if _, err := wt.Add(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := wt.Commit("init", &git.CommitOptions{Author: &object.Signature{Name: "t", Email: "t@t", When: time.Unix(1, 0)}}); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+const pyTestCmd = "python3 -c \"import test_wc as m; [getattr(m, n)() for n in dir(m) if n.startswith('test_')]\""
+
+// A Python feature-add: the new test (in an existing test_*.py) must be KEPT in
+// the baseline checkout, so it fails against HEAD code (FAIL_TO_PASS holds).
+func TestWorktreeBaselinePythonFeatureAdd(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not on PATH")
+	}
+	dir := initPyRepo(t)
+	writeFile(t, filepath.Join(dir, "wc.py"), "def count(s):\n    return len(s.split())\n\ndef lines(s):\n    return len(s.splitlines())\n")
+	writeFile(t, filepath.Join(dir, "test_wc.py"), "from wc import count\n\ndef test_count():\n    assert count('a b') == 2\n\ndef test_lines():\n    from wc import lines\n    assert lines('a\\nb') == 2\n")
+	failed, established := RunWorktreeTestsOnBaselineCode(context.Background(), dir, pyTestCmd, 60)
+	if !established || !failed {
+		t.Fatalf("python feature-add: failed=%v established=%v, want true/true", failed, established)
+	}
+	if only, ran := OnlyTestsChanged(dir); !ran || only {
+		t.Fatalf("code+test change reported as tests-only: only=%v ran=%v", only, ran)
+	}
+}
+
+func TestOnlyTestsChanged(t *testing.T) {
+	dir := initPyRepo(t)
+	if _, ran := OnlyTestsChanged(dir); ran {
+		t.Fatal("clean tree must be unestablished")
+	}
+	writeFile(t, filepath.Join(dir, "test_wc.py"), "from wc import count\n\ndef test_more():\n    assert count('') == 0\n")
+	writeFile(t, filepath.Join(dir, "tests", "test_new.py"), "def test_x():\n    pass\n")
+	if only, ran := OnlyTestsChanged(dir); !ran || !only {
+		t.Fatalf("tests-only change: only=%v ran=%v", only, ran)
+	}
+	writeFile(t, filepath.Join(dir, "requirements.txt"), "pytest\n")
+	if only, _ := OnlyTestsChanged(dir); only {
+		t.Fatal("a manifest change is not a test change")
 	}
 }

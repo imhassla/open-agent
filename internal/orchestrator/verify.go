@@ -180,6 +180,15 @@ func (v DualGateVerifier) Verify(ctx context.Context, t Task, _ Artifact) Verdic
 	if !pass && !flaky {
 		return Verdict{Pass: false, Gate: "test-delta", Feedback: fmt.Sprintf("acceptance `%s` failed after your change:\n%s", t.Acceptance, structuredFailure(out))}
 	}
+	// A change that touches ONLY tests ("add tests covering X" for existing
+	// behavior) has no production delta, so FAIL_TO_PASS is undefined for it:
+	// demanding it rejected correct test-writing work. A bugfix stays strict — a
+	// "fix" that only edits tests is exactly what the gate must catch.
+	if t.Class != ClassBugfix {
+		if only, ran := tools.OnlyTestsChanged(v.RepoRoot); ran && only {
+			return postChangeTail(ctx, t, v.RepoRoot, to, flaky, "post-change-only")
+		}
+	}
 	// TEST-DELTA FAIL_TO_PASS — checked even on a flaky post-change pass, so a
 	// self-healing test can't erase the invariant. The worktree's tests run against
 	// HEAD non-test code: if they ALREADY pass there, nothing distinguishes the

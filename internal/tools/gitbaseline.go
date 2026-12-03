@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -96,11 +97,12 @@ func extraIgnorePatterns(root string) []gitignore.Pattern {
 // because a NEW fixture it reads is absent (which would be a fixture-missing failure,
 // not a code delta). Everything else (production code, configs) is restored to HEAD.
 //
-// SCOPE: the test-delta is Go-specialized (it relies on *_test.go to identify which
-// edits are "tests"). In a non-Go repo no file matches the test predicate, so it
-// degrades to whole-tree FAIL_TO_PASS (pure-HEAD baseline) — correct for non-Go
-// BUG-FIXES, but a non-Go green-baseline feature-add can false-reject (its new test
-// is restored away). A per-language test predicate is a documented follow-up.
+// SCOPE: tests are recognized per ecosystem by IsTestPath (Go *_test.go, Python
+// test_*.py / *_test.py / conftest.py, JS/TS *.test.* / *_test.*, testdata/). It
+// used to be Go-only: a Python feature-add then had its new test restored away
+// with the code, stayed green on baseline and was false-rejected (observed live:
+// a correct --json flag with a correct test failed verification twice and was
+// replanned).
 //
 // The live tree is never mutated, each call is an isolated
 // checkout (crash- and concurrency-safe), a clean tree is unestablished, and a flaky
@@ -122,7 +124,7 @@ func RunWorktreeTestsOnBaselineCode(ctx context.Context, root, command string, t
 	// Checkout = HEAD code with production files restored to HEAD (so all production
 	// code is the pre-change version), and the worktree's TEST files + testdata
 	// fixtures applied (kept, not restored).
-	dir, cleanup, ok := materializeWithChanges(root, func(p string) bool { return !isGoTestFile(p) && !isTestData(p) })
+	dir, cleanup, ok := materializeWithChanges(root, func(p string) bool { return !IsTestPath(p) })
 	if !ok {
 		return false, false
 	}
@@ -272,4 +274,33 @@ func firstLine(s string) string {
 		return s[:i]
 	}
 	return s
+}
+
+// IsTestPath reports whether a repo-relative path is a test file or test
+// fixture in any supported ecosystem.
+func IsTestPath(p string) bool {
+	return isGoTestFile(p) || isAnyTestFile(p) || isTestData(p) || path.Base(p) == "conftest.py"
+}
+
+// OnlyTestsChanged reports whether every uncommitted change under root is a
+// test file or fixture (ran=false for a non-repo or a clean tree). A tests-only
+// change has no production code delta, so FAIL_TO_PASS cannot apply to it.
+func OnlyTestsChanged(root string) (only, ran bool) {
+	repo, err := openRepo(root)
+	if err != nil {
+		return false, false
+	}
+	_, st, err := worktreeStatus(repo)
+	if err != nil || st.IsClean() {
+		return false, false
+	}
+	for p, fs := range st {
+		if fs.Worktree == git.Unmodified && fs.Staging == git.Unmodified {
+			continue
+		}
+		if !IsTestPath(p) {
+			return false, true
+		}
+	}
+	return true, true
 }
