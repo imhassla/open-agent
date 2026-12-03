@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -181,6 +182,8 @@ func main() {
 	// selection: a cheap reasoning model decomposes the goal, the ladder still
 	// picks the best worker per task.
 	deps.PlanModel = opts.planModel
+	deps.PlanEffort = opts.planEffort
+	deps.WorkerEffort = opts.effort
 
 	// Opt-in MCP: load servers from the config and expose their tools to workers.
 	// Skipped when this invocation routes to best-of-N (code --candidates ≥ 2
@@ -499,11 +502,13 @@ type options struct {
 	deadline     time.Duration
 	noStream     bool
 	noRoute      bool
-	auto         bool // start the session hands-off (skip manual plan approval)
-	dryRun       bool // do: plan + cost estimate only, do not execute
-	candidates   int  // code: best-of-N candidate runs (>=2 activates, capped at 4)
-	jsonOut      bool // machine-readable result envelope (one-shot + do)
-	version      bool // --version (alias of the `version` subcommand)
+	auto         bool   // start the session hands-off (skip manual plan approval)
+	dryRun       bool   // do: plan + cost estimate only, do not execute
+	candidates   int    // code: best-of-N candidate runs (>=2 activates, capped at 4)
+	jsonOut      bool   // machine-readable result envelope (one-shot + do)
+	effort       string // --effort: worker reasoning effort ("" = provider default)
+	planEffort   string // --plan-effort: planner reasoning effort
+	version      bool   // --version (alias of the `version` subcommand)
 	port         int
 }
 
@@ -523,6 +528,13 @@ func parseArgs(args []string) (options, []string, error) {
 		}
 		return args[*i], nil
 	}
+	nextEffort := func(i *int, flag string) (string, error) {
+		v, err := next(i, flag)
+		if err == nil && !slices.Contains(llm.ReasoningEfforts, v) {
+			err = fmt.Errorf("%s %q: want one of %s", flag, v, strings.Join(llm.ReasoningEfforts, "|"))
+		}
+		return v, err
+	}
 	for i := 0; i < len(args); i++ {
 		var err error
 		switch args[i] {
@@ -533,6 +545,10 @@ func parseArgs(args []string) (options, []string, error) {
 			o.model, err = next(&i, args[i])
 		case "--plan-model":
 			o.planModel, err = next(&i, args[i])
+		case "--effort":
+			o.effort, err = nextEffort(&i, args[i])
+		case "--plan-effort":
+			o.planEffort, err = nextEffort(&i, args[i])
 		case "--review-model":
 			o.reviewModel, err = next(&i, args[i])
 		case "--changed":
@@ -777,7 +793,11 @@ Flags:
       --plan-model <slug>  Pin the ORCHESTRATOR (planner) model for do without
                        changing worker selection — a cheap reasoning model plans,
                        the cost ladder still picks the best worker per task.
-      --no-route       Disable the dynamic model router (ON by default) and use
+      --plan-effort <e>  Reasoning effort of the planner (minimal|low|medium|high);
+                       pairs with --plan-model, e.g. a luna planner at high.
+      --effort <e>     Reasoning effort of every worker (and of a one-shot run).
+                       Models without a reasoning knob ignore both.
+      --no-route      Disable the dynamic model router (ON by default) and use
                        static per-family selection. The router climbs a COST LADDER
                        per (role, class): free/cheapest models first, escalating to
                        pricier ones only when the learned pass-rate proves a rung

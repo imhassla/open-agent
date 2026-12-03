@@ -233,21 +233,22 @@ func BuildWorker(role Role, d *Deps, o Options) (*agent.Agent, error) {
 		// DefaultRunner sets for orchestrator RoleCode tasks. The REPL and one-shot
 		// leave it false so read-only/conversational turns are never nudged. Gated on
 		// RoleCode too, so a non-code role (which lacks write tools) is never trapped.
-		RequireApply: o.RequireApply && role == RoleCode,
-		Model:        model,
-		CompactModel: compactModel,
-		System:       rt.System + addendum,
-		Temperature:  samp.Temp,
-		TopP:         samp.TopP,
-		TopK:         samp.TopK,
-		Preamble:     preamble,
-		Registry:     reg,
-		MaxSteps:     maxSteps,
-		Verbose:      o.Verbose,
-		Streaming:    o.Streaming,
-		StreamOut:    o.StreamOut,
-		Emit:         d.Emit,
-		Budget:       o.Budget,
+		RequireApply:    o.RequireApply && role == RoleCode,
+		Model:           model,
+		CompactModel:    compactModel,
+		System:          rt.System + addendum,
+		Temperature:     samp.Temp,
+		ReasoningEffort: d.WorkerEffort,
+		TopP:            samp.TopP,
+		TopK:            samp.TopK,
+		Preamble:        preamble,
+		Registry:        reg,
+		MaxSteps:        maxSteps,
+		Verbose:         o.Verbose,
+		Streaming:       o.Streaming,
+		StreamOut:       o.StreamOut,
+		Emit:            d.Emit,
+		Budget:          o.Budget,
 	}
 	if catalog != nil {
 		worker.ConfigureSkills(catalog, o.Request, o.InheritedRequest)

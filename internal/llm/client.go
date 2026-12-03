@@ -208,6 +208,22 @@ type ChatOptions struct {
 	// JSONObject requests a structured JSON response (OpenRouter response_format).
 	// Models that don't support it ignore it, so callers must still parse defensively.
 	JSONObject bool
+	// ReasoningEffort, when set, is sent as OpenRouter's unified reasoning knob
+	// ({"reasoning":{"effort":...}}): minimal|low|medium|high. Reasoning tokens
+	// count against MaxTokens — callers raising effort must raise that too
+	// (EffortMaxTokens).
+	ReasoningEffort string
+}
+
+// ReasoningEfforts are the accepted --effort / --plan-effort values.
+var ReasoningEfforts = []string{"minimal", "low", "medium", "high"}
+
+// EffortMaxTokens raises a completion allowance so the effort level's thinking
+// fits next to the actual output: a 2048-token planner at effort high would
+// otherwise spend the whole allowance reasoning and return a truncated plan.
+func EffortMaxTokens(base int, effort string) int {
+	floor := map[string]int{"medium": 8192, "high": 16384}[effort]
+	return max(base, floor)
 }
 
 // StreamHandler receives incremental assistant text as it arrives.
@@ -233,6 +249,9 @@ func (c *Client) body(msgs []Message, opt ChatOptions, stream bool) ([]byte, err
 	}
 	if len(opt.Tools) > 0 {
 		m["tools"] = opt.Tools
+	}
+	if opt.ReasoningEffort != "" {
+		m["reasoning"] = map[string]any{"effort": opt.ReasoningEffort}
 	}
 	if opt.Temperature > 0 {
 		m["temperature"] = opt.Temperature

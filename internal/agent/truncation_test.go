@@ -71,3 +71,19 @@ func TestTruncatedEmptyAnswerRetriesAreBounded(t *testing.T) {
 		t.Errorf("%d calls: truncation retries must be bounded by %d", len(maxTok), maxLengthRetries)
 	}
 }
+
+// The worker's reasoning effort reaches every request, with the allowance raised
+// so high-effort thinking doesn't crowd out the output.
+func TestWorkerEffortReachesRequest(t *testing.T) {
+	var got []llm.ChatOptions
+	a := &Agent{Client: optDoer{func(opt llm.ChatOptions) (*llm.Response, error) {
+		got = append(got, opt)
+		return &llm.Response{Message: llm.Message{Role: "assistant", Content: "done"}}, nil
+	}}, Registry: NewRegistry(), MaxSteps: 3, ReasoningEffort: "high"}
+	if _, err := a.Run(context.Background(), "x"); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].ReasoningEffort != "high" || got[0].MaxTokens != 16384 {
+		t.Errorf("opts = %+v, want effort high with 16384 max_tokens", got)
+	}
+}

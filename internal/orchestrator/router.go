@@ -48,7 +48,8 @@ const DefaultFamily = FamilyKimi
 type Route struct {
 	Model    string
 	System   string
-	MaxSteps int // 0 = agent default
+	MaxSteps int    // 0 = agent default
+	Effort   string // reasoning effort for this route's calls ("" = provider default)
 }
 
 // sampling is a family's lab-recommended request parameters (0 = leave provider

@@ -46,6 +46,13 @@ type Deps struct {
 	// "economical orchestrator, strong workers" lever for autonomous `do`.
 	PlanModel string
 
+	// PlanEffort / WorkerEffort set the reasoning effort of the planner and of
+	// every worker ("" = provider default) — e.g. a single cheap reasoning
+	// family planning at high effort with workers at low. Models without a
+	// reasoning knob ignore it.
+	PlanEffort   string
+	WorkerEffort string
+
 	// Search is a run-wide web_search result cache (shared across all workers of a
 	// run) so a repeated query isn't billed twice. nil disables caching.
 	Search *agent.SearchCache

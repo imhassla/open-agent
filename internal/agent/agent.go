@@ -19,24 +19,25 @@ import (
 )
 
 type Agent struct {
-	Client       llm.Doer // interface so tests/orchestrator can inject a fake or share one client
-	Model        string
-	CompactModel string  // cheap model used for context compaction (family-specific; "" = default)
-	Label        string  // task/run label stamped on emitted events (for observability)
-	Temperature  float64 // lab-recommended sampling (0 = provider default; <0 = explicit 0.0)
-	TopP         float64 // 0 = provider default
-	TopK         int     // 0 = provider default
-	System       string
-	Preamble     string                       // per-run context (e.g. telemetry hints) injected as the first user turn, NOT into the cached system prefix
-	PrepareInput func(string) (string, error) // optional task reference context; preserves original input separately
-	Registry     *Registry
-	MaxSteps     int
-	Verbose      bool
-	Streaming    bool           // stream assistant text live
-	StreamOut    io.Writer      // where streamed text goes (nil = os.Stderr)
-	Emit         event.Emitter  // optional structured-event sink (nil = discard)
-	Budget       *budget.Budget // optional shared run budget (nil = derive from MaxSteps, DefaultMaxSteps when 0)
-	JSONObject   bool           // force response_format=json_object (provider-enforced valid JSON; used by tool-free finalizers)
+	Client          llm.Doer // interface so tests/orchestrator can inject a fake or share one client
+	Model           string
+	CompactModel    string  // cheap model used for context compaction (family-specific; "" = default)
+	Label           string  // task/run label stamped on emitted events (for observability)
+	Temperature     float64 // lab-recommended sampling (0 = provider default; <0 = explicit 0.0)
+	TopP            float64 // 0 = provider default
+	ReasoningEffort string  // "" = provider default; see llm.ChatOptions.ReasoningEffort
+	TopK            int     // 0 = provider default
+	System          string
+	Preamble        string                       // per-run context (e.g. telemetry hints) injected as the first user turn, NOT into the cached system prefix
+	PrepareInput    func(string) (string, error) // optional task reference context; preserves original input separately
+	Registry        *Registry
+	MaxSteps        int
+	Verbose         bool
+	Streaming       bool           // stream assistant text live
+	StreamOut       io.Writer      // where streamed text goes (nil = os.Stderr)
+	Emit            event.Emitter  // optional structured-event sink (nil = discard)
+	Budget          *budget.Budget // optional shared run budget (nil = derive from MaxSteps, DefaultMaxSteps when 0)
+	JSONObject      bool           // force response_format=json_object (provider-enforced valid JSON; used by tool-free finalizers)
 
 	// RequireApply makes the loop refuse to "complete" a task that GENERATED code
 	// without WRITING it: set true only for code workers (by BuildWorker). When the
@@ -240,7 +241,8 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 	a.StepsTaken = 0
 
 	opts := llm.ChatOptions{Model: a.Model, Temperature: a.Temperature, TopP: a.TopP, TopK: a.TopK,
-		Tools: a.Registry.Defs(), MaxTokens: 8192, JSONObject: a.JSONObject}
+		Tools: a.Registry.Defs(), MaxTokens: llm.EffortMaxTokens(8192, a.ReasoningEffort), JSONObject: a.JSONObject,
+		ReasoningEffort: a.ReasoningEffort}
 
 	bud := a.Budget
 	if bud == nil {

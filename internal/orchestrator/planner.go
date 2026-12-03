@@ -121,7 +121,8 @@ func makePlanWithRoute(ctx context.Context, client llm.Doer, rt Route, goal stri
 		resp, err := client.Chat(ctx, []llm.Message{
 			{Role: "system", Content: rt.System},
 			{Role: "user", Content: fmt.Sprintf(planTemplate, requestText) + extra},
-		}, llm.ChatOptions{Model: rt.Model, MaxTokens: 2048, JSONObject: true})
+		}, llm.ChatOptions{Model: rt.Model, MaxTokens: llm.EffortMaxTokens(2048, rt.Effort), JSONObject: true,
+			ReasoningEffort: rt.Effort})
 		if err != nil {
 			return nil, err
 		}
@@ -198,6 +199,7 @@ func MakePlanConsensusWithRequest(ctx context.Context, d *Deps, goal string, req
 		} else if len(fams) == 1 {
 			rt.Model = d.pickModel(RolePlan, planClass, rt.Model, "")
 		}
+		rt.Effort = d.PlanEffort
 		wg.Add(1)
 		go func(i int, rt Route) {
 			defer wg.Done()
