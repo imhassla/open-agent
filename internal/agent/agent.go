@@ -57,6 +57,7 @@ type Agent struct {
 	repeatMu      sync.Mutex
 	repeats       map[string]repeatRec // (tool+args) → last result fingerprint (loop-wander guard)
 	abortReason   string               // set by the repeat guard when a loop is beyond nudging; the step loop returns a partial
+	noopEdits     int                  // rejected no-op edit_file/apply_patch calls this session (guard: 3 abort the run)
 	stuck         map[string]stuckRec  // tool → consecutive identical ERROR text despite CHANGED args
 	streamMu      sync.Mutex           // serializes live tool-output writes (concurrent dispatch)
 	todoMu        sync.Mutex
@@ -176,6 +177,7 @@ func (a *Agent) Reset() {
 	a.repeatMu.Lock()
 	a.repeats = nil // a fresh session has no earlier calls to be "repeats" of
 	a.abortReason = ""
+	a.noopEdits = 0
 	a.repeatMu.Unlock()
 }
 
@@ -632,6 +634,18 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) llm.Message {
 		}
 	}
 
+	// No-op edit guard: an edit_file whose old_string == new_string, or an
+	// apply_patch whose search and replace are identical, changes nothing. Weak
+	// workers emit these over and over, burning steps while the tree stays clean,
+	// so detect it BEFORE the handler runs: nothing is written, the model is told
+	// why, and three such calls abort the task as a partial.
+	if noopMsg := noopEditMessage(tc.Function.Name, args); noopMsg != "" {
+		a.recordNoopEdit()
+		a.emit(event.Event{Kind: "toolres", TaskID: a.Label, Model: a.Model,
+			Text: tc.Function.Name + " ERROR: no-op edit"})
+		return reply(a.guardResult(tc.Function.Name, tc.Function.Arguments, noopMsg))
+	}
+
 	// todo_write is DISPATCH-intercepted: it mutates the worker's in-task plan, so
 	// it needs agent state the registry closure can't reach. The rendered list is
 	// returned as the tool result, so the plan lives in the conversation (survives
@@ -698,7 +712,52 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) llm.Message {
 	if note := a.postEditVerify(tc.Function.Name, tool, args); note != "" {
 		res += note
 	}
+	if tool.Applies {
+		// A real mutation landed: the no-op streak (consecutive by intent) is over.
+		a.repeatMu.Lock()
+		a.noopEdits = 0
+		a.repeatMu.Unlock()
+	}
 	return reply(a.guardResult(tc.Function.Name, tc.Function.Arguments, res))
+}
+
+// noopEditMessage returns the model-facing error when an edit call would change
+// nothing (edit_file: old_string == new_string; apply_patch: any item's search ==
+// replace), and "" when the call is a real edit. An empty old_string/search
+// counts as NOT a no-op: that is a different error (the handler reports it).
+func noopEditMessage(name string, args map[string]any) string {
+	switch name {
+	case "edit_file":
+		if old := argStr(args, "old_string"); old != "" && old == argStr(args, "new_string") {
+			return "ERROR: no-op edit: old_string and new_string are identical, so nothing would change. " +
+				"The file is NOT modified. Re-read the file and make a real change, or call final_answer if the work is already done."
+		}
+	case "apply_patch":
+		edits, err := parsePatchEdits(args)
+		if err != nil {
+			return "" // a malformed patch is the handler's error to report
+		}
+		for _, e := range edits {
+			if e.Search != "" && e.Search == e.Replace {
+				return "ERROR: no-op edit: search and replace are identical, so nothing would change. " +
+					"The file is NOT modified. Re-read the file and make a real change, or call final_answer if the work is already done."
+			}
+		}
+	}
+	return ""
+}
+
+// recordNoopEdit counts a rejected no-op edit (repeatMu guards it, like the
+// other loop guards) and aborts the run at 3: a worker that keeps resubmitting
+// edits that change nothing is stuck, and each attempt costs a model round-trip
+// while the tree stays clean.
+func (a *Agent) recordNoopEdit() {
+	a.repeatMu.Lock()
+	defer a.repeatMu.Unlock()
+	a.noopEdits++
+	if a.noopEdits >= 3 && a.abortReason == "" {
+		a.abortReason = "stuck: 3 no-op edits (old_string == new_string) — the worker keeps submitting edits that change nothing"
+	}
 }
 
 // repeatRec remembers one (tool, args) call's result fingerprint, the step it
@@ -773,8 +832,10 @@ func (a *Agent) noteRepeat(name, rawArgs, res string) (string, bool) {
 }
 
 // repeatAbortCalls is the number of byte-identical (tool, args) calls with a
-// byte-identical result after which the loop gives up on the task.
-const repeatAbortCalls = 6
+// byte-identical result after which the loop gives up on the task. With 4: call
+// 1 runs normally, call 2 gets the advisory note, call 3 is suppressed, call 4
+// aborts the task as a partial (the advisory nudge still comes first).
+const repeatAbortCalls = 4
 
 // stuckRec tracks, per tool, how many times in a row the SAME error text came
 // back while the arguments kept changing — the blind spot of noteRepeat, which
@@ -790,8 +851,10 @@ const stuckThreshold = 3
 
 // stuckAbortCount: the same error this many times in a row (arguments varying)
 // ends the task as a partial — the nudge did not land, and a worker was seen
-// burning 103 steps on gridcraft set_cell/format_range argument errors.
-const stuckAbortCount = 10
+// burning 103 steps on gridcraft set_cell/format_range argument errors. With 6
+// the stuckThreshold (3) nudge still comes first, three more identical failures
+// later the run is aborted.
+const stuckAbortCount = 6
 
 // noteStuck handles the loop noteRepeat cannot: a worker that re-issues a
 // failing call with a DIFFERENT argument each time but gets the identical error
