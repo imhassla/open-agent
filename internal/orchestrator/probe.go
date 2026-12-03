@@ -40,6 +40,7 @@ type ProjectProfile struct {
 	PythonTests     []string // test files (relative), bounded
 	PythonTestStyle string   // "pytest" (plain test_ functions), "unittest", "mixed", or ""
 	PytestAvailable bool     // `python3 -c "import pytest"` succeeds
+	PytestBinary    bool     // a `pytest` executable is on PATH
 	// Toolchains found on PATH.
 	Tools []string
 	// TestCommand is the canonical whole-suite command for this project ("" if
@@ -185,6 +186,8 @@ func ProbeProject(root string) ProjectProfile {
 	}
 	if p.hasTool("python3") && (pyFiles > 0 || p.Empty) {
 		p.PytestAvailable = pytestAvailable()
+		_, err := exec.LookPath("pytest")
+		p.PytestBinary = err == nil
 	}
 	switch {
 	case unittestFiles > 0 && funcFiles > 0:
@@ -295,7 +298,7 @@ func (p ProjectProfile) PromptBlock() string {
 	}
 	if p.has("python") || p.Empty {
 		if p.PytestAvailable {
-			b.WriteString("- pytest is installed.\n")
+			b.WriteString("- pytest is installed — invoke it as `python3 -m pytest` (a bare `pytest` may not be on PATH).\n")
 		} else {
 			b.WriteString("- pytest is NOT installed (and nothing gets installed): never use pytest in an acceptance; keep tests as plain `def test_*` functions with bare asserts (no fixtures) and verify them with the stdlib runner given below, or run a test file directly with python3.\n")
 		}

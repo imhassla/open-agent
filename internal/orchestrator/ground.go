@@ -48,6 +48,10 @@ func groundPlan(p *Plan, prof ProjectProfile) []string {
 			notes = append(notes, note)
 			continue
 		}
+		if fixed := modulePytest(acc, prof); fixed != acc {
+			t.Acceptance, acc = fixed, fixed
+			notes = append(notes, "task "+t.ID+": bare pytest is not on PATH — invoked as python3 -m pytest")
+		}
 		if reason := ecosystemMismatch(acc, taskText+" "+p.Goal, prof); reason != "" {
 			repl := replacementAcceptance(acc, taskText, prof)
 			t.Acceptance = repl
@@ -140,6 +144,30 @@ func ecosystemMismatch(acc, text string, prof ProjectProfile) string {
 		return "cargo acceptance in a project with no Cargo.toml"
 	}
 	return ""
+}
+
+var reBarePytest = regexp.MustCompile(`(^|[\s;&|(])pytest\b`)
+
+// modulePytest rewrites a bare `pytest` command to `python3 -m pytest` when
+// pytest is importable but has no executable on PATH (a user-site install: the
+// module exists, the console script is not on PATH, and `pytest …` exits 127).
+func modulePytest(acc string, prof ProjectProfile) string {
+	if !prof.PytestAvailable || prof.PytestBinary {
+		return acc
+	}
+	var b strings.Builder
+	last := 0
+	for _, m := range reBarePytest.FindAllStringSubmatchIndex(acc, -1) {
+		start := m[3] // end of the separator group = start of "pytest"
+		if strings.HasSuffix(strings.TrimRight(acc[:start], " \t"), "-m") {
+			continue // already "python3 -m pytest"
+		}
+		b.WriteString(acc[last:start])
+		b.WriteString("python3 -m pytest")
+		last = start + len("pytest")
+	}
+	b.WriteString(acc[last:])
+	return b.String()
 }
 
 var rePyTestMention = regexp.MustCompile(`(?i)(test_\w*\.py|\w+_test\.py|pytest|unit ?tests?\b|\btests?\b)`)

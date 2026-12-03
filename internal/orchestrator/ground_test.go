@@ -214,6 +214,24 @@ func TestGroundPlanKeepsLegitimateToolchains(t *testing.T) {
 	}
 }
 
+func TestModulePytest(t *testing.T) {
+	prof := ProjectProfile{PytestAvailable: true, Ecosystems: []string{"python"}}
+	for in, want := range map[string]string{
+		"pytest -q test_wc.py":                 "python3 -m pytest -q test_wc.py",
+		"python3 -m pytest -q":                 "python3 -m pytest -q",
+		"cd sub && pytest -x && pytest tests/": "cd sub && python3 -m pytest -x && python3 -m pytest tests/",
+		"python3 -m unittest discover":         "python3 -m unittest discover",
+	} {
+		if got := modulePytest(in, prof); got != want {
+			t.Errorf("modulePytest(%q) = %q, want %q", in, got, want)
+		}
+	}
+	prof.PytestBinary = true
+	if got := modulePytest("pytest -q", prof); got != "pytest -q" {
+		t.Errorf("binary on PATH must keep bare pytest: %q", got)
+	}
+}
+
 func TestCollapseAskChain(t *testing.T) {
 	p := &Plan{Goal: "g", Tasks: []Task{
 		{ID: "t1", Role: RoleAsk, Goal: "Identify the exact reply requested"},
