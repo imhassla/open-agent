@@ -57,7 +57,7 @@ type Agent struct {
 	repeatMu      sync.Mutex
 	repeats       map[string]repeatRec // (tool+args) → last result fingerprint (loop-wander guard)
 	abortReason   string               // set by the repeat guard when a loop is beyond nudging; the step loop returns a partial
-	noopEdits     int                  // rejected no-op edit_file/apply_patch calls this session (guard: 3 abort the run)
+	noopEdits     int                  // consecutive no-op edit calls (3 abort the run; a real mutation resets)
 	stuck         map[string]stuckRec  // tool → consecutive identical ERROR text despite CHANGED args
 	streamMu      sync.Mutex           // serializes live tool-output writes (concurrent dispatch)
 	todoMu        sync.Mutex
@@ -508,11 +508,11 @@ func (a *Agent) bestPartialAnswer() (string, bool) {
 
 func (a *Agent) chat(ctx context.Context, opts llm.ChatOptions) (*llm.Response, error) {
 	if !a.Streaming {
-		return a.Client.Chat(ctx, a.msgs, opts)
+		return a.Client.Chat(ctx, elideOldToolResults(a.msgs), opts)
 	}
 	wrote := false
 	out := a.streamOut()
-	resp, err := a.Client.ChatStream(ctx, a.msgs, opts, func(s string) {
+	resp, err := a.Client.ChatStream(ctx, elideOldToolResults(a.msgs), opts, func(s string) {
 		wrote = true
 		fmt.Fprint(out, s)
 	})

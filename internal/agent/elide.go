@@ -1,0 +1,94 @@
+package agent
+
+import (
+	"fmt"
+
+	"github.com/imhassla/open-agent/internal/llm"
+)
+
+const (
+	// elideKeepTurns is the number of newest assistant turns whose tool results
+	// are always kept verbatim.
+	elideKeepTurns = 4
+	// elideChunk quantises how many old turns become eligible at a time, so the
+	// request prefix only changes once every elideChunk steps (cache friendly).
+	elideChunk = 4
+	// elideMinBytes is the size below which a tool result is not worth stubbing.
+	elideMinBytes = 2048
+)
+
+// stubPrefix marks a tool result that has already been replaced by a stub.
+const stubPrefix = "[earlier "
+
+// elideOldToolResults returns a request-ready copy of msgs in which old, large
+// tool results are replaced by short stubs. It never mutates msgs or its
+// elements and never touches system, user or assistant messages.
+//
+// Only the oldest assistant turns are eligible, in quantised jumps of
+// elideChunk, so an elided result is always elided identically on every later
+// request: the stub text depends solely on the original message, and the
+// eligible set only grows in chunks of elideChunk turns. This keeps the
+// request prefix stable enough for prompt caching.
+func elideOldToolResults(msgs []llm.Message) []llm.Message {
+	assistants := 0
+	for _, m := range msgs {
+		if m.Role == "assistant" {
+			assistants++
+		}
+	}
+
+	if assistants <= elideKeepTurns+elideChunk-1 {
+		return msgs
+	}
+
+	// cutTurns is the number of oldest assistant turns whose following tool
+	// results are eligible for elision.
+	cutTurns := ((assistants - elideKeepTurns) / elideChunk) * elideChunk
+	if cutTurns <= 0 {
+		return msgs
+	}
+
+	// cut is the index of the (cutTurns+1)-th assistant message.
+	cut := -1
+	seen := 0
+	for i, m := range msgs {
+		if m.Role == "assistant" {
+			seen++
+			if seen == cutTurns+1 {
+				cut = i
+				break
+			}
+		}
+	}
+	if cut < 0 {
+		return msgs
+	}
+
+	var out []llm.Message
+	for i := 0; i < cut; i++ {
+		m := msgs[i]
+		if m.Role != "tool" || len(m.Content) <= elideMinBytes {
+			continue
+		}
+		if m.Name == "todo_write" || m.Name == "final_answer" {
+			continue
+		}
+		if len(m.Content) >= len(stubPrefix) && m.Content[:len(stubPrefix)] == stubPrefix {
+			continue
+		}
+		if out == nil {
+			out = make([]llm.Message, len(msgs))
+			copy(out, msgs)
+		}
+		name := m.Name
+		if name == "" {
+			name = "tool"
+		}
+		out[i].Content = fmt.Sprintf("[earlier %s output elided, %d bytes — re-run the tool if you need it]", name, len(m.Content))
+	}
+
+	if out == nil {
+		return msgs
+	}
+	return out
+}
