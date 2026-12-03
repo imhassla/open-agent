@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -128,7 +129,7 @@ func makePlanWithRoute(ctx context.Context, client llm.Doer, rt Route, goal stri
 		}
 		chargeBudget(bud, rt.Model, resp.Usage)
 		p, perr := parsePlan(resp.Message.Content, goal)
-		if perr == nil {
+		if p != nil {
 			p.PlannerModel = rt.Model // outcome-recording identity (plan bucket)
 		}
 		return p, perr
@@ -137,7 +138,21 @@ func makePlanWithRoute(ctx context.Context, client llm.Doer, rt Route, goal stri
 	if err == nil {
 		return p, nil
 	}
-	return ask("\n\nYour previous reply was invalid (" + err.Error() + "). Return ONLY the JSON object.")
+	p, err = ask("\n\nYour previous reply was invalid (" + err.Error() + "). Return ONLY the JSON object.")
+	if err == nil {
+		return p, nil
+	}
+	// A second lint failure is not fatal: the plan itself is structurally valid,
+	// only some acceptance commands are unusable. Strip them (empty acceptance =
+	// the critic/default gate) and keep the plan rather than degrading to a
+	// single-task fallback.
+	var le *acceptanceLintError
+	if errors.As(err, &le) && p != nil {
+		stripBadAcceptances(p, le)
+		p.PlannerModel = rt.Model
+		return p, nil
+	}
+	return p, err
 }
 
 // MakePlanConsensus generates up to k candidate plans across DISTINCT model
@@ -646,7 +661,69 @@ func parsePlan(content, goal string) (*Plan, error) {
 	if err := p.Validate(); err != nil {
 		return nil, err
 	}
+	// Lint every acceptance the planner emitted. A vacuous ("|| true") or
+	// syntactically broken command can never prove the task was done, so the plan
+	// is returned TOGETHER with a typed error: callers that treat err != nil as a
+	// failure keep working, while makePlanWithRoute can retry once and then fall
+	// back to stripping the offending acceptances instead of losing the plan.
+	if le := lintPlanAcceptances(&p); le != nil {
+		return &p, le
+	}
 	return &p, nil
+}
+
+// acceptanceLintError reports the acceptances that failed lintAcceptance. Tasks
+// holds the indices into the plan's Tasks slice; Issues holds one human-readable
+// "task <id>: <msg>" entry per failure, in the same order.
+type acceptanceLintError struct {
+	Issues []string
+	Tasks  []int
+}
+
+// Error renders the lint failures as a single line, e.g.
+// "acceptance lint: task t1: acceptance always passes (...)".
+func (e *acceptanceLintError) Error() string {
+	if e == nil {
+		return "acceptance lint"
+	}
+	return "acceptance lint: " + strings.Join(e.Issues, "; ")
+}
+
+// lintPlanAcceptances lints every task with a non-empty acceptance, returning a
+// typed error listing the offenders (nil when all pass).
+func lintPlanAcceptances(p *Plan) *acceptanceLintError {
+	if p == nil {
+		return nil
+	}
+	var le *acceptanceLintError
+	for i := range p.Tasks {
+		t := &p.Tasks[i]
+		if strings.TrimSpace(t.Acceptance) == "" {
+			continue
+		}
+		if err := lintAcceptance(t.Acceptance); err != nil {
+			if le == nil {
+				le = &acceptanceLintError{}
+			}
+			le.Tasks = append(le.Tasks, i)
+			le.Issues = append(le.Issues, fmt.Sprintf("task %s: %v", t.ID, err))
+		}
+	}
+	return le
+}
+
+// stripBadAcceptances clears the acceptance of every task the lint error flagged.
+// An empty acceptance is the safe default gate: the task falls back to the
+// critic/default verification instead of an unsatisfiable command.
+func stripBadAcceptances(p *Plan, e *acceptanceLintError) {
+	if p == nil || e == nil {
+		return
+	}
+	for _, i := range e.Tasks {
+		if i >= 0 && i < len(p.Tasks) {
+			p.Tasks[i].Acceptance = ""
+		}
+	}
 }
 
 // normalizeRoles defends against the planner routing a FILE/code-producing task to
@@ -676,6 +753,10 @@ func normalizeRoles(p *Plan) {
 			t.Acceptance = ""
 			continue
 		}
+		// Repair the common planner typo where a command word is glued to a
+		// relative path ("go build./... && go test./bench") BEFORE the Go
+		// normalization below, which needs to see the real path arguments.
+		t.Acceptance = repairAcceptanceSpacing(t.Acceptance)
 		t.Acceptance = normalizeGoAcceptance(t.Acceptance)
 		t.Acceptance = normalizeDocAcceptance(t.Goal, t.Acceptance)
 	}
@@ -738,11 +819,20 @@ func normalizeDocAcceptance(goal, acc string) string {
 // valid for a Go module and is the PASS-the-whole-suite intent anyway.
 func normalizeGoAcceptance(acc string) string {
 	low := strings.ToLower(acc)
-	if (strings.Contains(low, "go test") || strings.Contains(low, "go build")) && !strings.Contains(acc, "./...") {
+	if !strings.Contains(low, "go test") && !strings.Contains(low, "go build") {
+		return acc
+	}
+	if !strings.Contains(acc, "./...") || reGuessedGoPath.MatchString(acc) {
 		return "go build ./... && go test ./..."
 	}
 	return acc
 }
+
+// reGuessedGoPath matches a `go test`/`go build` invocation whose path argument
+// is a specific relative directory ("./bench") rather than the whole module
+// ("./..."). A composite acceptance can mix both ("go build ./... && go test
+// ./bench"), so the whole-module form is only safe when NO segment guesses a path.
+var reGuessedGoPath = regexp.MustCompile(`(?i)go\s+(?:test|build)\s+(?:\./[^.\s&|;]|\.(?:\s|$|&|\|))`)
 
 func impliesFileOutput(s string) bool {
 	s = strings.ToLower(s)
