@@ -118,7 +118,7 @@ func TestRepairAcceptanceSpacing(t *testing.T) {
 			want: "pytest ./tests",
 		},
 		{
-			name: "grep glued",
+			name: "grep word not glued to path untouched",
 			in:   "grep x./f",
 			want: "grep x./f",
 		},

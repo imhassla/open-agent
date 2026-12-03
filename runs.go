@@ -130,17 +130,26 @@ func (st runStats) phaseSummary() string {
 	return b.String()
 }
 
-// scanEvents aggregates a run's events.jsonl trace.
+// scanEvents aggregates a run's events.jsonl trace, discarding the count of
+// oversized lines the reader skipped. Callers that want that count use
+// scanEventsSkipped.
 func scanEvents(path string) runStats {
+	st, _ := scanEventsSkipped(path)
+	return st
+}
+
+// scanEventsSkipped aggregates a run's events.jsonl trace and also reports how
+// many oversized lines the reader skipped.
+func scanEventsSkipped(path string) (runStats, int) {
 	var st runStats
 	f, err := os.Open(path)
 	if err != nil {
-		return st
+		return st, 0
 	}
 	defer f.Close()
 	// Oversized lines are skipped by the reader (counted, not fatal) and read
 	// errors are ignored: a trace is best-effort aggregation.
-	_, _ = jsonl.ForEachLine(f, 0, func(line []byte) bool {
+	skipped, _ := jsonl.ForEachLine(f, 0, func(line []byte) bool {
 		var e event.Event
 		if json.Unmarshal(line, &e) != nil {
 			return true
@@ -158,7 +167,7 @@ func scanEvents(path string) runStats {
 		}
 		return true
 	})
-	return st
+	return st, skipped
 }
 
 // listRuns prints recorded runs (newest first) with task count and cost/steps
@@ -182,6 +191,7 @@ func listRuns() {
 	}
 	sort.Sort(sort.Reverse(sort.StringSlice(ids))) // timestamp-prefixed → newest first
 	fmt.Printf("%-22s %5s %6s %10s  %s\n", "RUN", "TASKS", "STEPS", "COST", "GOAL")
+	totalSkipped, runsSkipped := 0, 0
 	for _, id := range ids {
 		rd := filepath.Join(dir, id)
 		goal, ntasks := "", 0
@@ -190,8 +200,15 @@ func listRuns() {
 		} else if m, merr := loadMeta(filepath.Join(rd, "meta.json")); merr == nil {
 			goal, ntasks = "["+m.Kind+"] "+m.Goal, 1
 		}
-		st := scanEvents(filepath.Join(rd, "events.jsonl"))
+		st, skipped := scanEventsSkipped(filepath.Join(rd, "events.jsonl"))
+		if skipped > 0 {
+			totalSkipped += skipped
+			runsSkipped++
+		}
 		fmt.Printf("%-22s %5d %6d %10.4f  %s\n", id, ntasks, st.steps, st.cost, truncate(goal, 56))
+	}
+	if totalSkipped > 0 {
+		fmt.Fprintf(os.Stderr, "warning: skipped %d oversized trace line(s) across %d run(s)\n", totalSkipped, runsSkipped)
 	}
 }
 

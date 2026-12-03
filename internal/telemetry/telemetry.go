@@ -4,6 +4,7 @@ package telemetry
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -67,22 +68,40 @@ func (l *Log) Record(r Record) error {
 }
 
 // Recent returns up to n most-recent records, optionally filtered by kind.
+// Oversized lines skipped by the reader are reported once per process on
+// stderr; use RecentSkipped to observe the count programmatically.
 func (l *Log) Recent(n int, kind string) ([]Record, error) {
+	recs, skipped, err := l.RecentSkipped(n, kind)
+	if skipped > 0 {
+		skippedWarnOnce.Do(func() {
+			fmt.Fprintf(os.Stderr, "telemetry: skipped %d oversized line(s) in %s\n", skipped, l.path)
+		})
+	}
+	return recs, err
+}
+
+// skippedWarnOnce ensures the oversized-line warning is written at most once
+// per process, no matter how many times Recent is called.
+var skippedWarnOnce sync.Once
+
+// RecentSkipped is Recent but also returns the number of oversized lines the
+// reader dropped.
+func (l *Log) RecentSkipped(n int, kind string) ([]Record, int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	f, err := os.Open(l.path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil
+			return nil, 0, nil
 		}
-		return nil, err
+		return nil, 0, err
 	}
 	defer f.Close()
 
 	var all []Record
 	// Oversized records are skipped by the reader (no fixed 1 MiB ceiling);
 	// blank/malformed lines are ignored as before.
-	_, err = jsonl.ForEachLine(f, 0, func(line []byte) bool {
+	skipped, err := jsonl.ForEachLine(f, 0, func(line []byte) bool {
 		var r Record
 		if json.Unmarshal(line, &r) != nil {
 			return true
@@ -94,10 +113,10 @@ func (l *Log) Recent(n int, kind string) ([]Record, error) {
 		return true
 	})
 	if err != nil {
-		return nil, err
+		return nil, skipped, err
 	}
 	if n > 0 && len(all) > n {
 		all = all[len(all)-n:]
 	}
-	return all, nil
+	return all, skipped, nil
 }

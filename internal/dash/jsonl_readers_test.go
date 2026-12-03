@@ -1,6 +1,7 @@
 package dash
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -206,5 +207,145 @@ func TestScanEventsCostTokensBigLine(t *testing.T) {
 	cost, tokens := scanEventsCostTokens(path)
 	if cost != 4.0 || tokens != 300 {
 		t.Errorf("got cost=%v tokens=%d, want 4.0/300", cost, tokens)
+	}
+}
+
+// writeOversizedLine writes a single line longer than jsonl.DefaultMaxLine
+// (64 MiB) to path, surrounded by the given good lines. It streams the filler
+// through a bufio.Writer so the test never holds 65 MiB in memory at once.
+func writeOversizedLine(t *testing.T, path string, before, after []string) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("create %s: %v", path, err)
+	}
+	defer f.Close()
+	bw := bufio.NewWriterSize(f, 1<<20)
+	for _, l := range before {
+		if _, err := bw.WriteString(l + "\n"); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+	// One line of 65 MiB of 'x' (invalid JSON, and over the 64 MiB limit).
+	chunk := strings.Repeat("x", 1<<20)
+	for i := 0; i < 65; i++ {
+		if _, err := bw.WriteString(chunk); err != nil {
+			t.Fatalf("write filler: %v", err)
+		}
+	}
+	if _, err := bw.WriteString("\n"); err != nil {
+		t.Fatalf("write newline: %v", err)
+	}
+	for _, l := range after {
+		if _, err := bw.WriteString(l + "\n"); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+}
+
+func TestHandleTelemetrySkippedHeader(t *testing.T) {
+	if testing.Short() {
+		t.Skip("writes a 65 MiB line")
+	}
+	dir := t.TempDir()
+	writeTelemetry(t, dir, nil) // ensure the telemetry dir exists
+	writeOversizedLine(t, filepath.Join(dir, "telemetry", "runs.jsonl"),
+		[]string{`{"n":1}`}, []string{`{"n":2}`})
+
+	server := New(dir)
+	req := httptest.NewRequest("GET", "/api/telemetry", nil)
+	w := httptest.NewRecorder()
+	server.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+	if got := w.Header().Get("X-Skipped-Lines"); got != "1" {
+		t.Errorf("X-Skipped-Lines = %q, want 1", got)
+	}
+	var out []json.RawMessage
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(out) != 2 {
+		t.Fatalf("want 2 records, got %d", len(out))
+	}
+}
+
+func TestHandleRunSkippedAndTruncated(t *testing.T) {
+	if testing.Short() {
+		t.Skip("writes a 65 MiB line")
+	}
+	dir := t.TempDir()
+	runDir := filepath.Join(dir, "runs", "run-big")
+	if err := os.MkdirAll(runDir, 0755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	writeOversizedLine(t, filepath.Join(runDir, "events.jsonl"),
+		[]string{`{"n":1}`}, []string{`{"n":2}`})
+
+	server := New(dir)
+	req := httptest.NewRequest("GET", "/api/run?id=run-big", nil)
+	w := httptest.NewRecorder()
+	server.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Events       []json.RawMessage `json:"events"`
+		SkippedLines int               `json:"skipped_lines"`
+		Truncated    bool              `json:"truncated"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if resp.SkippedLines != 1 {
+		t.Errorf("skipped_lines = %d, want 1", resp.SkippedLines)
+	}
+	if resp.Truncated {
+		t.Errorf("truncated = true, want false")
+	}
+	if len(resp.Events) != 2 {
+		t.Fatalf("want 2 events, got %d", len(resp.Events))
+	}
+}
+
+func TestHandleRunTruncatesAtCap(t *testing.T) {
+	dir := t.TempDir()
+	runDir := filepath.Join(dir, "runs", "run-many")
+	if err := os.MkdirAll(runDir, 0755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	lines := make([]string, 5200)
+	for i := range lines {
+		lines[i] = fmt.Sprintf(`{"n":%d}`, i)
+	}
+	writeLines(t, filepath.Join(runDir, "events.jsonl"), lines)
+
+	server := New(dir)
+	req := httptest.NewRequest("GET", "/api/run?id=run-many", nil)
+	w := httptest.NewRecorder()
+	server.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Events       []json.RawMessage `json:"events"`
+		SkippedLines int               `json:"skipped_lines"`
+		Truncated    bool              `json:"truncated"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Events) != maxRunEvents {
+		t.Errorf("events = %d, want %d", len(resp.Events), maxRunEvents)
+	}
+	if !resp.Truncated {
+		t.Errorf("truncated = false, want true")
+	}
+	if resp.SkippedLines != 0 {
+		t.Errorf("skipped_lines = %d, want 0", resp.SkippedLines)
 	}
 }

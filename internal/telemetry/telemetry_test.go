@@ -1,6 +1,8 @@
 package telemetry
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -71,6 +73,57 @@ func TestRecentSkipsMalformedAndBlank(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(recs) != 1 || recs[0].Task != "ok" {
+		t.Fatalf("records = %+v", recs)
+	}
+}
+
+// TestRecentSkippedCountsOversizedLine writes a line past jsonl.DefaultMaxLine
+// (64 MiB) between two good records and checks the skipped count is surfaced.
+func TestRecentSkippedCountsOversizedLine(t *testing.T) {
+	if testing.Short() {
+		t.Skip("writes a >64 MiB line")
+	}
+	path := filepath.Join(t.TempDir(), "runs.jsonl")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bw := bufio.NewWriterSize(f, 1<<20)
+	writeRec := func(r Record) {
+		line, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := bw.Write(append(line, '\n')); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeRec(Record{Kind: "run", Task: "before"})
+	chunk := bytes.Repeat([]byte("x"), 1<<20)
+	for i := 0; i < 65; i++ { // 65 MiB > 64 MiB default cap
+		if _, err := bw.Write(chunk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := bw.WriteByte('\n'); err != nil {
+		t.Fatal(err)
+	}
+	writeRec(Record{Kind: "run", Task: "after"})
+	if err := bw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	recs, skipped, err := Open(path).RecentSkipped(0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if skipped != 1 {
+		t.Fatalf("skipped = %d, want 1", skipped)
+	}
+	if len(recs) != 2 || recs[0].Task != "before" || recs[1].Task != "after" {
 		t.Fatalf("records = %+v", recs)
 	}
 }

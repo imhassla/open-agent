@@ -1,18 +1,21 @@
 package dash
 
 import (
-	"bufio"
 	_ "embed"
 	"encoding/json"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/imhassla/open-agent/internal/jsonl"
 )
+
+// maxRunEvents caps the number of accepted (valid JSON) events returned by
+// /api/run so a pathological run cannot blow up the response.
+const maxRunEvents = 5000
 
 // Server manages the data directory for the dashboard.
 // DataDir points to a directory shaped like ~/.open-agent (production)
@@ -295,50 +298,43 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 		planData = data
 	}
 
-	// Read events.jsonl
+	// Read events.jsonl, streaming line by line so oversized lines are skipped
+	// rather than buffered whole.
 	eventsPath := filepath.Join(runPath, "events.jsonl")
 	var events []json.RawMessage
+	skipped := 0
+	truncated := false
 	if file, err := os.Open(eventsPath); err == nil {
 		defer file.Close()
-		reader := bufio.NewReader(file)
-		lineNum := 0
-		for {
-			line, err := reader.ReadString('\n')
-			if err != nil && err != io.EOF {
-				break
+		skipped, _ = jsonl.ForEachLine(file, 0, func(line []byte) bool {
+			trimmed := strings.TrimSpace(string(line))
+			if trimmed == "" {
+				return true
 			}
-			if err == io.EOF && line == "" {
-				break
+			var obj json.RawMessage
+			if json.Unmarshal([]byte(trimmed), &obj) != nil {
+				return true
 			}
-
-			line = strings.TrimSpace(line)
-			if line != "" {
-				var obj json.RawMessage
-				if json.Unmarshal([]byte(line), &obj) == nil {
-					events = append(events, obj)
-				}
+			events = append(events, obj)
+			if len(events) >= maxRunEvents {
+				truncated = true
+				return false
 			}
-
-			if err == io.EOF {
-				break
-			}
-			lineNum++
-
-			// Ensure we don't exceed 5000 events
-			if lineNum >= 5000 {
-				// Skip remaining lines
-				break
-			}
-		}
+			return true
+		})
 	}
 
 	response := struct {
-		Plan     *json.RawMessage  `json:"plan,omitempty"`
-		Events   []json.RawMessage `json:"events,omitempty"`
-		Estimate any               `json:"estimate,omitempty"`
+		Plan         *json.RawMessage  `json:"plan,omitempty"`
+		Events       []json.RawMessage `json:"events,omitempty"`
+		Estimate     any               `json:"estimate,omitempty"`
+		SkippedLines int               `json:"skipped_lines,omitempty"`
+		Truncated    bool              `json:"truncated,omitempty"`
 	}{
-		Plan:   &planData,
-		Events: events,
+		Plan:         &planData,
+		Events:       events,
+		SkippedLines: skipped,
+		Truncated:    truncated,
 	}
 	if s.EstimateFn != nil && len(planData) > 0 {
 		response.Estimate = s.EstimateFn(planData)
@@ -381,14 +377,15 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 	// copy before keeping it.
 	const maxLines = 200
 	window := make([][]byte, 0, maxLines)
-	if _, err := jsonl.ForEachLine(file, 0, func(line []byte) bool {
+	skipped, err := jsonl.ForEachLine(file, 0, func(line []byte) bool {
 		if len(window) == maxLines {
 			copy(window, window[1:])
 			window = window[:maxLines-1]
 		}
 		window = append(window, append([]byte(nil), line...))
 		return true
-	}); err != nil {
+	})
+	if err != nil {
 		http.Error(w, "Failed to read telemetry file", http.StatusInternalServerError)
 		return
 	}
@@ -405,6 +402,9 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if skipped > 0 {
+		w.Header().Set("X-Skipped-Lines", strconv.Itoa(skipped))
+	}
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(result); err != nil {
 		http.Error(w, "Failed to encode response", http.StatusInternalServerError)
