@@ -76,6 +76,18 @@ open-agent --continue        # or: open-agent chat --continue / -c
 
 Global learning (memory, router ratings, `do` run traces) lives in `~/.open-agent/`.
 
+### Input line
+
+In a terminal the session prompt is a small editor: arrow keys and Home/End move
+the cursor (Alt/Ctrl+arrows by word), ↑/↓ walk multi-line input and then the
+history (kept in `~/.open-agent/input_history.jsonl`), Tab completes `/commands`,
+and `\` + Enter, Alt+Enter or Ctrl-J start a new line. A multi-line or long paste
+collapses to `[Pasted text #1 +42 lines]` — the full text is what gets sent.
+Ctrl-V attaches the clipboard's image as `[Image #1]` (macOS; Linux needs `xclip`
+or `wl-paste`), and pasting or dragging an image file's path does the same; a turn
+with images uses a model that accepts them. `OPEN_AGENT_PLAIN_INPUT=1` falls back
+to the plain line reader.
+
 ### Terminal output
 
 Work is shown as compact cells, not a raw stream — the command or edit, a status, and a

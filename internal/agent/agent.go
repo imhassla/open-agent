@@ -54,6 +54,9 @@ type Agent struct {
 	// and DAG workers keep the immediate abort, whose caller retries another model.
 	GuardRecovery bool
 
+	// Attach are images for the NEXT Send's user message (consumed by it).
+	Attach []llm.ImagePart
+
 	// TreeChanged, when set, reports whether the working tree changed during
 	// the run by any means — the apply guard then counts a change made through
 	// bash (which it cannot attribute to a mutating tool) as applied.
@@ -273,7 +276,8 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 	// Each reminder already contains the full original-instruction history.
 	// Retain one current copy rather than every obsolete prefix.
 	a.msgs = WithSkillReminder(a.msgs, a.skillReminder())
-	a.msgs = append(a.msgs, llm.Message{Role: "user", Content: userInput})
+	a.msgs = append(a.msgs, llm.Message{Role: "user", Content: userInput, Images: a.Attach})
+	a.Attach = nil
 	a.sendInput = userInput
 
 	// Per-Send apply tracking (RequireApply). Reset each turn so a multi-turn REPL

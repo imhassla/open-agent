@@ -15,10 +15,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/imhassla/open-agent/internal/agent"
 	"github.com/imhassla/open-agent/internal/event"
+	"github.com/imhassla/open-agent/internal/lineedit"
 	"github.com/imhassla/open-agent/internal/llm"
 	"github.com/imhassla/open-agent/internal/orchestrator"
 	"github.com/imhassla/open-agent/internal/skills"
@@ -63,6 +65,10 @@ type session struct {
 	// answers to a prompt they had not seen yet. The prompt loop runs them first.
 	pending []inputLine
 
+	tty    *ttyInput        // interactive stdin owner (nil for piped input)
+	editor *lineedit.Editor // the prompt's line editor (nil for piped input)
+	images []lineedit.Image // images attached to the request being handled
+
 	intMu      sync.Mutex
 	cancelTurn context.CancelFunc // the running turn's cancel (nil when idle)
 	canceledAt time.Time          // when Ctrl-C canceled the running turn
@@ -90,6 +96,7 @@ type inputLine struct {
 	text   string
 	err    error
 	pasted int       // lines merged into this input (coalescePaste); 0/1 = typed
+	edited bool      // came from the line editor (complete as submitted)
 	at     time.Time // when the pump read it (coalescePaste measures gaps on arrival)
 }
 
@@ -132,6 +139,76 @@ func (s *session) nextLine() (inputLine, bool) {
 	return in, ok
 }
 
+// visionFallback is used for a turn with images when the routed model has no
+// image input.
+const visionFallback = llm.OpenAILuna
+
+// attachImages gives the turn's pasted images to the worker, switching it to
+// a model that accepts images when the routed one does not.
+func (s *session) attachImages(w *agent.Agent) {
+	for _, img := range s.images {
+		w.Attach = append(w.Attach, llm.ImagePart{MIME: img.MIME, Data: img.Data})
+	}
+	if !llm.SupportsImages(w.Model) {
+		s.render.Printf("%s", s.dim(fmt.Sprintf("(%s does not take images — using %s for this turn)", w.Model, visionFallback)))
+		w.Model = visionFallback
+	}
+}
+
+// errIdleInterrupt marks a Ctrl-C at the editor's empty prompt (handled).
+var errIdleInterrupt = errors.New("idle interrupt")
+
+// editInput reads the next request with the line editor: type-ahead from
+// the last turn first, then an edited line. Ctrl-C on an empty line explains
+// how to quit, twice within 2s quits.
+func (s *session) editInput() (inputLine, bool) {
+	s.drainLines()
+	if len(s.pending) > 0 {
+		return s.nextLine()
+	}
+	fmt.Fprintf(os.Stderr, "\n%s\n", s.dim(statusLine(s.deps, s.pin, s.manual, s.model, s.tokens, s.cost)))
+	s.tty.editing.Store(true)
+	res, err := s.editor.ReadLine("")
+	s.tty.editing.Store(false)
+	switch {
+	case errors.Is(err, lineedit.ErrInterrupt):
+		if time.Since(s.idleIntAt) < 2*time.Second {
+			return inputLine{err: io.EOF}, true
+		}
+		s.idleIntAt = time.Now()
+		fmt.Fprintln(os.Stderr, s.dim("(Ctrl-C again to quit, or /exit)"))
+		return inputLine{err: errIdleInterrupt}, true
+	case err != nil:
+		return inputLine{err: err}, true
+	}
+	s.images = res.Images
+	in := inputLine{text: res.Text, at: time.Now()}
+	if res.Pastes > 0 || strings.Contains(res.Text, "\n") {
+		in.pasted = 2 // not a slash command, already complete (no "press Enter")
+		in.edited = true
+	}
+	return in, true
+}
+
+// drainLines moves lines typed during the last turn (cooked mode) into
+// pending without waiting for a prompt.
+func (s *session) drainLines() {
+	for {
+		select {
+		case in, ok := <-s.lines:
+			if !ok {
+				return
+			}
+			s.pending = append(s.pending, in)
+			if in.err != nil {
+				return
+			}
+		case <-time.After(30 * time.Millisecond):
+			return
+		}
+	}
+}
+
 // setBusy marks the session as handling a submitted line (true) or waiting at
 // the prompt (false); a new line starts with no Ctrl-C pending.
 func (s *session) setBusy(b bool) {
@@ -148,6 +225,7 @@ func (s *session) setBusy(b bool) {
 // closed here rather than left to notice stdin EOF — a wrapper script that
 // ignores EOF would be orphaned.
 func (s *session) quit() {
+	lineedit.Restore()
 	if s.traceID != "" {
 		fmt.Fprintf(os.Stderr, "%s\n", s.dim("trace: open-agent show "+s.traceID))
 	}
@@ -193,6 +271,13 @@ func (s *session) turnContext() (context.Context, func()) {
 // that landed just after the turn it was meant for had already ended (users
 // press it repeatedly) killed the whole session.
 func (s *session) handleInterrupts() {
+	term := make(chan os.Signal, 1)
+	signal.Notify(term, syscall.SIGTERM, syscall.SIGHUP)
+	go func() {
+		<-term // killed or the terminal closed: leave the tty usable
+		lineedit.Restore()
+		os.Exit(143)
+	}()
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, os.Interrupt)
 	go func() {
@@ -328,11 +413,20 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 	// --resume is `do`-only; a session always plans the typed goal fresh.
 	opts.resume = ""
 	s := &session{
-		deps: deps, opts: opts, lines: startInputPump(),
+		deps: deps, opts: opts,
 		render: newPresenter(opts, "/show <#>"), color: colorEnabled(),
 		// Manual gate only when stdin is interactive — a non-TTY (piped/CI) session
 		// would EOF the [y/n/a] prompt and silently reject everything.
 		pin: pin, manual: !opts.auto && stdinIsTTY(), model: opts.model,
+	}
+	// An interactive terminal gets the line editor (cursor keys, history,
+	// paste chips, Ctrl-V images); piped input keeps the plain line pump.
+	if stdinIsTTY() && isTerminal(os.Stderr) && os.Getenv("OPEN_AGENT_PLAIN_INPUT") == "" {
+		s.tty = startTTYInput()
+		s.lines = coalescePaste(s.tty.lines, pasteGap)
+		s.editor = newEditor(s.tty, s.color)
+	} else {
+		s.lines = startInputPump()
 	}
 	// The session's renderer must be live BEFORE the first worker is built (BuildWorker
 	// captures deps.Emit); orchestrate turns swap in a JSONL-teeing bus for the run.
@@ -395,13 +489,23 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 	}
 	for {
 		s.setBusy(false)
-		fmt.Fprintf(os.Stderr, "\n%s\n› ", s.dim(statusLine(deps, s.pin, s.manual, s.model, s.tokens, s.cost)))
-		in, ok := s.nextLine()
+		s.images = nil
+		var in inputLine
+		var ok bool
+		if s.editor != nil {
+			in, ok = s.editInput()
+			if ok && in.err == errIdleInterrupt {
+				continue
+			}
+		} else {
+			fmt.Fprintf(os.Stderr, "\n%s\n› ", s.dim(statusLine(deps, s.pin, s.manual, s.model, s.tokens, s.cost)))
+			in, ok = s.nextLine()
+		}
 		if !ok || in.err != nil { // EOF / Ctrl-D / read error → end the session
 			fmt.Println()
 			break
 		}
-		if in.pasted > 1 {
+		if in.pasted > 1 && !in.edited {
 			// A paste never submits by itself: its last line is often still
 			// in the terminal's line editor (copied without a trailing
 			// newline) and would otherwise arrive later as a separate request.
@@ -825,6 +929,9 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 		s.render.Printf("error: %v", err)
 		return
 	}
+	if len(s.images) > 0 {
+		s.attachImages(w)
+	}
 	s.lastModel = w.Model
 	s.lastRole = role
 	prompt := line
@@ -918,6 +1025,9 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 // orchestrate runs a multi-step goal as one super-turn: plan → (manual gate) → execute
 // → fold the terminal deliverable back into the conversation as one assistant turn.
 func (s *session) orchestrate(ctx context.Context, line string) {
+	if len(s.images) > 0 {
+		s.render.Printf("%s", s.dim("(images are not passed to a planned run — ask about them in a single turn)"))
+	}
 	s.lastRole = orchestrator.RoleCode // a "continue" afterwards picks the work up as code
 	s.orchestrating.Store(true)
 	defer s.orchestrating.Store(false)
@@ -1328,6 +1438,15 @@ func printSessionHelp() {
   /cost                     session token/cost total
   /help                     this help
   /exit                     quit (Ctrl-D also works)
+
+input line:
+  ←/→ Home/End (Ctrl-A/E)   move; Alt/Ctrl+←/→ by word; ↑/↓ lines, then history
+  Enter                     send; "\" + Enter, Alt+Enter or Ctrl-J add a new line
+  Ctrl-W / Ctrl-U / Ctrl-K  delete word / to line start / to line end (Ctrl-Y pastes it back)
+  Tab                       complete a /command
+  paste                     multi-line or long text becomes [Pasted text #N +L lines]
+  Ctrl-V                    attach the clipboard's image as [Image #N] (or paste/drag an image path)
+  Ctrl-C                    clear the line; on an empty line twice to quit
 `)
 }
 

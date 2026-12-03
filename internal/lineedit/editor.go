@@ -1,0 +1,576 @@
+// Package lineedit is the interactive session's input line: a small raw-mode
+// editor with cursor movement, multi-line input, history, slash-command
+// completion, and paste handling in the style of modern agent CLIs — a large
+// or multi-line paste collapses to a chip like "[Pasted text #1 +42 lines]"
+// (its full text is what gets sent), and Ctrl-V attaches the clipboard's image
+// as "[Image #1]". A chip is one unit in the buffer: the cursor steps over it
+// and Backspace removes it whole.
+//
+// The terminal is in a cbreak-like mode only while a line is being edited
+// (no echo, no line buffering, no signals — Ctrl-C arrives as a key), with
+// output processing left on so the rest of the program prints normally.
+package lineedit
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+)
+
+var (
+	activeMu      sync.Mutex
+	activeRestore func()
+)
+
+func setActive(f func()) {
+	activeMu.Lock()
+	activeRestore = f
+	activeMu.Unlock()
+}
+
+// Restore puts the terminal back into its normal mode if an editor is
+// active — for exit paths that bypass ReadLine's own restore (os.Exit from a
+// signal handler).
+func Restore() {
+	activeMu.Lock()
+	f := activeRestore
+	activeRestore = nil
+	activeMu.Unlock()
+	if f != nil {
+		f()
+	}
+}
+
+// ErrInterrupt is returned when Ctrl-C is pressed on an empty line.
+var ErrInterrupt = errors.New("interrupt")
+
+// Image is an attached picture.
+type Image struct {
+	MIME string
+	Data []byte
+}
+
+// Result is a submitted input.
+type Result struct {
+	Text   string  // what to send: pasted text expanded, images as "[Image #N]"
+	Images []Image // attached images, in [Image #N] order
+	Pastes int     // collapsed pastes in the input
+}
+
+// Editor reads one input at a time. Fields are set by the caller; the zero
+// values of the optional ones are safe.
+type Editor struct {
+	In          <-chan []byte // raw stdin chunks (a single reader goroutine owns the fd)
+	Out         io.Writer
+	Prompt      string
+	PromptStyle string // ANSI SGR code for the prompt ("" = plain)
+	Color       bool
+	Width       func() int
+	History     *History
+	// Complete returns completions for a slash-command prefix ("/mo" → "/model").
+	Complete func(prefix string) []string
+	// ClipboardImage reads an image from the system clipboard (Ctrl-V).
+	ClipboardImage func() (Image, error)
+	// Fd is the terminal to switch into raw mode while editing (-1: don't).
+	Fd int
+
+	buf       []rune
+	pos       int
+	tokens    map[rune]*token
+	nextTok   rune
+	pastes    int
+	images    int
+	cursorRow int
+	hint      string
+	kill      []rune
+	histIdx   int
+	draft     []rune
+	pending   []byte
+}
+
+type token struct {
+	label string
+	text  string // pasted text (expanded on submit)
+	img   *Image
+	n     int // image number
+}
+
+// Tokens live in Unicode's supplementary private use area, one rune each.
+const tokenBase = rune(0xF0000)
+
+func (e *Editor) cols() int {
+	if e.Width != nil {
+		if w := e.Width(); w > 10 {
+			return w
+		}
+	}
+	return 80
+}
+
+func (e *Editor) write(s string) { io.WriteString(e.Out, s) }
+
+// ReadLine edits one input until Enter (Result), Ctrl-C on an empty line
+// (ErrInterrupt) or Ctrl-D on an empty line / closed input (io.EOF). prefill
+// seeds the buffer (text typed before the prompt appeared).
+func (e *Editor) ReadLine(prefill string) (Result, error) {
+	e.buf, e.pos, e.hint, e.cursorRow = []rune(prefill), len([]rune(prefill)), "", 0
+	e.tokens, e.nextTok, e.pastes, e.images = map[rune]*token{}, tokenBase, 0, 0
+	e.histIdx, e.draft = -1, nil
+	restore := e.enterRaw()
+	defer restore()
+	e.redraw()
+	for {
+		k, err := e.nextKey()
+		if err != nil {
+			e.finish()
+			return Result{}, err
+		}
+		done, res, rerr := e.handle(k)
+		if done {
+			return res, rerr
+		}
+		e.redraw()
+	}
+}
+
+// nextKey returns the next complete key, reading more input as needed.
+func (e *Editor) nextKey() (key, error) {
+	for {
+		if len(e.pending) > 0 {
+			k, n, more := parseKey(e.pending, false)
+			if !more {
+				e.pending = e.pending[n:]
+				return k, nil
+			}
+			// An incomplete sequence: wait briefly for its rest, else take it as is.
+			select {
+			case chunk, ok := <-e.In:
+				if !ok {
+					return key{}, io.EOF
+				}
+				e.pending = append(e.pending, chunk...)
+				continue
+			case <-time.After(e.escWait()):
+				k, n, _ := parseKey(e.pending, true)
+				if n == 0 {
+					n = 1
+				}
+				e.pending = e.pending[n:]
+				return k, nil
+			}
+		}
+		chunk, ok := <-e.In
+		if !ok {
+			return key{}, io.EOF
+		}
+		e.pending = append(e.pending, chunk...)
+	}
+}
+
+// escWait is how long an incomplete sequence may wait for its rest: short for
+// a lone ESC (the Esc key), long inside a bracketed paste (a big paste arrives
+// in many reads).
+func (e *Editor) escWait() time.Duration {
+	if strings.HasPrefix(string(e.pending), pasteStart) {
+		return 2 * time.Second
+	}
+	return 40 * time.Millisecond
+}
+
+func (e *Editor) handle(k key) (done bool, res Result, err error) {
+	e.hint = ""
+	switch k.kind {
+	case keyRune:
+		e.insert(k.r)
+	case keyEnter:
+		if e.pos > 0 && e.buf[e.pos-1] == '\\' {
+			e.buf[e.pos-1] = '\n' // "\" + Enter continues on a new line
+			return false, Result{}, nil
+		}
+		return true, e.submit(), nil
+	case keyNewline:
+		e.insert('\n')
+	case keyBackspace:
+		if e.pos > 0 {
+			e.removeRange(e.pos-1, e.pos)
+		}
+	case keyDelete:
+		if e.pos < len(e.buf) {
+			e.removeRange(e.pos, e.pos+1)
+		}
+	case keyLeft:
+		if e.pos > 0 {
+			e.pos--
+		}
+	case keyRight:
+		if e.pos < len(e.buf) {
+			e.pos++
+		}
+	case keyWordLeft:
+		e.pos = e.wordLeft()
+	case keyWordRight:
+		e.pos = e.wordRight()
+	case keyDeleteWordBack:
+		e.cut(e.wordLeft(), e.pos)
+	case keyDeleteWordFwd:
+		e.cut(e.pos, e.wordRight())
+	case keyHome:
+		e.pos = e.lineStart(e.pos)
+	case keyEnd:
+		e.pos = e.lineEnd(e.pos)
+	case keyUp:
+		e.vertical(-1)
+	case keyDown:
+		e.vertical(+1)
+	case keyTab:
+		e.complete()
+	case keyEsc:
+	case keyPaste:
+		e.paste(k.text)
+	case keyCtrl:
+		return e.control(k.r)
+	}
+	return false, Result{}, nil
+}
+
+func (e *Editor) control(c rune) (bool, Result, error) {
+	switch c {
+	case 'a':
+		e.pos = e.lineStart(e.pos)
+	case 'e':
+		e.pos = e.lineEnd(e.pos)
+	case 'b':
+		if e.pos > 0 {
+			e.pos--
+		}
+	case 'f':
+		if e.pos < len(e.buf) {
+			e.pos++
+		}
+	case 'p':
+		e.vertical(-1)
+	case 'n':
+		e.vertical(+1)
+	case 'k':
+		end := e.lineEnd(e.pos)
+		if end == e.pos && end < len(e.buf) {
+			end++ // at a line's end: join with the next line
+		}
+		e.cut(e.pos, end)
+	case 'u':
+		e.cut(e.lineStart(e.pos), e.pos)
+	case 'w':
+		e.cut(e.wordLeft(), e.pos)
+	case 'y':
+		for _, r := range e.kill {
+			e.insert(r)
+		}
+	case 'l':
+		e.write("\x1b[H\x1b[2J")
+		e.cursorRow = 0
+	case 'c':
+		if len(e.buf) > 0 {
+			e.buf, e.pos = nil, 0 // first Ctrl-C clears the line
+			return false, Result{}, nil
+		}
+		e.finish()
+		return true, Result{}, ErrInterrupt
+	case 'd':
+		if len(e.buf) == 0 {
+			e.finish()
+			return true, Result{}, io.EOF
+		}
+		if e.pos < len(e.buf) {
+			e.removeRange(e.pos, e.pos+1)
+		}
+	case 'v':
+		e.pasteImageFromClipboard()
+	}
+	return false, Result{}, nil
+}
+
+func (e *Editor) insert(r rune) {
+	e.buf = append(e.buf, 0)
+	copy(e.buf[e.pos+1:], e.buf[e.pos:])
+	e.buf[e.pos] = r
+	e.pos++
+}
+
+func (e *Editor) removeRange(from, to int) {
+	e.buf = append(e.buf[:from], e.buf[to:]...)
+	if e.pos > to {
+		e.pos -= to - from
+	} else if e.pos > from {
+		e.pos = from
+	}
+}
+
+// cut removes [from,to) into the kill buffer (Ctrl-Y yanks it back).
+func (e *Editor) cut(from, to int) {
+	if from >= to {
+		return
+	}
+	e.kill = append([]rune(nil), e.buf[from:to]...)
+	e.removeRange(from, to)
+}
+
+func (e *Editor) isWord(r rune) bool {
+	if _, ok := e.tokens[r]; ok {
+		return true
+	}
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
+}
+
+func (e *Editor) wordLeft() int {
+	i := e.pos
+	for i > 0 && !e.isWord(e.buf[i-1]) {
+		i--
+	}
+	for i > 0 && e.isWord(e.buf[i-1]) {
+		i--
+		if _, ok := e.tokens[e.buf[i]]; ok {
+			break // a chip is a word of its own
+		}
+	}
+	return i
+}
+
+func (e *Editor) wordRight() int {
+	i := e.pos
+	for i < len(e.buf) && !e.isWord(e.buf[i]) {
+		i++
+	}
+	for i < len(e.buf) && e.isWord(e.buf[i]) {
+		_, tok := e.tokens[e.buf[i]]
+		i++
+		if tok {
+			break
+		}
+	}
+	return i
+}
+
+func (e *Editor) lineStart(p int) int {
+	for p > 0 && e.buf[p-1] != '\n' {
+		p--
+	}
+	return p
+}
+
+func (e *Editor) lineEnd(p int) int {
+	for p < len(e.buf) && e.buf[p] != '\n' {
+		p++
+	}
+	return p
+}
+
+// vertical moves the cursor a logical line up/down keeping its column; past
+// the first/last line it walks the history instead.
+func (e *Editor) vertical(dir int) {
+	start := e.lineStart(e.pos)
+	col := e.pos - start
+	if dir < 0 {
+		if start == 0 {
+			e.historyStep(-1)
+			return
+		}
+		prevStart := e.lineStart(start - 1)
+		e.pos = min(prevStart+col, start-1)
+		return
+	}
+	end := e.lineEnd(e.pos)
+	if end == len(e.buf) {
+		e.historyStep(+1)
+		return
+	}
+	nextStart := end + 1
+	e.pos = min(nextStart+col, e.lineEnd(nextStart))
+}
+
+func (e *Editor) historyStep(dir int) {
+	if e.History == nil {
+		return
+	}
+	entries := e.History.Entries()
+	if len(entries) == 0 {
+		return
+	}
+	idx := e.histIdx
+	if idx < 0 {
+		if dir > 0 {
+			return
+		}
+		e.draft = append([]rune(nil), e.buf...)
+		idx = len(entries)
+	}
+	idx += dir
+	switch {
+	case idx < 0:
+		return
+	case idx >= len(entries):
+		e.histIdx = -1
+		e.buf = append([]rune(nil), e.draft...)
+	default:
+		e.histIdx = idx
+		e.buf = []rune(entries[idx])
+	}
+	e.pos = len(e.buf)
+}
+
+func (e *Editor) complete() {
+	if e.Complete == nil || len(e.buf) == 0 || e.buf[0] != '/' {
+		return
+	}
+	word := string(e.buf[:e.pos])
+	if strings.ContainsAny(word, " \n") {
+		return
+	}
+	cands := e.Complete(word)
+	switch len(cands) {
+	case 0:
+		e.hint = "no matching command"
+	case 1:
+		e.replacePrefix(word, cands[0]+" ")
+	default:
+		if p := commonPrefix(cands); len(p) > len(word) {
+			e.replacePrefix(word, p)
+		}
+		e.hint = strings.Join(cands, "  ")
+	}
+}
+
+func (e *Editor) replacePrefix(old, with string) {
+	rest := e.buf[len([]rune(old)):]
+	e.buf = append([]rune(with), rest...)
+	e.pos = len([]rune(with))
+}
+
+func commonPrefix(ss []string) string {
+	p := ss[0]
+	for _, s := range ss[1:] {
+		for !strings.HasPrefix(s, p) {
+			p = p[:len(p)-1]
+		}
+	}
+	return p
+}
+
+// pasteChipChars: a single-line paste longer than this becomes a chip.
+const pasteChipChars = 800
+
+func (e *Editor) paste(text string) {
+	text = strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
+	if img, ok := imageFromPath(text); ok {
+		e.addImage(img)
+		return
+	}
+	lines := strings.Count(strings.TrimRight(text, "\n"), "\n") + 1
+	if lines > 1 || len(text) > pasteChipChars {
+		e.pastes++
+		label := fmt.Sprintf("[Pasted text #%d +%d lines]", e.pastes, lines)
+		if lines == 1 {
+			label = fmt.Sprintf("[Pasted text #%d, %d chars]", e.pastes, len([]rune(text)))
+		}
+		e.addToken(&token{label: label, text: text})
+		return
+	}
+	for _, r := range text {
+		if r == '\t' || r >= 0x20 {
+			e.insert(r)
+		}
+	}
+}
+
+func (e *Editor) addToken(t *token) {
+	r := e.nextTok
+	e.nextTok++
+	e.tokens[r] = t
+	e.insert(r)
+}
+
+func (e *Editor) addImage(img Image) {
+	e.images++
+	e.addToken(&token{label: fmt.Sprintf("[Image #%d]", e.images), img: &img, n: e.images})
+}
+
+func (e *Editor) pasteImageFromClipboard() {
+	if e.ClipboardImage == nil {
+		e.hint = "image paste is not available here"
+		return
+	}
+	img, err := e.ClipboardImage()
+	if err != nil {
+		e.hint = err.Error()
+		return
+	}
+	e.addImage(img)
+}
+
+// imageExts are the image types a pasted (or dropped) file path attaches.
+var imageExts = map[string]string{".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp"}
+
+// maxImageBytes bounds an attachment (providers reject larger payloads).
+const maxImageBytes = 8 << 20
+
+// imageFromPath reads text as a single image file path — what a terminal
+// pastes when a file is dragged onto it (quoted, or with "\ "-escaped spaces).
+func imageFromPath(text string) (Image, bool) {
+	p := strings.TrimSpace(text)
+	if p == "" || strings.Contains(p, "\n") {
+		return Image{}, false
+	}
+	p = strings.Trim(p, `'"`)
+	p = strings.ReplaceAll(p, `\ `, " ")
+	if strings.HasPrefix(p, "file://") {
+		p = strings.TrimPrefix(p, "file://")
+	}
+	if strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			p = filepath.Join(home, p[2:])
+		}
+	}
+	mime, ok := imageExts[strings.ToLower(filepath.Ext(p))]
+	if !ok {
+		return Image{}, false
+	}
+	fi, err := os.Stat(p)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxImageBytes {
+		return Image{}, false
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return Image{}, false
+	}
+	return Image{MIME: mime, Data: data}, true
+}
+
+// submit leaves the input on screen and returns it with chips expanded.
+func (e *Editor) submit() Result {
+	e.finish()
+	var b strings.Builder
+	var res Result
+	for _, r := range e.buf {
+		t, ok := e.tokens[r]
+		switch {
+		case !ok:
+			b.WriteRune(r)
+		case t.img != nil:
+			fmt.Fprintf(&b, "[Image #%d]", t.n)
+			res.Images = append(res.Images, *t.img)
+		default:
+			b.WriteString(t.text)
+			res.Pastes++
+		}
+	}
+	res.Text = b.String()
+	if e.History != nil && strings.TrimSpace(res.Text) != "" && len(res.Images) == 0 {
+		e.History.Add(res.Text)
+	}
+	return res
+}

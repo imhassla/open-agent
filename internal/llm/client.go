@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -123,6 +124,36 @@ type Message struct {
 	// models whose lab mandates replay (minimax/…) and strips them otherwise.
 	Reasoning        string          `json:"reasoning,omitempty"`
 	ReasoningDetails json.RawMessage `json:"reasoning_details,omitempty"`
+	// Images attached to a user message (pasted in the session). Sent as
+	// OpenAI-style content parts (see wireMessages); never persisted — a saved
+	// transcript keeps the "[Image #N]" text markers only.
+	Images []ImagePart `json:"-"`
+}
+
+// ImagePart is one attached image.
+type ImagePart struct {
+	MIME string
+	Data []byte
+}
+
+// wireMessages converts messages for the request body: a message with images
+// gets a content ARRAY (text part + image_url data-URI parts); every other
+// message is sent as is.
+func wireMessages(msgs []Message) []any {
+	out := make([]any, len(msgs))
+	for i, m := range msgs {
+		if len(m.Images) == 0 {
+			out[i] = m
+			continue
+		}
+		parts := []map[string]any{{"type": "text", "text": m.Content}}
+		for _, img := range m.Images {
+			parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]any{
+				"url": "data:" + img.MIME + ";base64," + base64.StdEncoding.EncodeToString(img.Data)}})
+		}
+		out[i] = map[string]any{"role": m.Role, "content": parts}
+	}
+	return out
 }
 
 // Annotation is a web-search source citation returned by grounded models.
@@ -252,7 +283,7 @@ func (c *Client) body(msgs []Message, opt ChatOptions, stream bool) ([]byte, err
 	}
 	m := map[string]any{
 		"model":      opt.Model,
-		"messages":   msgs,
+		"messages":   wireMessages(msgs),
 		"max_tokens": opt.MaxTokens,
 		// Always request usage accounting so the non-streaming path also gets cost.
 		"usage": map[string]any{"include": true},

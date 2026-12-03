@@ -248,3 +248,20 @@ func TestBodyStreamAlsoStripsReasoning(t *testing.T) {
 		t.Fatalf("stream body leaked reasoning to non-minimax: %s", b)
 	}
 }
+
+func TestWireMessagesImages(t *testing.T) {
+	msgs := []Message{{Role: "system", Content: "s"}, {Role: "user", Content: "what is [Image #1]", Images: []ImagePart{{MIME: "image/png", Data: []byte{1, 2}}}}}
+	data, err := json.Marshal(wireMessages(msgs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(data)
+	if !strings.Contains(got, `"content":"s"`) || !strings.Contains(got, `{"text":"what is [Image #1]","type":"text"}`) ||
+		!strings.Contains(got, `"url":"data:image/png;base64,AQI="`) {
+		t.Fatalf("wire: %s", got)
+	}
+	// Images are never persisted with the message.
+	if saved, _ := json.Marshal(msgs[1]); strings.Contains(string(saved), "base64") || strings.Contains(string(saved), "Images") {
+		t.Fatalf("persisted: %s", saved)
+	}
+}

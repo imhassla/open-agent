@@ -180,6 +180,19 @@ func SetLiveCatalog(slugs []string) {
 	}
 }
 
+// visionModels are the slugs whose catalog row lists image input (nil = the
+// catalog was never fetched).
+var visionModels map[string]bool
+
+// SupportsImages reports whether a model accepts image input per the live
+// catalog. Unknown (catalog never fetched) counts as yes: the provider's own
+// error is clearer than refusing a model that may well take images.
+func SupportsImages(slug string) bool {
+	pricingMu.RLock()
+	defer pricingMu.RUnlock()
+	return visionModels == nil || visionModels[slug]
+}
+
 // ModelLive reports whether slug is servable per the last fetched catalog.
 // Unknown = live when the catalog was never fetched (offline / fetch failed).
 func ModelLive(slug string) bool {
@@ -272,7 +285,10 @@ func RefreshPricing(ctx context.Context, c *Client) error {
 		Data []struct {
 			ID             string `json:"id"`
 			ExpirationDate string `json:"expiration_date"`
-			Pricing        struct {
+			Architecture   struct {
+				InputModalities []string `json:"input_modalities"`
+			} `json:"architecture"`
+			Pricing struct {
 				Prompt     string `json:"prompt"`
 				Completion string `json:"completion"`
 			} `json:"pricing"`
@@ -290,6 +306,17 @@ func RefreshPricing(ctx context.Context, c *Client) error {
 	}
 	if len(live) > 0 { // an empty/garbled catalog must not mark everything dead
 		SetLiveCatalog(live)
+		vision := map[string]bool{}
+		for _, m := range out.Data {
+			for _, mod := range m.Architecture.InputModalities {
+				if mod == "image" {
+					vision[m.ID] = true
+				}
+			}
+		}
+		pricingMu.Lock()
+		visionModels = vision
+		pricingMu.Unlock()
 	}
 	pricingMu.Lock()
 	defer pricingMu.Unlock()
