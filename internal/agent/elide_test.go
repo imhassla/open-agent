@@ -224,3 +224,38 @@ func TestElideNeverTouchesNonToolMessages(t *testing.T) {
 		}
 	}
 }
+
+func TestElideKillSwitch(t *testing.T) {
+	t.Setenv("OPEN_AGENT_NO_ELIDE", "1")
+
+	msgs, toolIdx := buildTranscript(20, 5000)
+	got := elideOldToolResults(msgs)
+
+	if len(got) != len(msgs) {
+		t.Fatalf("length changed: got %d want %d", len(got), len(msgs))
+	}
+	if &got[0] != &msgs[0] {
+		t.Fatalf("expected the identical original slice when the kill-switch is on")
+	}
+	for i := range msgs {
+		if !reflect.DeepEqual(got[i], msgs[i]) {
+			t.Fatalf("message %d changed with kill-switch on", i)
+		}
+	}
+	for _, idx := range toolIdx {
+		if strings.HasPrefix(got[idx].Content, stubPrefix) {
+			t.Fatalf("tool result at %d was stubbed despite the kill-switch", idx)
+		}
+	}
+
+	// Sanity check: without the env var the same transcript IS modified.
+	t.Setenv("OPEN_AGENT_NO_ELIDE", "")
+	msgs2, toolIdx2 := buildTranscript(20, 5000)
+	got2 := elideOldToolResults(msgs2)
+	if &got2[0] == &msgs2[0] {
+		t.Fatalf("expected a new slice when elision is enabled")
+	}
+	if got2[toolIdx2[0]].Content == msgs2[toolIdx2[0]].Content {
+		t.Fatalf("expected the oldest tool result to be elided when enabled")
+	}
+}

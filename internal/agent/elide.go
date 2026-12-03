@@ -2,6 +2,7 @@ package agent
 
 import (
 	"fmt"
+	"os"
 
 	"github.com/imhassla/open-agent/internal/llm"
 )
@@ -20,6 +21,13 @@ const (
 // stubPrefix marks a tool result that has already been replaced by a stub.
 const stubPrefix = "[earlier "
 
+// elideDisabled is the runtime kill-switch check (read per call so tests can
+// flip it with t.Setenv and long-lived daemons honor a restart-free env change
+// from a wrapper script).
+func elideDisabled() bool {
+	return os.Getenv("OPEN_AGENT_NO_ELIDE") == "1"
+}
+
 // elideOldToolResults returns a request-ready copy of msgs in which old, large
 // tool results are replaced by short stubs. It never mutates msgs or its
 // elements and never touches system, user or assistant messages.
@@ -30,6 +38,10 @@ const stubPrefix = "[earlier "
 // eligible set only grows in chunks of elideChunk turns. This keeps the
 // request prefix stable enough for prompt caching.
 func elideOldToolResults(msgs []llm.Message) []llm.Message {
+	if elideDisabled() {
+		return msgs
+	}
+
 	assistants := 0
 	for _, m := range msgs {
 		if m.Role == "assistant" {
