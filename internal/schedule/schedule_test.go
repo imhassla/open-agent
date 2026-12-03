@@ -194,6 +194,49 @@ func TestTransitiveChain(t *testing.T) {
 	}
 }
 
+// Removing a parent must never orphan its chained jobs: they would keep a
+// dangling After id, Parent would return nil, and they could never become due.
+// Remove rejects the parent while dependents exist, and succeeds once the chain
+// is removed deepest-first.
+func TestRemoveRejectsParentWithDependents(t *testing.T) {
+	now := time.Date(2026, 8, 16, 12, 0, 0, 0, time.UTC)
+	s := &Store{}
+	a, _ := s.Add("research", "A: find X", "6h", "", 0.02, now)
+	b, _ := s.Add("ask", "B: refine X", "", a.ID[:8], 0.02, now)
+	c, _ := s.Add("code", "C: apply X", "", b.ID[:8], 0.05, now)
+
+	// The parent (and the middle hop) still have dependents → removal is refused.
+	if _, err := s.Remove(a.ID); err == nil {
+		t.Fatal("removing a parent with dependents should error")
+	}
+	if _, err := s.Remove(b.ID); err == nil {
+		t.Fatal("removing a job still depended on should error")
+	}
+	if len(s.Jobs) != 3 {
+		t.Fatalf("a refused remove must not change the store: %+v", s.Jobs)
+	}
+	// No job is left with a dangling After id.
+	for i := range s.Jobs {
+		if s.Jobs[i].After != "" && s.Parent(&s.Jobs[i]) == nil {
+			t.Fatalf("job %s left chained to a missing parent", s.Jobs[i].ID)
+		}
+	}
+
+	// Removing deepest-first works: C, then B, then A.
+	if _, err := s.Remove(c.ID); err != nil {
+		t.Fatalf("remove leaf: %v", err)
+	}
+	if _, err := s.Remove(b.ID); err != nil {
+		t.Fatalf("remove middle: %v", err)
+	}
+	if _, err := s.Remove(a.ID); err != nil {
+		t.Fatalf("remove root: %v", err)
+	}
+	if len(s.Jobs) != 0 {
+		t.Fatalf("store should be empty: %+v", s.Jobs)
+	}
+}
+
 func setRun(s *Store, id string, when time.Time, ok *bool, answer string) {
 	for i := range s.Jobs {
 		if s.Jobs[i].ID == id {
@@ -245,4 +288,60 @@ func indexOf(s, sub string) int {
 		}
 	}
 	return -1
+}
+
+// Same verb + task added within the same minute must still yield distinct ids,
+// so prefix lookup is unambiguous and each job can be removed by its own id.
+func TestAddSameTaskSameMinuteIDsAreDistinct(t *testing.T) {
+	now := time.Date(2026, 8, 16, 9, 30, 0, 0, time.UTC)
+	s := &Store{}
+
+	a, err := s.Add("code", "fix the parser", "1h", "", 0.05, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.Add("code", "fix the parser", "1h", "", 0.05, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.ID == b.ID {
+		t.Fatalf("same-minute adds share an id: %q", a.ID)
+	}
+	if len(s.Jobs) != 2 {
+		t.Fatalf("both jobs should be accepted, have %d", len(s.Jobs))
+	}
+	// Full ids resolve uniquely to their own jobs.
+	if got := s.find(a.ID); got == nil || got.ID != a.ID {
+		t.Fatalf("find(%q) = %v, want the first job", a.ID, got)
+	}
+	if got := s.find(b.ID); got == nil || got.ID != b.ID {
+		t.Fatalf("find(%q) = %v, want the second job", b.ID, got)
+	}
+	// Removing one by full id leaves exactly the other.
+	removed, err := s.Remove(a.ID)
+	if err != nil || removed != a.ID {
+		t.Fatalf("remove first: removed=%q err=%v", removed, err)
+	}
+	if len(s.Jobs) != 1 || s.Jobs[0].ID != b.ID {
+		t.Fatalf("wrong job left after remove: %+v", s.Jobs)
+	}
+	if _, err := s.Remove(b.ID); err != nil {
+		t.Fatalf("remove second: %v", err)
+	}
+	if len(s.Jobs) != 0 {
+		t.Fatalf("store should be empty, have %+v", s.Jobs)
+	}
+}
+
+// genID itself must be collision-resistant for identical inputs.
+func TestGenIDDistinctForIdenticalInputs(t *testing.T) {
+	now := time.Date(2026, 8, 16, 9, 30, 0, 0, time.UTC)
+	seen := map[string]bool{}
+	for i := 0; i < 200; i++ {
+		id := genID("ask", "check the inbox", now)
+		if seen[id] {
+			t.Fatalf("genID repeated %q after %d draws", id, i)
+		}
+		seen[id] = true
+	}
 }

@@ -5,6 +5,8 @@
 package schedule
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -85,7 +87,8 @@ func (j Job) Due(now time.Time) bool {
 
 // Store is the persisted job set. It is NOT concurrency-safe across processes on
 // its own; the daemon is the single writer of run outcomes, and add/remove are
-// human-driven one-shots — collisions are a non-issue in practice.
+// human-driven one-shots. IDs carry a random suffix so same-minute adds of the
+// same verb+task stay distinct.
 type Store struct {
 	Path string
 	Jobs []Job
@@ -160,7 +163,7 @@ func (s *Store) Add(verb, task, every, afterPrefix string, maxCost float64, now 
 		return nil, err
 	}
 	j := Job{
-		ID:      genID(verb, task, now),
+		ID:      s.uniqueID(verb, task, now),
 		Verb:    verb,
 		Task:    task,
 		Every:   every,
@@ -171,6 +174,28 @@ func (s *Store) Add(verb, task, every, afterPrefix string, maxCost float64, now 
 	}
 	s.Jobs = append(s.Jobs, j)
 	return &j, nil
+}
+
+// hasID reports whether the store already holds a job with exactly this id.
+func (s *Store) hasID(id string) bool {
+	for i := range s.Jobs {
+		if s.Jobs[i].ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// uniqueID returns a generated id the store does not already use, regenerating
+// on the (improbable) random-suffix collision so Add can never produce a
+// duplicate id that would make prefix lookup ambiguous.
+func (s *Store) uniqueID(verb, task string, now time.Time) string {
+	for i := 0; i < 8; i++ {
+		if id := genID(verb, task, now); !s.hasID(id) {
+			return id
+		}
+	}
+	return genID(verb, task, now) + fmt.Sprintf("-%d", len(s.Jobs))
 }
 
 // find returns the single job whose id has the given prefix (nil on none/many).
@@ -203,6 +228,12 @@ func (s *Store) Parent(j *Job) *Job {
 
 // Remove deletes the job whose id has prefix idPrefix (unambiguously). Returns
 // the removed id, or an error on no/ambiguous match.
+//
+// A job that other jobs chain on (their After names it) cannot be removed on its
+// own: deleting the parent would leave those chained jobs with a dangling After
+// id, and Parent would then return nil, so they could never become due again.
+// Remove rejects such a request and names the dependents; remove the dependent
+// jobs first.
 func (s *Store) Remove(idPrefix string) (string, error) {
 	idx := -1
 	for i, j := range s.Jobs {
@@ -217,8 +248,33 @@ func (s *Store) Remove(idPrefix string) (string, error) {
 		return "", fmt.Errorf("no job matching %q", idPrefix)
 	}
 	id := s.Jobs[idx].ID
+	if deps := s.dependentsOf(id); len(deps) > 0 {
+		return "", fmt.Errorf("job %s has dependent jobs (%s) — remove them first, or they would be left chained to a missing parent", id, strings.Join(deps, ", "))
+	}
 	s.Jobs = append(s.Jobs[:idx], s.Jobs[idx+1:]...)
 	return id, nil
+}
+
+// dependentsOf returns the ids of every job that chains (directly or
+// transitively) on id, so Remove can report the whole orphaned subtree rather
+// than just the first hop.
+func (s *Store) dependentsOf(id string) []string {
+	var out []string
+	queue := []string{id}
+	seen := map[string]bool{id: true}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for i := range s.Jobs {
+			j := &s.Jobs[i]
+			if j.After == cur && !seen[j.ID] {
+				seen[j.ID] = true
+				out = append(out, j.ID)
+				queue = append(queue, j.ID)
+			}
+		}
+	}
+	return out
 }
 
 // DueJobs returns the enabled jobs due at now, each as a pointer into s.Jobs so
@@ -260,8 +316,10 @@ func (s *Store) ChainContext(j *Job) string {
 	return parent.LastAnswer
 }
 
-// genID makes a short stable-ish id from the verb, a task slug, and the minute
-// timestamp — unique enough for a human-scale job list.
+// genID makes a short id from the verb, a task slug, the minute timestamp, and
+// a random suffix. The suffix keeps ids distinct when the same verb+task is
+// added twice within one minute — without it the two ids would be identical and
+// prefix lookup (and Remove) would be ambiguous.
 func genID(verb, task string, now time.Time) string {
 	var slug strings.Builder
 	for _, r := range strings.ToLower(task) {
@@ -274,7 +332,22 @@ func genID(verb, task string, now time.Time) string {
 			break
 		}
 	}
-	return fmt.Sprintf("%s-%s-%s", verb, strings.Trim(slug.String(), "-"), now.Format("0102-1504"))
+	return fmt.Sprintf("%s-%s-%s-%s", verb, strings.Trim(slug.String(), "-"), now.Format("0102-1504"), randomSuffix(6))
+}
+
+// randomSuffix returns n lowercase hex characters drawn from crypto/rand. If the
+// entropy source fails (it does not in practice) it falls back to a nanosecond
+// timestamp rather than failing an add.
+func randomSuffix(n int) string {
+	b := make([]byte, (n+1)/2)
+	if _, err := rand.Read(b); err != nil {
+		s := fmt.Sprintf("%x", time.Now().UnixNano())
+		if len(s) >= n {
+			return s[len(s)-n:]
+		}
+		return strings.Repeat("0", n-len(s)) + s
+	}
+	return hex.EncodeToString(b)[:n]
 }
 
 // Preview renders, per job, when it will next fire relative to now — a schedule
