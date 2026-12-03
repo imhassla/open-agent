@@ -995,7 +995,8 @@ func planningSkillHistory(plan *orchestrator.Plan, prior []llm.Message) []llm.Me
 }
 
 // commandApprover returns the manual mode's gate for bash commands that are
-// not plainly read-only (agent.ReadOnlyCommand): the command is shown and
+// not plainly read-only (agent.ReadOnlyCommand), go_eval and go_replace_func
+// (agent.GateCommands): what would run is shown and
 // [a]pply/[r]eject/a[l]l asked, like an edit. nil outside manual mode. "all"
 // (here or at an edit prompt) goes hands-off for both for the rest of the
 // session.
@@ -1012,12 +1013,12 @@ func (s *session) commandApprover(ctx context.Context) agent.CommandApproveFunc 
 		}
 		s.render.Pause()
 		defer s.render.Resume()
-		fmt.Fprintf(os.Stderr, "%s\n", s.dim("command (may change files):"))
+		fmt.Fprintf(os.Stderr, "%s\n", s.dim("may change files — needs your approval:"))
 		for _, l := range strings.Split(strings.TrimRight(cmd, "\n"), "\n") {
-			fmt.Fprintf(os.Stderr, "  $ %s\n", stripControl(l)) // model text: no escape sequences to the terminal
+			fmt.Fprintf(os.Stderr, "  │ %s\n", stripControl(l)) // model text: no escape sequences to the terminal
 		}
 		s.holdTypeahead()
-		switch askChoice(ctx, s.lines, "run this command? [a]pply / [r]eject / a[l]l (a): ") {
+		switch askChoice(ctx, s.lines, "run it? [a]pply / [r]eject / a[l]l (a): ") {
 		case approveReject:
 			return false
 		case approveAuto:
