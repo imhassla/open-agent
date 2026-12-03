@@ -102,6 +102,12 @@ const (
 	// particle-ai/particle-1 ok $0.0013 (pin-only, not families); reflection/
 	// beam-1.0-501b-a23b FAILED (HTTP 400 "assistant turn missing its reasoning" —
 	// we don't replay its reasoning blocks) — not usable.
+	// 2026-12-03 Amazon bench (same 7 fixtures, pinned): amazon/ergo-1.0 7/7 in
+	// 4-8 steps but $0.152/matrix ($1/$3 per M) = ~15× the cheapest passing
+	// family → pin-only. nova-2-lite-v1 4/7 at $0.385 (re-reads one file, makes a
+	// shadow subpackage, edits tests, hits the step cap); nova-lite-v1 0/5 and
+	// nova-micro-v1 1/7 — NOT usable as workers. Tool calls parse fine on all
+	// four, so the failures are model behavior, not our client.
 	AnthropicHaiku = "anthropic/claude-haiku-5.5" // pin-only; 1M ctx, $0.10/$0.50
 	TencentHy4     = "tencent/hy4-flash"          // 1M ctx, $0.07/$0.281
 	XiaomiMimo     = "xiaomi/mimo-v2.6-flash"     // 1M ctx, $0.14/$0.28
