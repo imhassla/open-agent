@@ -33,7 +33,7 @@ func (s *Store) SetEmbedding(key string, vec []float32) error {
 	if !ok {
 		return nil
 	}
-	e.Embed = vec
+	e.Embed = cloneEmbed(vec)
 	return s.save()
 }
 
@@ -111,10 +111,10 @@ func (s *Store) Store(key, value string, tags []string) error {
 		e.Value = value
 		e.UpdatedAt = now
 		if len(tags) > 0 {
-			e.Tags = tags
+			e.Tags = cloneTags(tags)
 		}
 	} else {
-		s.data[key] = &Entry{Key: key, Value: value, Tags: tags, CreatedAt: now, UpdatedAt: now}
+		s.data[key] = &Entry{Key: key, Value: value, Tags: cloneTags(tags), CreatedAt: now, UpdatedAt: now}
 	}
 	return s.save()
 }
@@ -147,7 +147,7 @@ func (s *Store) Retrieve(query string, limit int) ([]Entry, error) {
 	out := make([]Entry, 0, limit)
 	for i := 0; i < len(matched) && i < limit; i++ {
 		matched[i].Hits++
-		out = append(out, *matched[i])
+		out = append(out, matched[i].clone())
 	}
 	if len(out) > 0 {
 		if err := s.save(); err != nil {
@@ -164,7 +164,7 @@ func (s *Store) List(tag string) ([]Entry, error) {
 	out := make([]Entry, 0, len(s.data))
 	for _, e := range s.data {
 		if tag == "" || contains(e.Tags, tag) {
-			out = append(out, *e)
+			out = append(out, e.clone())
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
@@ -180,6 +180,41 @@ func (s *Store) Delete(key string) error {
 	}
 	delete(s.data, key)
 	return s.save()
+}
+
+// clone returns a copy of e whose Tags and Embed slices are independent of the
+// stored entry, so callers cannot mutate store-internal state.
+func (e *Entry) clone() Entry {
+	return Entry{
+		Key:       e.Key,
+		Value:     e.Value,
+		Tags:      cloneTags(e.Tags),
+		Hits:      e.Hits,
+		CreatedAt: e.CreatedAt,
+		UpdatedAt: e.UpdatedAt,
+		Embed:     cloneEmbed(e.Embed),
+	}
+}
+
+// cloneTags returns an independent copy of tags (nil stays nil, preserving the
+// omitempty JSON behaviour).
+func cloneTags(tags []string) []string {
+	if tags == nil {
+		return nil
+	}
+	out := make([]string, len(tags))
+	copy(out, tags)
+	return out
+}
+
+// cloneEmbed returns an independent copy of vec (nil stays nil).
+func cloneEmbed(vec []float32) []float32 {
+	if vec == nil {
+		return nil
+	}
+	out := make([]float32, len(vec))
+	copy(out, vec)
+	return out
 }
 
 func contains(xs []string, v string) bool {

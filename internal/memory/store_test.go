@@ -103,3 +103,84 @@ func TestSharedStoreConcurrent(t *testing.T) {
 		t.Fatalf("shared store lost writes: %d/64", len(all))
 	}
 }
+
+// TestStoreClonesInputTags verifies the store does not retain a caller's tags
+// slice: mutating the caller's slice after Store must not change stored data.
+func TestStoreClonesInputTags(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "m.json")
+	s, _ := Open(p)
+
+	tags := []string{"alpha", "beta"}
+	if err := s.Store("k", "v", tags); err != nil {
+		t.Fatal(err)
+	}
+	tags[0] = "MUTATED"
+	tags[1] = "MUTATED"
+
+	all, _ := s.List("")
+	if len(all) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(all))
+	}
+	if got := all[0].Tags; len(got) != 2 || got[0] != "alpha" || got[1] != "beta" {
+		t.Fatalf("stored tags were mutated by caller's slice: %v", got)
+	}
+}
+
+// TestRetrieveListCloneTags verifies returned entries own their Tags/Embed
+// slices: mutating them must not alter the store's internal entry.
+func TestRetrieveListCloneTags(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "m.json")
+	s, _ := Open(p)
+
+	if err := s.Store("k", "v", []string{"alpha"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetEmbedding("k", []float32{1, 2, 3}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutate a Retrieve result.
+	res, _ := s.Retrieve("k", 5)
+	if len(res) != 1 {
+		t.Fatalf("expected 1 result, got %d", len(res))
+	}
+	res[0].Tags[0] = "MUTATED"
+	res[0].Embed[0] = 99
+
+	// Mutate a List result.
+	all, _ := s.List("")
+	if len(all) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(all))
+	}
+	all[0].Tags[0] = "MUTATED2"
+	all[0].Embed[1] = 98
+
+	// A fresh read must see the original, untouched values.
+	again, _ := s.List("")
+	if again[0].Tags[0] != "alpha" {
+		t.Fatalf("Tags mutated through returned entry: %v", again[0].Tags)
+	}
+	if len(again[0].Embed) != 3 || again[0].Embed[0] != 1 || again[0].Embed[1] != 2 || again[0].Embed[2] != 3 {
+		t.Fatalf("Embed mutated through returned entry: %v", again[0].Embed)
+	}
+}
+
+// TestSetEmbeddingClonesInput verifies SetEmbedding copies the input vector.
+func TestSetEmbeddingClonesInput(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "m.json")
+	s, _ := Open(p)
+
+	if err := s.Store("k", "v", nil); err != nil {
+		t.Fatal(err)
+	}
+	vec := []float32{1, 2, 3}
+	if err := s.SetEmbedding("k", vec); err != nil {
+		t.Fatal(err)
+	}
+	vec[0] = 42
+
+	all, _ := s.List("")
+	if all[0].Embed[0] != 1 {
+		t.Fatalf("embedding mutated through caller's slice: %v", all[0].Embed)
+	}
+}
