@@ -150,7 +150,7 @@ func (v ClassRoutedVerifier) Verify(ctx context.Context, t Task, art Artifact) V
 		class = classifyTask(t.Role, goal, t.Acceptance)
 	}
 	chosen, mode := v.DualGate, "test-delta"
-	if t.AcceptanceInjected || isRefactorForGate(t.Role, goal, class) {
+	if routeToPostChange(t, goal, class) {
 		chosen, mode = v.PostChange, "post-change-only"
 	}
 	if v.Emit != nil {
@@ -158,9 +158,42 @@ func (v ClassRoutedVerifier) Verify(ctx context.Context, t Task, art Artifact) V
 		if cls == "" {
 			cls = "any"
 		}
-		v.Emit.Emit(event.Event{Kind: "task", TaskID: t.ID, Text: fmt.Sprintf("gate=%s class=%s", mode, cls)})
+		kind := normalizeKind(t.Kind)
+		if kind == "" {
+			kind = "none"
+		}
+		v.Emit.Emit(event.Event{Kind: "task", TaskID: t.ID, Text: fmt.Sprintf("gate=%s class=%s kind=%s", mode, cls, kind)})
 	}
 	return chosen.Verify(ctx, t, art)
+}
+
+// reFeatureForKind flags a goal that reads like a NET-NEW feature. A planner-declared
+// kind=refactor is overridden to the strict test-delta gate when the goal matches it:
+// an ambiguous declaration must not silently accept an untested feature.
+var reFeatureForKind = regexp.MustCompile(`\b(implement\w*|new feature|add support|support for|new flag|new command|new endpoint|new api)\b`)
+
+// routeToPostChange decides whether a code task's execution gate may skip the
+// test-delta FAIL_TO_PASS requirement and use post-change-only instead. Precedence:
+//   - ClassBugfix is always strict (a fake fix must never be downgraded).
+//   - An injected acceptance is green-on-baseline by construction → post-change.
+//   - kind=behavior is strict, even if the goal carries refactor/perf words.
+//   - kind=refactor is post-change UNLESS the goal reads like a new feature
+//     (ambiguous => strict).
+//   - otherwise fall back to the existing keyword/class predicate.
+func routeToPostChange(t Task, goal string, class TaskClass) bool {
+	if class == ClassBugfix {
+		return false
+	}
+	if t.AcceptanceInjected {
+		return true
+	}
+	switch normalizeKind(t.Kind) {
+	case KindBehavior:
+		return false
+	case KindRefactor:
+		return !reFeatureForKind.MatchString(strings.ToLower(goal))
+	}
+	return isRefactorForGate(t.Role, goal, class)
 }
 
 // NewVerifier builds the default composite gate: a class-routed execution gate for

@@ -6,6 +6,28 @@ import (
 	"strings"
 )
 
+// Planner-declared task kinds. A "refactor" task is purely behavior-preserving
+// (rename, dead-code removal, formatting, comment/doc change, pure perf with
+// identical outputs) and needs no new test, so it may skip the test-delta
+// FAIL_TO_PASS gate. "behavior" (or an empty/unknown kind) is strict.
+const (
+	KindRefactor = "refactor"
+	KindBehavior = "behavior"
+)
+
+// normalizeKind canonicalizes a planner-declared kind: case-insensitive, trimmed
+// matches of "refactor"/"behavior" map to the consts; anything else (including
+// empty) is "" — legacy/unknown, which the gate treats as strict.
+func normalizeKind(k string) string {
+	switch strings.ToLower(strings.TrimSpace(k)) {
+	case KindRefactor:
+		return KindRefactor
+	case KindBehavior:
+		return KindBehavior
+	}
+	return ""
+}
+
 // Task is one node in the plan DAG. The contract fields (Acceptance, OutputFormat,
 // Boundaries) make delegation explicit — the dominant cause of wasted work is
 // under-specified subtasks.
@@ -18,6 +40,12 @@ type Task struct {
 	Acceptance   string          `json:"acceptance,omitempty"`    // for code tasks: a shell command that must exit 0
 	OutputFormat string          `json:"output_format,omitempty"` // what the result should look like
 	Boundaries   string          `json:"boundaries,omitempty"`    // what NOT to do / scope limits
+
+	// Kind is the planner-declared intent: "refactor" (purely behavior-preserving,
+	// no new test needed) or "behavior" (adds/changes observable behavior). Empty
+	// means legacy/unknown and is treated as strict by the gate. Normalized by
+	// Validate so an unrecognized value never fails a plan.
+	Kind string `json:"kind,omitempty"`
 
 	Status string `json:"-"` // "", "done", "failed"
 	Result string `json:"-"`
@@ -79,6 +107,9 @@ func (p *Plan) Validate() error {
 		if !KnownRole(t.Role) {
 			return fmt.Errorf("task %q has unknown role %q", t.ID, t.Role)
 		}
+		// Normalize the planner-declared kind; an unknown value becomes ""
+		// (legacy/strict) rather than a validation error, so old plans load.
+		t.Kind = normalizeKind(t.Kind)
 		ids[t.ID] = true
 	}
 	for i := range p.Tasks {

@@ -53,6 +53,7 @@ const planTemplate = `Goal: %s
 
 Decompose this goal into a minimal, dependency-aware task graph. Respond with ONLY a JSON object:
 {"goal":"...","tasks":[{"id":"t1","goal":"<self-contained sub-goal>","role":"code|research|ask",
+"kind":"refactor|behavior",
 "deps":[],"acceptance":"<for code tasks: a shell command that exits 0 iff the task succeeded, e.g. 'go build ./... && go test ./...'>",
 "output_format":"<what the result should contain>","boundaries":"<what NOT to do / scope limits>"}]}
 
@@ -71,6 +72,10 @@ Rules:
   it is run after the task and the task is only accepted if it exits 0. For Go, ALWAYS target the whole module
   (go build ./... && go test ./...) — never guess a specific package directory, it is usually wrong.
 - Give each task a clear "output_format" and "boundaries" so the worker is not under-specified.
+- For code tasks set "kind":"refactor" ONLY when the task is purely behavior-preserving (refactor, rename,
+  dead-code removal, formatting, comment/doc change, pure perf with identical outputs) and needs no new test;
+  set "behavior" for anything that adds or changes observable behavior (feature, bugfix, API change). When
+  unsure use "behavior" or omit "kind".
 - Use a FINAL "ask" task ONLY when the user wants a textual answer/report; for a code/file deliverable, end with
   a "code" task that writes and verifies the final artifact instead.
 - Do NOT create a task whose only job is to run tests, verify, or check that the build passes — EVERY code task is
