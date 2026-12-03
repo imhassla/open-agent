@@ -111,6 +111,12 @@ func runImprove(deps *orchestrator.Deps, opts options, focus string) {
 	// the project's test suite; a failing gate reverts THAT fix completely.
 	results := make([]improveResult, 0, len(confirmed))
 	fixed := 0
+	// Accepted fixes are STAGED so the next fix is reviewed and reverted on its
+	// own: field data — a later fix's revert wiped an already-accepted fix, and
+	// a later reviewer flagged an accepted fix as "unrelated scope" so the repair
+	// round deleted it. Unstaged again on the way out: improve leaves its changes
+	// uncommitted (and unstaged) for the operator, as before.
+	defer gitUnstageAll()
 	for i, f := range confirmed {
 		fmt.Fprintf(os.Stderr, "\n  fix [%d/%d] %s — %s\n", i+1, len(confirmed), f.File, truncate(f.Issue, 100))
 		res := improveResult{Finding: f}
@@ -206,6 +212,7 @@ func runImprove(deps *orchestrator.Deps, opts options, focus string) {
 			res.Detail = truncate(issues, 300)
 		}
 		results = append(results, res)
+		gitKeepAccepted()
 	}
 
 	// Summary. Changed files are left UNCOMMITTED for the operator to review —
@@ -230,10 +237,23 @@ func runImprove(deps *orchestrator.Deps, opts options, focus string) {
 	}
 }
 
-// gitRevertAll discards every uncommitted change — the improve loop's rollback
-// for a fix that failed its gate. Safe because improve refuses to start dirty.
+// gitRevertAll discards the CURRENT fix — the improve loop's rollback for a fix
+// that failed its gate. It restores the working tree to the index, where
+// earlier accepted fixes are staged (gitKeepAccepted), and removes untracked
+// files; staged new files survive. Safe because improve refuses to start dirty.
 func gitRevertAll() {
 	_, _ = tools.BashExec(context.Background(), "git checkout -- . && git clean -fd -e reports/", 60)
+}
+
+// gitKeepAccepted stages an accepted fix, so the next fix's diff (collectFixDiff
+// reads working tree vs index) and revert cover only that next fix.
+func gitKeepAccepted() {
+	_, _ = tools.BashExec(context.Background(), "git add -A", 60)
+}
+
+// gitUnstageAll returns every accepted fix to plain uncommitted changes.
+func gitUnstageAll() {
+	_, _ = tools.BashExec(context.Background(), "git reset -q", 60)
 }
 
 // diffReviewerFor picks the model that gates a fix. The improve reviewer model

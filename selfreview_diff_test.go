@@ -130,3 +130,46 @@ func (d tamperDoer) ChatStream(ctx context.Context, m []llm.Message, o llm.ChatO
 	return d.Chat(ctx, m, o)
 }
 func (d tamperDoer) Embed(context.Context, string, []string) ([][]float32, error) { return nil, nil }
+
+// Sequential improve fixes are isolated: once fix 1 is accepted (staged), fix
+// 2's diff shows only fix 2, and reverting fix 2 keeps fix 1.
+func TestAcceptedFixSurvivesNextRevert(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	for _, c := range [][]string{{"init", "-q"}, {"config", "user.email", "t@t"}, {"config", "user.name", "t"}} {
+		if out, err := exec.Command("git", c...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", c, err, out)
+		}
+	}
+	os.WriteFile("a.go", []byte("package a\n"), 0o644)
+	os.WriteFile("b.go", []byte("package a\n"), 0o644)
+	exec.Command("git", "add", ".").Run()
+	exec.Command("git", "commit", "-qm", "init").Run()
+
+	os.WriteFile("a.go", []byte("package a\n\n// fix 1\n"), 0o644)
+	os.WriteFile("new1_test.go", []byte("package a\n"), 0o644)
+	gitKeepAccepted()
+
+	os.WriteFile("b.go", []byte("package a\n\n// fix 2\n"), 0o644)
+	os.WriteFile("new2_test.go", []byte("package a\n"), 0o644)
+	if d := collectFixDiff(context.Background()); strings.Contains(d, "fix 1") || strings.Contains(d, "new1_test.go") || !strings.Contains(d, "fix 2") || !strings.Contains(d, "new2_test.go") {
+		t.Fatalf("fix 2's diff must show only fix 2:\n%s", d)
+	}
+	gitRevertAll()
+	gitUnstageAll()
+	if b, _ := os.ReadFile("a.go"); !strings.Contains(string(b), "fix 1") {
+		t.Error("reverting fix 2 wiped accepted fix 1")
+	}
+	if _, err := os.Stat("new1_test.go"); err != nil {
+		t.Error("reverting fix 2 removed fix 1's new file")
+	}
+	if b, _ := os.ReadFile("b.go"); strings.Contains(string(b), "fix 2") {
+		t.Error("fix 2 was not reverted")
+	}
+	if _, err := os.Stat("new2_test.go"); err == nil {
+		t.Error("fix 2's new file survived the revert")
+	}
+	if out, _ := exec.Command("git", "diff", "--cached", "--name-only").Output(); len(out) != 0 {
+		t.Errorf("index must be unstaged at the end, got %s", out)
+	}
+}
