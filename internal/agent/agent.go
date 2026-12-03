@@ -333,8 +333,10 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 		a.TotalCost += stepCost
 		a.TotalTokens += resp.Usage.TotalTokens
 		a.TotalCachedTokens += resp.Usage.CachedTokens()
-		bud.Charge(resp.Usage.TotalTokens, stepCost)
-		a.emit(event.Event{Kind: "step", TaskID: a.Label, Model: a.Model, Step: step, Tokens: resp.Usage.TotalTokens, CachedTokens: resp.Usage.CachedTokens(), Cost: stepCost})
+		bud.ChargeUsage(resp.Usage.PromptTokens, resp.Usage.CompletionTokens, resp.Usage.TotalTokens, stepCost)
+		a.emit(event.Event{Kind: "step", TaskID: a.Label, Model: a.Model, Step: step, Tokens: resp.Usage.TotalTokens,
+			PromptTokens: resp.Usage.PromptTokens, CompletionTokens: resp.Usage.CompletionTokens,
+			CachedTokens: resp.Usage.CachedTokens(), Cost: stepCost})
 
 		msg := resp.Message
 		msg.Role = "assistant"
