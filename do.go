@@ -173,6 +173,11 @@ func executePlan(ctx context.Context, deps *orchestrator.Deps, plan *orchestrato
 	}
 	deps.RecordPlanOutcome(plan.PlannerModel, plan.PlanClass, runErr == nil)
 	printRollup(bb, bud)
+	// Worker scratch files this run created are not deliverables: remove them
+	// before reporting what the run changed.
+	if removed := removeScratchFiles(plan.Goal, changedSince(preDirty, dirtySet("."))); len(removed) > 0 {
+		fmt.Fprintf(os.Stderr, "\nremoved worker scratch files: %s\n", strings.Join(removed, ", "))
+	}
 	// What THIS run changed — not every untracked file already in the tree.
 	if changed := changedSince(preDirty, dirtySet(".")); len(changed) > 0 {
 		fmt.Fprintf(os.Stderr, "\ndeliverables (files this run changed or created):\n  %s\n", strings.Join(changed, "\n  "))
