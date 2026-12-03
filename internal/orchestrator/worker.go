@@ -46,6 +46,10 @@ type Options struct {
 	// the DAG sets RequireApply + leaves ApproveEdit nil), so a rejected edit's
 	// non-error result can never be miscounted by the apply guard.
 	ApproveEdit ApproveFunc
+
+	// TaskID is the task id stamped on in-tool llm events (web_search,
+	// code_consensus, semantic_recall) so auxiliary spend is attributable.
+	TaskID string
 }
 
 // ApproveFunc is the diff-approval callback (re-exported from agent so callers in
@@ -55,7 +59,7 @@ type ApproveFunc = agent.ApproveFunc
 // RegistryFor builds the tool registry for a role. ask/cheap get plain chat
 // (no tools); code gets the core tools + shared memory, plus
 // code_consensus.
-func RegistryFor(role Role, d *Deps, bud *budget.Budget) *agent.Registry {
+func RegistryFor(role Role, d *Deps, bud *budget.Budget, taskID string) *agent.Registry {
 	if role == RoleCheap {
 		return agent.NewRegistry() // bulk/compaction tier stays a pure, fast, tool-free call
 	}
@@ -66,10 +70,10 @@ func RegistryFor(role Role, d *Deps, bud *budget.Budget) *agent.Registry {
 		// tool only when the question needs current/external facts, so trivial
 		// chat turns remain a single fast call.
 		reg := agent.AskTools()
-		agent.RegisterWebSearch(reg, d.Client, d.Search, bud, d.Emit)
+		agent.RegisterWebSearch(reg, d.Client, d.Search, bud, d.Emit, taskID)
 		if d.Mem != nil {
 			agent.RegisterMemory(reg, d.Mem)
-			agent.RegisterSemanticRecall(reg, d.Client, d.Mem, llm.ModelEmbed)
+			agent.RegisterSemanticRecall(reg, d.Client, d.Mem, llm.ModelEmbed, bud, d.Emit, taskID)
 		}
 		// --mcp is an explicit user opt-in of external tools; an ask turn that
 		// asks about a PDF/ticket/DB served by an MCP server must see them
@@ -82,7 +86,7 @@ func RegistryFor(role Role, d *Deps, bud *budget.Budget) *agent.Registry {
 	reg := agent.CoreTools()
 	// Upgrade web_search from the scraped-DDG default to grounded, cited
 	// OpenRouter (Sonar) search — far more relevant, and every source is returned.
-	agent.RegisterWebSearch(reg, d.Client, d.Search, bud, d.Emit)
+	agent.RegisterWebSearch(reg, d.Client, d.Search, bud, d.Emit, taskID)
 	if role == RoleResearch {
 		// Read-only: research investigates and synthesizes, it must not mutate the
 		// tree. Remove EVERY mutating tool — go_replace_func and go_fmt (write=true)
@@ -91,7 +95,7 @@ func RegistryFor(role Role, d *Deps, bud *budget.Budget) *agent.Registry {
 	}
 	if d.Mem != nil {
 		agent.RegisterMemory(reg, d.Mem)
-		agent.RegisterSemanticRecall(reg, d.Client, d.Mem, llm.ModelEmbed)
+		agent.RegisterSemanticRecall(reg, d.Client, d.Mem, llm.ModelEmbed, bud, d.Emit, taskID)
 	}
 	if len(d.MCP) > 0 {
 		agent.RegisterMCPWithMemory(reg, d.MCP, d.Mem)
@@ -100,7 +104,7 @@ func RegistryFor(role Role, d *Deps, bud *budget.Budget) *agent.Registry {
 		judgeModel := d.crossFamilyJudgeModel()
 		// Exclude the judge's own model from the generator pool so the judge never
 		// grades a candidate from its own model (the cross-family invariant).
-		agent.RegisterCoder(reg, d.Client, coderGenModels(d, judgeModel), judgeModel, bud, d.Emit)
+		agent.RegisterCoder(reg, d.Client, coderGenModels(d, judgeModel), judgeModel, bud, d.Emit, taskID)
 	}
 	return reg
 }
@@ -210,7 +214,7 @@ func BuildWorker(role Role, d *Deps, o Options) (*agent.Agent, error) {
 	// Diff-preview gate (P2): wrap write_file/edit_file so a manual session previews +
 	// approves each edit before it writes. nil ApproveEdit → no-op (one-shot/DAG/auto
 	// unchanged). Mutually exclusive with RequireApply by construction (see Options).
-	reg := RegistryFor(role, d, o.Budget)
+	reg := RegistryFor(role, d, o.Budget, o.TaskID)
 	var catalog *skills.Catalog
 	if role == RoleAsk || role == RoleCode || role == RoleResearch {
 		catalog = discoverSkillCatalog()

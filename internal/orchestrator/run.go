@@ -92,7 +92,7 @@ func DefaultRunner(ctx context.Context, d *Deps, t Task, inputs map[string]Artif
 		request = *t.Request
 	}
 	request.ReferenceContext = "" // child bodies stay lazy; original intent and source reminders travel
-	ag, err := BuildWorker(t.Role, d, Options{Budget: bud, Class: t.Class, RequireApply: t.Role == RoleCode, ModelOverride: t.ForceModel, Request: &request, InheritedRequest: true})
+	ag, err := BuildWorker(t.Role, d, Options{Budget: bud, Class: t.Class, RequireApply: t.Role == RoleCode, ModelOverride: t.ForceModel, Request: &request, InheritedRequest: true, TaskID: t.ID})
 	if err != nil {
 		return Artifact{}, err
 	}

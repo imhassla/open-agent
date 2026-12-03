@@ -6,7 +6,10 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"time"
 
+	"github.com/imhassla/open-agent/internal/budget"
+	"github.com/imhassla/open-agent/internal/event"
 	"github.com/imhassla/open-agent/internal/llm"
 	"github.com/imhassla/open-agent/internal/memory"
 )
@@ -19,7 +22,7 @@ const minSimilarity = 0.2
 // stored memories (caching vectors on the store) and rank by cosine similarity —
 // surfacing relevant context that substring search misses. Falls back to
 // substring retrieval if embeddings are unavailable.
-func RegisterSemanticRecall(r *Registry, client llm.Doer, store *memory.Store, embedModel string) {
+func RegisterSemanticRecall(r *Registry, client llm.Doer, store *memory.Store, embedModel string, bud *budget.Budget, em event.Emitter, taskID string) {
 	r.Register(Tool{
 		Def: schema("semantic_recall",
 			"Recall stored memories most semantically similar to a query (embeddings + cosine ranking), "+
@@ -40,7 +43,7 @@ func RegisterSemanticRecall(r *Registry, client llm.Doer, store *memory.Store, e
 			}
 
 			// Embed the query first so we know the current vector dimension.
-			qv, err := client.Embed(ctx, embedModel, []string{query})
+			qv, err := embedCharged(ctx, client, embedModel, []string{query}, bud, em, taskID)
 			if err != nil || len(qv) == 0 {
 				return substringFallback(store, query, limit)
 			}
@@ -57,7 +60,7 @@ func RegisterSemanticRecall(r *Registry, client llm.Doer, store *memory.Store, e
 				}
 			}
 			if len(pending) > 0 {
-				vecs, err := client.Embed(ctx, embedModel, pending)
+				vecs, err := embedCharged(ctx, client, embedModel, pending, bud, em, taskID)
 				if err != nil {
 					return substringFallback(store, query, limit)
 				}
@@ -88,6 +91,58 @@ func RegisterSemanticRecall(r *Registry, client llm.Doer, store *memory.Store, e
 			return strings.TrimSpace(b.String()), nil
 		},
 	})
+}
+
+// embedUsageDoer is implemented by clients that can report provider usage for an
+// embedding call (llm.Client does); plain llm.Doers fall back to Embed.
+type embedUsageDoer interface {
+	EmbedUsage(context.Context, string, []string) ([][]float32, llm.Usage, error)
+}
+
+// embedCharged embeds input, charging the run budget and emitting a Kind "llm"
+// Phase "embed" event for the spend (mirroring chargeWebSearch). bud and em are
+// nil-safe; nothing is charged or emitted when the call reports no usage.
+func embedCharged(ctx context.Context, client llm.Doer, model string, input []string, bud *budget.Budget, em event.Emitter, taskID string) ([][]float32, error) {
+	var (
+		vecs [][]float32
+		u    llm.Usage
+		err  error
+	)
+	if eu, ok := client.(embedUsageDoer); ok {
+		vecs, u, err = eu.EmbedUsage(ctx, model, input)
+	} else {
+		vecs, err = client.Embed(ctx, model, input)
+	}
+	if err != nil {
+		return nil, err
+	}
+	prompt := u.PromptTokens
+	total := u.TotalTokens
+	if total == 0 {
+		total = prompt
+	}
+	cost := u.Cost
+	if cost == 0 {
+		cost = llm.CostUSD(model, prompt, 0)
+	}
+	if total > 0 || cost > 0 {
+		if bud != nil {
+			bud.ChargeUsage(prompt, 0, total, cost)
+		}
+		if em != nil {
+			em.Emit(event.Event{
+				Kind:         "llm",
+				TaskID:       taskID,
+				Model:        model,
+				Phase:        "embed",
+				Tokens:       total,
+				PromptTokens: prompt,
+				Cost:         cost,
+				TS:           time.Now().Unix(),
+			})
+		}
+	}
+	return vecs, nil
 }
 
 func substringFallback(store *memory.Store, query string, limit int) (string, error) {

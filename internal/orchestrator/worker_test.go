@@ -60,7 +60,7 @@ func toolNames(r *agent.Registry) map[string]bool {
 func TestRegistryForRoles(t *testing.T) {
 	d := testDeps(t, &fakeDoer{})
 
-	code := toolNames(RegistryFor(RoleCode, d, nil))
+	code := toolNames(RegistryFor(RoleCode, d, nil, ""))
 	for _, want := range []string{"bash", "edit_file", "glob", "grep", "repo_map", "memory_retrieve", "code_consensus", "final_answer"} {
 		if !code[want] {
 			t.Errorf("code registry missing %q", want)
@@ -69,7 +69,7 @@ func TestRegistryForRoles(t *testing.T) {
 
 	// Ask can search: it gets the conversational web tools (upgraded to grounded
 	// Sonar), but NOT the coding tools — an ask turn answers, it doesn't build.
-	ask := toolNames(RegistryFor(RoleAsk, d, nil))
+	ask := toolNames(RegistryFor(RoleAsk, d, nil, ""))
 	for _, want := range []string{"web_search", "web_fetch"} {
 		if !ask[want] {
 			t.Errorf("ask registry missing %q", want)
@@ -81,7 +81,7 @@ func TestRegistryForRoles(t *testing.T) {
 		}
 	}
 	// Cheap (bulk/compaction) stays tool-free and fast.
-	if n := len(RegistryFor(RoleCheap, d, nil).Defs()); n != 0 {
+	if n := len(RegistryFor(RoleCheap, d, nil, "").Defs()); n != 0 {
 		t.Errorf("cheap registry should have no tools, got %d", n)
 	}
 }
@@ -273,7 +273,7 @@ func TestBuildWorkerRequireApply(t *testing.T) {
 // NOT write_file/edit_file.
 func TestRegistryForResearchReadOnly(t *testing.T) {
 	d := testDeps(t, &fakeDoer{})
-	names := toolNames(RegistryFor(RoleResearch, d, nil))
+	names := toolNames(RegistryFor(RoleResearch, d, nil, ""))
 	if !names["web_search"] || !names["web_fetch"] || !names["read_file"] {
 		t.Errorf("research must have read/web tools: %v", names)
 	}

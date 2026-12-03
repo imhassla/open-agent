@@ -66,7 +66,7 @@ func (c *SearchCache) put(q, result string) {
 // bud (nil-safe) charges each real Sonar call to the run budget and em
 // (nil-safe) emits a Kind "llm" event for it, so worker-side search spend is
 // visible in cost events. A cache hit is free and emits nothing.
-func RegisterWebSearch(r *Registry, client llm.Doer, cache *SearchCache, bud *budget.Budget, em event.Emitter) {
+func RegisterWebSearch(r *Registry, client llm.Doer, cache *SearchCache, bud *budget.Budget, em event.Emitter, taskID string) {
 	if client == nil {
 		return
 	}
@@ -91,7 +91,7 @@ func RegisterWebSearch(r *Registry, client llm.Doer, cache *SearchCache, bud *bu
 			if err != nil {
 				return "ERROR: web_search failed: " + err.Error(), nil
 			}
-			chargeWebSearch(bud, em, resp.Usage)
+			chargeWebSearch(bud, em, resp.Usage, taskID)
 			var b strings.Builder
 			b.WriteString(strings.TrimSpace(resp.Message.Content))
 			if cites := resp.Citations(); len(cites) > 0 {
@@ -117,7 +117,7 @@ func RegisterWebSearch(r *Registry, client llm.Doer, cache *SearchCache, bud *bu
 // chargeWebSearch records a successful Sonar call against the run budget and
 // emits the matching Kind "llm" event (both nil-safe). Cost prefers the
 // provider-reported figure and falls back to the price table.
-func chargeWebSearch(bud *budget.Budget, em event.Emitter, u llm.Usage) {
+func chargeWebSearch(bud *budget.Budget, em event.Emitter, u llm.Usage, taskID string) {
 	cost := u.Cost
 	if cost == 0 {
 		cost = llm.CostUSD(llm.WebSearchModel, u.PromptTokens, u.CompletionTokens)
@@ -132,6 +132,7 @@ func chargeWebSearch(bud *budget.Budget, em event.Emitter, u llm.Usage) {
 		}
 		em.Emit(event.Event{
 			Kind:             "llm",
+			TaskID:           taskID,
 			Model:            llm.WebSearchModel,
 			Phase:            "web_search",
 			Tokens:           total,

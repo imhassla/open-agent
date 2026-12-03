@@ -31,7 +31,7 @@ func (f *fakeSearchDoer) Embed(context.Context, string, []string) ([][]float32, 
 func TestRegisterWebSearchGroundedAndCited(t *testing.T) {
 	reg := CoreTools()
 	f := &fakeSearchDoer{}
-	RegisterWebSearch(reg, f, nil, nil, nil)
+	RegisterWebSearch(reg, f, nil, nil, nil, "")
 	tool, ok := reg.Get("web_search")
 	if !ok {
 		t.Fatal("web_search must be registered")
@@ -51,7 +51,7 @@ func TestRegisterWebSearchGroundedAndCited(t *testing.T) {
 	}
 	// nil client → no replacement (keeps the default DDG tool, no panic).
 	reg2 := CoreTools()
-	RegisterWebSearch(reg2, nil, nil, nil, nil)
+	RegisterWebSearch(reg2, nil, nil, nil, nil, "")
 	if _, ok := reg2.Get("web_search"); !ok {
 		t.Error("nil client must leave the default web_search in place")
 	}
@@ -63,7 +63,7 @@ func TestWebSearchCacheDedupsQueries(t *testing.T) {
 	reg := CoreTools()
 	counting := &countingSearchDoer{}
 	cache := NewSearchCache(time.Minute)
-	RegisterWebSearch(reg, counting, cache, nil, nil)
+	RegisterWebSearch(reg, counting, cache, nil, nil, "")
 	tool, _ := reg.Get("web_search")
 	for i := 0; i < 3; i++ {
 		if _, err := tool.Handler(context.Background(), map[string]any{"query": "  When was Go 1.24 released? "}); err != nil {
@@ -121,7 +121,7 @@ func TestWebSearchChargesAndEmitsOnce(t *testing.T) {
 	bud := budget.New(0, 0, 0, 0)
 	doer := &usageSearchDoer{usage: llm.Usage{PromptTokens: 40, CompletionTokens: 10, TotalTokens: 50, Cost: cost}}
 	reg := CoreTools()
-	RegisterWebSearch(reg, doer, NewSearchCache(time.Minute), bud, em)
+	RegisterWebSearch(reg, doer, NewSearchCache(time.Minute), bud, em, "")
 	tool, _ := reg.Get("web_search")
 
 	if _, err := tool.Handler(context.Background(), map[string]any{"query": "when was Go 1.24 released"}); err != nil {
@@ -160,5 +160,26 @@ func TestWebSearchChargesAndEmitsOnce(t *testing.T) {
 	}
 	if bud.CostUSD() != cost {
 		t.Errorf("cache hit must not charge: cost=%v, want %v", bud.CostUSD(), cost)
+	}
+}
+
+// The task id passed to RegisterWebSearch is stamped on the emitted llm event so
+// auxiliary web-search spend is attributable to the task that caused it.
+func TestWebSearchEventCarriesTaskID(t *testing.T) {
+	em := &recEmitter{}
+	doer := &usageSearchDoer{usage: llm.Usage{PromptTokens: 10, TotalTokens: 10, Cost: 0.001}}
+	reg := CoreTools()
+	RegisterWebSearch(reg, doer, NewSearchCache(time.Minute), nil, em, "t7")
+	tool, _ := reg.Get("web_search")
+
+	if _, err := tool.Handler(context.Background(), map[string]any{"query": "go task id"}); err != nil {
+		t.Fatal(err)
+	}
+	evs := em.byKindPhase("llm", "web_search")
+	if len(evs) != 1 {
+		t.Fatalf("llm/web_search events = %d, want 1", len(evs))
+	}
+	if evs[0].TaskID != "t7" {
+		t.Errorf("event task id = %q, want %q", evs[0].TaskID, "t7")
 	}
 }
