@@ -24,13 +24,17 @@ type sessionState struct {
 	History []llm.Message `json:"history"`
 	Tokens  int           `json:"tokens"`
 	Cost    float64       `json:"cost"`
+	// Carry/CarryRole: the full transcript of a turn that was cut short, so a
+	// --continue after a restart still resumes it without re-reading files.
+	Carry     []llm.Message `json:"carry,omitempty"`
+	CarryRole string        `json:"carry_role,omitempty"`
 }
 
 // saveSession atomically writes the session transcript. Best-effort: a persist
 // failure must never break the live session, so the error is returned for the
 // caller to ignore (or log) rather than surfaced to the user mid-turn.
 func saveSession(s *session) error {
-	st := sessionState{History: s.history, Tokens: s.tokens, Cost: s.cost}
+	st := sessionState{History: s.history, Tokens: s.tokens, Cost: s.cost, Carry: s.carry, CarryRole: string(s.carryRole)}
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err

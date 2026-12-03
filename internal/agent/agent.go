@@ -107,6 +107,13 @@ func truncatedUnusable(finish string, msg llm.Message) bool {
 // contract.
 const DefaultMaxSteps = 50
 
+// DefaultCodeMaxSteps is the one-shot/session default for code turns: a real
+// edit reads several files, edits, runs the tests and fixes what they show, and
+// 50 steps cut such turns off mid-work. Spend stays bounded by --max-cost and
+// runaway loops by the repeat/stuck guards, so a higher step cap only lets
+// productive work finish.
+const DefaultCodeMaxSteps = 100
+
 // LoadHistory seeds the conversation from a prior transcript before the first Send,
 // re-establishing the invariant Send/compact rely on: msgs[0] is the system prompt, an
 // optional Preamble is the next user turn, then the prior user/assistant turns. The

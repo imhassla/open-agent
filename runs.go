@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -9,8 +10,11 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/imhassla/open-agent/internal/agent"
 	"github.com/imhassla/open-agent/internal/event"
 	"github.com/imhassla/open-agent/internal/jsonl"
+	"github.com/imhassla/open-agent/internal/llm"
+	"github.com/imhassla/open-agent/internal/orchestrator"
 )
 
 func runsDirPath() string { return filepath.Join(homeDir(), ".open-agent", "runs") }
@@ -297,4 +301,39 @@ func renderTrace(r io.Reader, w io.Writer, path string) runStats {
 		fmt.Fprintf(os.Stderr, "warning: trace %s: skipped %d oversized line(s)\n", path, skipped)
 	}
 	return st
+}
+
+// oneShotTranscript is a cut-short one-shot run's full conversation, saved as
+// transcript.json in its run dir for `<verb> --resume <run-id>`.
+type oneShotTranscript struct {
+	Role     string        `json:"role"`
+	Model    string        `json:"model"`
+	Messages []llm.Message `json:"messages"`
+}
+
+func saveOneShotTranscript(runDir string, role orchestrator.Role, ag *agent.Agent) error {
+	msgs := ag.Transcript()
+	if len(msgs) == 0 {
+		return errors.New("nothing to carry")
+	}
+	data, err := json.Marshal(oneShotTranscript{Role: string(role), Model: ag.Model, Messages: msgs})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(runDir, "transcript.json"), data, 0o600)
+}
+
+func loadOneShotTranscript(runID string) (oneShotTranscript, error) {
+	var t oneShotTranscript
+	if runID == "" || strings.ContainsAny(runID, `/\`) || strings.HasPrefix(runID, ".") {
+		return t, fmt.Errorf("invalid run id %q", runID)
+	}
+	data, err := os.ReadFile(filepath.Join(runsDirPath(), runID, "transcript.json"))
+	if err != nil {
+		return t, fmt.Errorf("run %s has no saved transcript (only runs cut short can be resumed)", runID)
+	}
+	if err := json.Unmarshal(data, &t); err != nil || len(t.Messages) == 0 {
+		return t, fmt.Errorf("run %s: unreadable transcript", runID)
+	}
+	return t, nil
 }

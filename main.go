@@ -277,7 +277,7 @@ func main() {
 		if cmd == "chat" {
 			role = orchestrator.RoleAsk
 		}
-		if task == "" {
+		if task == "" && opts.resume == "" {
 			runSession(deps, opts, "", role) // legacy verb w/o prompt → session pinned to the role
 			return
 		}
@@ -332,10 +332,35 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 	// Keep a handle on the budget: in-tool auxiliary spend (web_search,
 	// code_consensus, semantic_recall embeddings) is charged ONLY to it, so the
 	// true total cost is the budget's, not the worker's own TotalCost.
-	bud := oneShotBudget(opts)
+	bud := oneShotBudgetFor(opts, role)
+	// --resume <run-id>: continue a one-shot run that was cut short, from its
+	// full saved transcript (files read, edits made, test output) instead of
+	// starting over — on the same model, so the unchanged prefix is cached.
+	var carry *oneShotTranscript
+	modelOverride := opts.model
+	if opts.resume != "" {
+		c, cerr := loadOneShotTranscript(opts.resume)
+		if cerr == nil && c.Role != string(role) {
+			cerr = fmt.Errorf("run %s was a %s run, not %s", opts.resume, c.Role, role)
+		}
+		if cerr != nil {
+			fmt.Fprintln(os.Stderr, "--resume:", cerr)
+			if opts.jsonOut {
+				printEnvelope(resultEnvelope{OK: false, Error: "--resume: " + cerr.Error(), RunID: runID})
+			}
+			os.Exit(2)
+		}
+		carry = &c
+		if modelOverride == "" {
+			modelOverride = c.Model
+		}
+		if strings.TrimSpace(task) == "" {
+			task = "Continue the task."
+		}
+	}
 	ag, err := orchestrator.BuildWorker(role, deps, orchestrator.Options{
 		Request:       &skills.Request{Instructions: task, Context: os.Getenv(skills.GeneratedContextEnv)},
-		ModelOverride: opts.model, MaxSteps: opts.maxSteps, Verbose: opts.verbose,
+		ModelOverride: modelOverride, MaxSteps: opts.maxSteps, Verbose: opts.verbose,
 		// Stream to stdout (not the default stderr) so the live output IS the
 		// answer on stdout; the reprint below is then guarded on AnswerStreamed
 		// to avoid the double-print a stderr stream + stdout reprint produced.
@@ -353,7 +378,19 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 		}
 		os.Exit(1)
 	}
-	res, runErr := ag.Run(ctx, task)
+	prompt := task
+	if carry != nil {
+		ag.LoadHistory(carry.Messages)
+		prompt = agent.ContinuationNote + task
+		fmt.Fprintf(os.Stderr, "resuming run %s (%d messages of context)\n", opts.resume, len(carry.Messages))
+	}
+	res, runErr := ag.Run(ctx, prompt)
+	// A run cut short (step/cost cap, error, interrupt) saves its full
+	// transcript so `--resume <run-id>` continues it instead of restarting.
+	resumable := false
+	if runErr != nil || (res != nil && res.Stopped) {
+		resumable = saveOneShotTranscript(runDir, role, ag) == nil
+	}
 	// An empty answer is a failure, not a success with nothing in it (mirrors the
 	// do-path's empty-terminal-artifact rule) — recorded as such so the #17 router
 	// also learns from it.
@@ -381,7 +418,7 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 	if opts.jsonOut {
 		env := resultEnvelope{OK: runErr == nil, Model: ag.Model, Steps: steps,
 			Tokens: totalTokens, CostUSD: totalCost, Error: errStr(runErr),
-			CachedTokens: ag.TotalCachedTokens, RunID: runID,
+			CachedTokens: ag.TotalCachedTokens, RunID: runID, Resumable: resumable,
 			FilesChanged: changedSince(preDirty, dirtySet("."))}
 		if res != nil {
 			env.Answer = res.Answer
@@ -396,6 +433,9 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 	}
 	if runErr != nil {
 		fmt.Fprintln(os.Stderr, "error:", runErr)
+		if resumable {
+			fmt.Fprintf(os.Stderr, "continue it with: open-agent %s --resume %s\n", role, runID)
+		}
 		os.Exit(1)
 	}
 	if !res.AnswerStreamed {
@@ -408,6 +448,9 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 	}
 	if res.StopReason != "" {
 		fmt.Fprintf(os.Stderr, "warning: partial answer (stopped: %s)\n", res.StopReason)
+		if resumable {
+			fmt.Fprintf(os.Stderr, "continue it with: open-agent %s --resume %s\n", role, runID)
+		}
 	}
 	fmt.Fprintf(os.Stderr, "\n[%d steps · %d tok · ~$%.4f · %s · replay %s]\n", res.Steps, totalTokens, totalCost, ag.Model, runID)
 }
@@ -432,6 +475,9 @@ type resultEnvelope struct {
 	StopReason   string   `json:"stop_reason,omitempty"`
 	EditsApplied int      `json:"edits_applied,omitempty"`
 	CachedTokens int      `json:"cached_tokens,omitempty"`
+	// Resumable: the run was cut short and saved its transcript; continue it
+	// with `open-agent <verb> --resume <run_id> [instruction]`.
+	Resumable bool `json:"resumable,omitempty"`
 }
 
 // dirtySet snapshots which paths git reports as changed in root (nil when root is
@@ -701,12 +747,21 @@ func buildVersion() string {
 // auxiliary spend (web_search, code_consensus, semantic_recall embeddings) is
 // charged to — a nil budget would drop that spend on the floor. Unset ceilings
 // are unbounded (0), with the same default step cap as before.
-func oneShotBudget(o options) *budget.Budget {
+func oneShotBudget(o options) *budget.Budget { return oneShotBudgetFor(o, "") }
+
+// oneShotBudgetFor is oneShotBudget with the role's default step cap: a code
+// turn gets agent.DefaultCodeMaxSteps (reading, editing and re-running tests
+// takes more steps than answering), every other role agent.DefaultMaxSteps.
+// An explicit --steps always wins.
+func oneShotBudgetFor(o options, role orchestrator.Role) *budget.Budget {
 	steps := o.maxSteps
 	if steps <= 0 {
 		// Same default as the budget-less path: a capped run (the documented
 		// contract always passes --max-cost) used to silently get 12 steps.
 		steps = agent.DefaultMaxSteps
+		if role == orchestrator.RoleCode {
+			steps = agent.DefaultCodeMaxSteps
+		}
 	}
 	return budget.New(steps, o.maxTokens, o.maxCostUSD, o.deadline)
 }
@@ -793,7 +848,7 @@ Flags:
                        route set under --no-route)
   -m, --model <slug>   Override the model for a single-role run
   -v, --verbose        Show tool calls and token/cost summary
-      --steps <n>      Max agent steps (default 50; for "do", global budget default 150)
+      --steps <n>      Max agent steps (default 50, code 100; for "do", global budget default 150)
       --max-tokens <n> Token ceiling (do/bench/one-shot; 0 = unbounded)
       --max-cost <usd> Cost ceiling in USD (do/bench/one-shot; 0 = unbounded)
       --deadline <dur> Wall-clock ceiling, e.g. 10m (do/bench/one-shot; 0 = none)

@@ -76,6 +76,21 @@ open-agent --continue        # or: open-agent chat --continue / -c
 
 Global learning (memory, router ratings, `do` run traces) lives in `~/.open-agent/`.
 
+### Continue a turn cut short
+
+A turn that stops on the step cap (`code` defaults to 100 steps, other roles to 50),
+`--max-cost`, an error or Ctrl-C keeps its FULL context — files read, edits made, test
+output — so continuing does not re-read the tree (and the unchanged prefix is served
+from the prompt cache):
+
+- in a session, just type a follow-up (`continue`); it resumes on the same role;
+- a one-shot run prints `continue it with: open-agent code --resume <run_id>` (and
+  `--json` reports `"resumable": true`); an optional prompt adds an instruction:
+
+```sh
+open-agent code --resume 20261203-2016-code-fix-the-parser "also update the README"
+```
+
 ### Rewind (undo files + conversation)
 
 An interactive session snapshots the working tree before every turn into a **shadow git

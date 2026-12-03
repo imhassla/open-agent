@@ -29,14 +29,20 @@ type session struct {
 	opts    options
 	lines   <-chan inputLine // single-owner stdin pump (see startInputPump)
 	render  *sessionRenderer
-	color   bool              // ANSI dim on the prompt/announce lines (TTY + NO_COLOR unset)
-	history []llm.Message     // user/assistant pairs (summary-fold)
-	pin     orchestrator.Role // "" = auto-classify each turn; else force this role
-	manual  bool              // manual-first plan-approval gate (orchestrate turns)
-	model   string            // model override ("" = #17 router / family default)
-	tokens  int
-	cost    float64
-	lastRun string
+	color   bool          // ANSI dim on the prompt/announce lines (TTY + NO_COLOR unset)
+	history []llm.Message // user/assistant pairs (summary-fold)
+	// carry is the FULL transcript (tool calls + results) of the last turn when
+	// it was cut short (step/cost cap, error, Ctrl-C); the next turn of the same
+	// role continues from it instead of from the folded dialog, so it does not
+	// re-read every file. Any other turn, /reset or /rewind drops it.
+	carry     []llm.Message
+	carryRole orchestrator.Role
+	pin       orchestrator.Role // "" = auto-classify each turn; else force this role
+	manual    bool              // manual-first plan-approval gate (orchestrate turns)
+	model     string            // model override ("" = #17 router / family default)
+	tokens    int
+	cost      float64
+	lastRun   string
 
 	cpStore     *checkpointStore // shadow-git working-tree snapshots (nil until runSession inits it)
 	checkpoints []checkpoint     // per-turn snapshots, for /rewind
@@ -105,6 +111,7 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 		if st, ok := loadSession(); ok {
 			s.history = st.History
 			s.tokens, s.cost = st.Tokens, st.Cost
+			s.carry, s.carryRole = st.Carry, orchestrator.Role(st.CarryRole)
 			fmt.Fprintf(os.Stderr, "continuing previous session (%d exchange(s), ~$%.4f so far)\n", len(st.History)/2, st.Cost)
 		} else {
 			fmt.Fprintln(os.Stderr, "--continue: no previous session found; starting fresh")
@@ -396,8 +403,10 @@ func (s *session) rewind(arg string) {
 		// length would be wrong after foldHistory trims the oldest pairs).
 		s.history = cloneHistory(cp.history)
 		s.tokens, s.cost = cp.tokens, cp.cost
-		_ = saveSession(s)
 	}
+	// A carried transcript describes files and dialog that were just rewound.
+	s.carry, s.carryRole = nil, ""
+	_ = saveSession(s)
 	if axis == "code" || axis == "chat" || axis == "both" {
 		s.reconcileSkillMounts()
 	}
@@ -429,10 +438,15 @@ func (s *session) turn(line string) {
 	intent, usage := orchestrator.ClassifyIntent(ctx, s.deps, line, s.history)
 	s.tokens += usage.EffectiveTotal()
 	s.cost += usage.Cost
-	switch intent {
-	case orchestrator.IntentOrchestrate:
+	switch {
+	case intent == orchestrator.IntentOrchestrate:
 		s.orchestrate(ctx, line)
-	case orchestrator.IntentCodeEdit:
+	case len(s.carry) > 0:
+		// The previous turn was cut short: a follow-up ("continue", "and the
+		// tests?") belongs to that worker's role, whatever the classifier says
+		// about the short line on its own.
+		s.converse(ctx, s.carryRole, line)
+	case intent == orchestrator.IntentCodeEdit:
 		s.converse(ctx, orchestrator.RoleCode, line)
 	default:
 		s.converse(ctx, orchestrator.RoleAsk, line)
@@ -445,7 +459,7 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 	s.reconcileSkillMounts()
 	w, err := orchestrator.BuildWorker(role, s.deps, orchestrator.Options{
 		ModelOverride: s.model, MaxSteps: s.opts.maxSteps, Verbose: s.opts.verbose,
-		Streaming: !s.opts.noStream, StreamOut: os.Stdout, Budget: oneShotBudget(s.opts),
+		Streaming: !s.opts.noStream, StreamOut: os.Stdout, Budget: oneShotBudgetFor(s.opts, role),
 		ApproveEdit: s.editApprover(ctx, role), // P2 diff-preview gate (manual code-edit turns only)
 		Class:       orchestrator.ClassifyGoal(role, line),
 	})
@@ -453,9 +467,22 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return
 	}
-	w.LoadHistory(s.history)
+	prompt := line
+	if len(s.carry) > 0 && s.carryRole == role {
+		w.LoadHistory(s.carry)
+		prompt = agent.ContinuationNote + line
+		fmt.Fprintln(os.Stderr, s.dim("(continuing the interrupted turn with its full context)"))
+	} else {
+		w.LoadHistory(s.history)
+	}
+	s.carry, s.carryRole = nil, ""
 	fmt.Fprintln(os.Stderr, s.dim(fmt.Sprintf("[%s · %s]", role, w.Model)))
-	res, rerr := w.Send(ctx, line)
+	res, rerr := w.Send(ctx, prompt)
+	if rerr != nil || (res != nil && res.Stopped) {
+		if t := w.Transcript(); len(t) > 0 {
+			s.carry, s.carryRole = t, role
+		}
+	}
 	if rerr != nil {
 		fmt.Fprintln(os.Stderr, "\nerror:", rerr)
 		// Charge the turn's spend BEFORE folding: foldHistory persists the
@@ -485,7 +512,7 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 		if reason == "" {
 			reason = "stopped"
 		}
-		fmt.Fprintf(os.Stderr, "(turn %s — partial; type a follow-up to continue)\n", reason)
+		fmt.Fprintf(os.Stderr, "(turn %s — partial; type a follow-up (e.g. \"continue\") to resume with its full context)\n", reason)
 		answer += fmt.Sprintf("\n\n(note: this turn was cut short: %s — continue from here)", reason)
 	}
 	// Charge the turn's spend BEFORE folding: foldHistory persists the session,
@@ -503,6 +530,7 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 // orchestrate runs a multi-step goal as one super-turn: plan → (manual gate) → execute
 // → fold the terminal deliverable back into the conversation as one assistant turn.
 func (s *session) orchestrate(ctx context.Context, line string) {
+	s.carry, s.carryRole = nil, "" // a planned run starts from the dialog, not a cut-short worker
 	s.reconcileSkillMounts()
 	var references strings.Builder
 	for _, message := range s.history {
@@ -672,6 +700,7 @@ func (s *session) slash(line string) bool {
 		runSkillInventory(fields[1:], os.Stdout, os.Stderr, false)
 	case "/reset":
 		s.history = nil
+		s.carry, s.carryRole = nil, ""
 		s.reconcileSkillMounts()
 		_ = saveSession(s)
 		fmt.Println("(conversation history cleared)")
