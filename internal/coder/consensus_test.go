@@ -126,10 +126,10 @@ func TestExecRerankBrokenOnlyFallsBack(t *testing.T) {
 // tokens when TotalTokens is zero but prompt/completion counts exist.
 func TestChargeTokenFallback(t *testing.T) {
 	cases := []struct {
-		name          string
-		totalTokens   int
-		promptTokens  int
-		completionTok int
+		name           string
+		totalTokens    int
+		promptTokens   int
+		completionTok  int
 		expectedTokens int
 	}{
 		{"total present", 1000, 800, 200, 1000},

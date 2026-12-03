@@ -154,8 +154,8 @@ func Crawl(ctx context.Context, start string, maxPages int) (string, error) {
 	client := &http.Client{Timeout: 15 * time.Second}
 
 	visited := map[string]bool{}
-	enqueued := map[string]bool{}   // exact URLs already placed on the frontier
-	shapeCount := map[string]int{}  // canonical shape → # of distinct URLs admitted
+	enqueued := map[string]bool{}  // exact URLs already placed on the frontier
+	shapeCount := map[string]int{} // canonical shape → # of distinct URLs admitted
 	type page struct{ url, title string }
 	var out []page
 	var mu sync.Mutex

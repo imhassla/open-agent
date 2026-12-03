@@ -186,8 +186,8 @@ func goSyntaxOK(code string) (ok, known bool) {
 	}
 	fset := token.NewFileSet()
 	for _, src := range []string{
-		code,                 // whole file (carries its own package clause)
-		"package p\n" + code, // bare declarations (e.g. a single func/type)
+		code,                                     // whole file (carries its own package clause)
+		"package p\n" + code,                     // bare declarations (e.g. a single func/type)
 		"package p\nfunc _() {\n" + code + "\n}", // statement-level snippet
 	} {
 		if _, err := parser.ParseFile(fset, "c.go", src, parser.SkipObjectResolution); err == nil {
