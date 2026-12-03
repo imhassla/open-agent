@@ -80,6 +80,8 @@ Same task, same skill, every family (PDF + PNG preview + extracted text verified
 | glm-5.3 | 15 | $0.069 | ✅ — same steps as its flash sibling at 5.6× the price |
 | minimax-m3 | 30 (cap) | $0.038 | ❌ saved an empty document, then wandered |
 
+_Measured 2026-10/11. gpt-5.6-luna has since been replaced by gpt-6-luna and deepseek-v4-flash by deepseek-v4.1-flash in the default routes; minimax-m2.1 left the OpenRouter catalog (2026-12)._
+
 Takeaways: pick a cheap, disciplined tool-driver (deepseek-v4-flash, glm-5.3-flash) for
 mechanical MCP work and keep the frontier coders for hard code; the skill is worth ~12× in
 cost on every model. Larger documents need more steps — budget 3–4 calls per page and raise
@@ -96,7 +98,7 @@ open-agent do --json --max-cost 0.30 --mcp .mcp.json --mcp-servers pdfcraft \
    skill: title, 4 sections, a Sources section, footer with page numbers; export a PNG preview."
 ```
 
-`do` plans two tasks: `t1 research` (web_search + web_fetch; the router picked minimax-m2.1)
+`do` plans two tasks: `t1 research` (web_search + web_fetch; the router picked minimax-m2.1, since removed)
 and `t2 code` depending on it (gpt-5.6-luna / deepseek-v4-flash), which reads t1's findings
 as an artifact and drives pdfcraft through the skill. Final shape after three iterations on
 the skill: **27 steps, $0.040, 2 min 24 s**, a two-page brief with real sources and a
@@ -260,7 +262,7 @@ and tested now:
   a 0-byte `report.pdf`. It is now a `PartialRunError`: `ok: false`, the terminal answer kept.
 - **Wrong acceptance → wrong deliverable** — the planner treated a PDF as a zip and asserted a
   `<w:bullet>` tag Word never writes; told to "make it pass", workers saved a Word file as
-  `report.pdf` and littered `wtest*.docx`. Prompt rules did not stick (minimax-m2.1 plans), so
+  `report.pdf` and littered `wtest*.docx`. Prompt rules did not stick (minimax-m2.1 plans — model since removed), so
   document deliverables now get a *generated* structural acceptance (exists, size, format magic,
   main zip part; `LC_ALL=C grep -a` because BSD grep rejects PNG's 0x89 in a UTF-8 locale) and
   the worker is told to follow the goal, not a contradicting check.

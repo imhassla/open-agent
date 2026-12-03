@@ -100,13 +100,17 @@ open-agent code "…"                     # one-shot coding task in the cwd
 open-agent ask "…"                      # one-shot chat, no tools
 open-agent do "…"                       # plan a goal into a DAG and run it
 open-agent do --plan-model minimax/minimax-m3.1-flash "…"   # cheap orchestrator, ladder workers
+open-agent do --plan-effort high --effort low "…"           # reasoning effort: planner / workers
+open-agent improve [focus]                                  # review → fix → verify (uncommitted fixes)
 open-agent models                       # list families and their per-role models
 open-agent dashboard                    # local observability UI (default :8787)
 open-agent sandbox run "…"              # run a task as root in a hardened container
 ```
 
 Flags: `-m/--model <slug>` pin a model · `-f/--family <name>` pick a family (cold-start
-prior) · `--plan-model <slug>` pin the orchestrator only · `--json` one machine-readable
+prior) · `--plan-model <slug>` pin the orchestrator only ·
+`--plan-effort`/`--effort <minimal|low|medium|high>` reasoning effort of the planner / of
+every worker (models without a reasoning knob ignore them) · `--json` one machine-readable
 result envelope on stdout · `--max-cost/--max-tokens/--deadline` budget ceilings ·
 `--no-route` disable the dynamic router · `--sandbox` run `bash`/verification in Docker.
 Unknown flags are a hard error (never sent to the model as prose).
@@ -387,19 +391,22 @@ Watch it live in `open-agent dashboard` → Router ladder.
 
 ## Commands & roles
 
-| Command                                | Purpose                                         |
-| -------------------------------------- | ----------------------------------------------- |
-| `code`                                 | autonomous coding agent (cwd)                   |
-| `ask`                                  | chat that can web-search when a question needs current facts |
-| `research`                             | read-only web research (grounded, cited search) |
-| `do`                                   | plan → parallel multi-model DAG → verify        |
-| `improve`                              | review → fix → verify cycle (fixes uncommitted) |
-| `schedule`                             | recurring jobs: add/list/remove + run daemon    |
-| `sandbox`                              | run as root in a hardened box                   |
-| `dashboard`                            | local observability web UI                      |
-| `models` / `runs` / `replay` / `bench` | introspection & self-eval                       |
+| Command                                | Purpose                                                                                                                                        |
+| -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `code`                                 | autonomous coding agent (cwd)                                                                                                                  |
+| `ask`                                  | chat that can web-search when a question needs current facts                                                                                   |
+| `research`                             | read-only web research (grounded, cited search)                                                                                                |
+| `do`                                   | plan → parallel multi-model DAG → verify                                                                                                       |
+| `improve`                              | review → fix → verify; each fix needs a green test gate + a deep diff review (cross-provider, one repair round) or is rolled back; uncommitted |
+| `schedule`                             | recurring jobs: add/list/remove + run daemon                                                                                                   |
+| `sandbox`                              | run as root in a hardened box                                                                                                                  |
+| `dashboard`                            | local observability web UI                                                                                                                     |
+| `models` / `runs` / `replay` / `bench` | introspection & self-eval                                                                                                                      |
 
-Model families: `lean` (default: gpt-6-luna orchestrates, deepseek-v4.1-flash executes), `kimi`, `glm`, `google`, `grok`, `deepseek`, `qwen`, `minimax`, `mistral`, `openai`, `tencent`, `xiaomi`
+Model families: `lean` (default: openai/gpt-6-luna plans/orchestrates at high effort,
+deepseek-v4.1-flash executes at low), `kimi`, `glm`, `google`, `grok`, `deepseek`, `qwen`,
+`minimax`, `mistral`, `openai`, `tencent` (single-slug cheap family: hy4-flash), `xiaomi`
+(single-slug cheap family: mimo-v2.6-flash)
 (the family is the router's cold-start prior; the ladder learns from there). `:free`
 catalog models are excluded from the ladder (field-tested too weak for real work) but
 can still be pinned explicitly with `-m <slug>:free`.
