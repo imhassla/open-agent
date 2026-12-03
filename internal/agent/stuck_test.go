@@ -308,3 +308,29 @@ func TestInterruptedPartialIgnoresLoadedHistory(t *testing.T) {
 		t.Fatalf("got %+v err=%v", res, err)
 	}
 }
+
+// A generation canceled mid-stream is billed by the provider; the turn books
+// an estimate (prior step's prompt bill + received output) instead of $0.
+func TestCutOffGenerationIsCharged(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	r := NewRegistry()
+	r.Register(Tool{Def: llm.Tool{Type: "function", Function: llm.ToolFunction{Name: "noop", Parameters: obj(props{})}},
+		Handler: func(context.Context, map[string]any) (string, error) { return "ok", nil }})
+	a := &Agent{Model: "deepseek/deepseek-v4.1-flash-1017", Client: &scriptDoer{fn: func(n int) (*llm.Response, error) {
+		if n == 0 { // scriptDoer counts calls from 0
+			return &llm.Response{Message: llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "c", Type: "function",
+				Function: llm.FunctionCall{Name: "noop", Arguments: `{}`}}}},
+				Usage: llm.Usage{PromptTokens: 1000, CompletionTokens: 10, TotalTokens: 1010, Cost: 0.001}}, nil
+		}
+		cancel()
+		return &llm.Response{Message: llm.Message{Role: "assistant", Content: strings.Repeat("x", 4000)}},
+			fmt.Errorf("stream read (partial returned): %w", context.Canceled)
+	}}, Registry: r, MaxSteps: 5}
+	res, err := a.Run(ctx, "go")
+	if err != nil || res.StopReason != "interrupted" {
+		t.Fatalf("got %+v err=%v", res, err)
+	}
+	if a.TotalCost <= 0.001 || a.TotalTokens < 1010+1000+1000 {
+		t.Fatalf("the cut-off step must be charged: cost=%v tokens=%d", a.TotalCost, a.TotalTokens)
+	}
+}

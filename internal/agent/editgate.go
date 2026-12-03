@@ -13,6 +13,10 @@ import (
 // should be applied: true → apply, false → reject (leave disk untouched).
 type ApproveFunc func(path, diff string) bool
 
+// approvalMu serializes every approval prompt (edits and commands) of the
+// gated tools: parallel tool calls in one step must take turns on the console.
+var approvalMu sync.Mutex
+
 // GateEdits wraps the working-tree-mutating tools (write_file / edit_file, and
 // go_fmt when write=true) in reg so each call PREVIEWS its change as a unified diff
 // and calls approve BEFORE touching disk. A nil approve is a no-op (registry
@@ -26,7 +30,7 @@ func GateEdits(reg *Registry, approve ApproveFunc) {
 	if approve == nil {
 		return
 	}
-	var mu sync.Mutex
+	mu := &approvalMu
 	for _, name := range []string{"write_file", "edit_file", "go_fmt", "apply_patch"} {
 		t, ok := reg.Get(name)
 		if !ok {

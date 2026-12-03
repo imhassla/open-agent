@@ -310,3 +310,22 @@ func TestCoalescePasteMergesBurstButNotTyping(t *testing.T) {
 		t.Fatal("output must close after EOF")
 	}
 }
+
+// --continue restores the /command state; an explicit flag or role verb of
+// this invocation wins over the saved value.
+func TestRestoreSettings(t *testing.T) {
+	s := &session{manual: true, opts: options{model: "flag/model"}}
+	s.restoreSettings(&sessionSettings{Pin: "code", Auto: true, Model: "saved/model", Verbose: true}, "")
+	if s.pin != orchestrator.RoleCode || s.manual {
+		t.Fatalf("pin/auto not restored: pin=%q manual=%v", s.pin, s.manual)
+	}
+	if s.model == "saved/model" {
+		t.Fatal("an explicit -m must win over the saved model")
+	}
+	s2 := &session{manual: true}
+	s2.restoreSettings(&sessionSettings{Pin: "code", Model: "saved/model"}, orchestrator.RoleAsk)
+	if s2.pin != "" || s2.model != "saved/model" || !s2.manual {
+		t.Fatalf("role verb must win; model restored; manual kept: pin=%q model=%q manual=%v", s2.pin, s2.model, s2.manual)
+	}
+	s.restoreSettings(nil, "") // older session files have no settings
+}

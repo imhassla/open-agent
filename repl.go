@@ -362,6 +362,7 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 			s.history = st.History
 			s.tokens, s.cost = st.Tokens, st.Cost
 			s.carry, s.carryRole, s.carryReason = st.Carry, orchestrator.Role(st.CarryRole), st.CarryReason
+			s.restoreSettings(st.Settings, pin)
 			fmt.Fprintf(os.Stderr, "continuing previous session (%d exchange(s), ~$%.4f so far)\n", len(st.History)/2, st.Cost)
 		} else {
 			fmt.Fprintln(os.Stderr, "--continue: no previous session found; starting fresh")
@@ -415,6 +416,10 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 		if strings.HasPrefix(line, "/") {
 			if s.slash(line) {
 				break
+			}
+			switch strings.Fields(line)[0] {
+			case "/auto", "/manual", "/route", "/model", "/family", "/code", "/ask", "/research", "/verbose":
+				_ = saveSession(s) // --continue restores settings, not just the dialog
 			}
 			continue
 		}
@@ -702,6 +707,33 @@ func (s *session) traceUser(line string) {
 	}
 }
 
+// restoreSettings re-applies the saved /command state on --continue. What
+// this invocation states explicitly wins: a flag (-m, -f, --no-route, --auto)
+// or a legacy role verb (`open-agent code`).
+func (s *session) restoreSettings(st *sessionSettings, pin orchestrator.Role) {
+	if st == nil {
+		return
+	}
+	if pin == "" {
+		s.pin = orchestrator.Role(st.Pin)
+	}
+	if st.Auto {
+		s.manual = false
+	}
+	if s.opts.model == "" && st.Model != "" {
+		s.model = st.Model
+	}
+	if s.opts.family == "" && st.Family != "" && orchestrator.KnownFamily(orchestrator.Family(st.Family)) && orchestrator.Family(st.Family) != s.deps.Family {
+		s.deps.UseFamily(orchestrator.Family(st.Family))
+	}
+	if !s.opts.noRoute && st.NoRoute {
+		s.deps.Routing = false
+	}
+	if st.Verbose {
+		s.render.SetVerbose(true)
+	}
+}
+
 // dropCarry forgets a cut-short turn's transcript (the next turn starts from
 // the folded dialog).
 func (s *session) dropCarry() { s.carry, s.carryRole, s.carryReason = nil, "", "" }
@@ -757,10 +789,11 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 	w, err := orchestrator.BuildWorker(role, s.deps, orchestrator.Options{
 		ModelOverride: s.model, MaxSteps: s.opts.maxSteps,
 		Streaming: !s.opts.noStream, StreamOut: s.render.TextWriter(), Budget: oneShotBudgetFor(s.opts, role),
-		ApproveEdit:   s.editApprover(ctx, role), // P2 diff-preview gate (manual code-edit turns only)
-		Class:         orchestrator.ClassifyGoal(role, line),
-		ProgressNotes: s.render.Interactive(),
-		GuardRecovery: true,
+		ApproveEdit:    s.editApprover(ctx, role), // P2 diff-preview gate (manual code-edit turns only)
+		ApproveCommand: s.commandApprover(ctx),    // manual mode: shell commands that may change things
+		Class:          orchestrator.ClassifyGoal(role, line),
+		ProgressNotes:  s.render.Interactive(),
+		GuardRecovery:  true,
 	})
 	if err != nil {
 		s.render.Printf("error: %v", err)
@@ -961,6 +994,53 @@ func planningSkillHistory(plan *orchestrator.Plan, prior []llm.Message) []llm.Me
 	return agent.WithSkillReminder(history, plan.Request.WorkflowContext)
 }
 
+// commandApprover returns the manual mode's gate for bash commands that are
+// not plainly read-only (agent.ReadOnlyCommand): the command is shown and
+// [a]pply/[r]eject/a[l]l asked, like an edit. nil outside manual mode. "all"
+// (here or at an edit prompt) goes hands-off for both for the rest of the
+// session.
+func (s *session) commandApprover(ctx context.Context) agent.CommandApproveFunc {
+	if !s.manual {
+		return nil
+	}
+	return func(cmd string) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		if !s.manual {
+			return true // an "all" earlier in this turn
+		}
+		s.render.Pause()
+		defer s.render.Resume()
+		fmt.Fprintf(os.Stderr, "%s\n", s.dim("command (may change files):"))
+		for _, l := range strings.Split(strings.TrimRight(cmd, "\n"), "\n") {
+			fmt.Fprintf(os.Stderr, "  $ %s\n", stripControl(l)) // model text: no escape sequences to the terminal
+		}
+		s.holdTypeahead()
+		switch askChoice(ctx, s.lines, "run this command? [a]pply / [r]eject / a[l]l (a): ") {
+		case approveReject:
+			return false
+		case approveAuto:
+			s.manual = false
+		}
+		return true
+	}
+}
+
+// stripControl drops control characters (ESC sequences included) from text
+// the model wrote, before it is printed raw.
+func stripControl(t string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\t' {
+			return r
+		}
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+			return -1
+		}
+		return r
+	}, t)
+}
+
 // editApprover returns the P2 diff-preview gate for a turn: nil unless the session is
 // in MANUAL mode AND this is a code-edit turn (RoleCode). The closure renders each
 // proposed edit's diff to stderr and reads [a]pply/[r]eject/a[l]l; "all" goes
@@ -981,7 +1061,7 @@ func (s *session) editApprover(ctx context.Context, role orchestrator.Role) orch
 		s.render.Pause()
 		defer s.render.Resume()
 		fmt.Fprint(os.Stderr, colorizeDiff(diff, s.color)) // always show the diff (transparency)
-		if autoAll {
+		if autoAll || !s.manual {                          // "all" here or at a command prompt
 			return true
 		}
 		s.holdTypeahead()
@@ -1002,7 +1082,12 @@ func (s *session) editApprover(ctx context.Context, role orchestrator.Role) orch
 // Enter / a / y → apply; l / all → apply-all (hands-off); r / n / anything else →
 // reject. A canceled ctx (Ctrl-C) or EOF → reject (fail-safe — disk untouched).
 func askEditApproval(ctx context.Context, lines <-chan inputLine) approval {
-	fmt.Fprint(os.Stderr, "apply this edit? [a]pply / [r]eject / a[l]l (a): ")
+	return askChoice(ctx, lines, "apply this edit? [a]pply / [r]eject / a[l]l (a): ")
+}
+
+// askChoice shows prompt and reads one answer with askEditApproval's rules.
+func askChoice(ctx context.Context, lines <-chan inputLine, prompt string) approval {
+	fmt.Fprint(os.Stderr, prompt)
 	select {
 	case <-ctx.Done():
 		return approveReject

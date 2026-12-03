@@ -53,6 +53,10 @@ type Options struct {
 	// the DAG sets RequireApply + leaves ApproveEdit nil), so a rejected edit's
 	// non-error result can never be miscounted by the apply guard.
 	ApproveEdit ApproveFunc
+	// ApproveCommand gates bash commands that are not plainly read-only
+	// (agent.GateCommands) — the manual mode's counterpart of ApproveEdit for
+	// changes made through the shell. nil → commands run ungated.
+	ApproveCommand agent.CommandApproveFunc
 
 	// TaskID is the task id stamped on in-tool llm events (web_search,
 	// code_consensus, semantic_recall) so auxiliary spend is attributable.
@@ -239,6 +243,7 @@ func BuildWorker(role Role, d *Deps, o Options) (*agent.Agent, error) {
 			"Loading is a read, and preserves this role's capabilities and the user's task."
 	}
 	agent.GateEdits(reg, o.ApproveEdit)
+	agent.GateCommands(reg, o.ApproveCommand)
 
 	// Memory is consulted HERE, before the first call, instead of asking the model
 	// to spend a step on memory_retrieve (traces: that call matched nothing in
