@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"errors"
+	"github.com/imhassla/open-agent/internal/event"
 	"strings"
 	"sync"
 	"testing"
@@ -10,16 +11,16 @@ import (
 	"github.com/imhassla/open-agent/internal/llm"
 )
 
-// seqDoer is a fake llm.Doer that replays a fixed sequence of reply contents
+// lintReplyDoer is a fake llm.Doer that replays a fixed sequence of reply contents
 // (one per Chat call) and records every request it received. The last reply is
 // repeated if Chat is called more times than there are replies.
-type seqDoer struct {
+type lintReplyDoer struct {
 	mu       sync.Mutex
 	replies  []string
 	requests [][]llm.Message
 }
 
-func (d *seqDoer) Chat(_ context.Context, msgs []llm.Message, _ llm.ChatOptions) (*llm.Response, error) {
+func (d *lintReplyDoer) Chat(_ context.Context, msgs []llm.Message, _ llm.ChatOptions) (*llm.Response, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.requests = append(d.requests, msgs)
@@ -30,22 +31,22 @@ func (d *seqDoer) Chat(_ context.Context, msgs []llm.Message, _ llm.ChatOptions)
 	return &llm.Response{Message: llm.Message{Role: "assistant", Content: d.replies[i]}}, nil
 }
 
-func (d *seqDoer) ChatStream(ctx context.Context, msgs []llm.Message, opt llm.ChatOptions, _ llm.StreamHandler) (*llm.Response, error) {
+func (d *lintReplyDoer) ChatStream(ctx context.Context, msgs []llm.Message, opt llm.ChatOptions, _ llm.StreamHandler) (*llm.Response, error) {
 	return d.Chat(ctx, msgs, opt)
 }
 
-func (d *seqDoer) Embed(context.Context, string, []string) ([][]float32, error) {
-	return nil, errors.New("seqDoer: embeddings not supported")
+func (d *lintReplyDoer) Embed(context.Context, string, []string) ([][]float32, error) {
+	return nil, errors.New("lintReplyDoer: embeddings not supported")
 }
 
-func (d *seqDoer) calls() int {
+func (d *lintReplyDoer) calls() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return len(d.requests)
 }
 
 // lastUserMessage returns the user-role content of the n-th (1-based) request.
-func (d *seqDoer) userMessage(n int) string {
+func (d *lintReplyDoer) userMessage(n int) string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if n < 1 || n > len(d.requests) {
@@ -158,8 +159,8 @@ func TestParsePlanLintTable(t *testing.T) {
 // the plan is returned with a nil error.
 func TestMakePlanWithRouteStripsOnSecondLintFailure(t *testing.T) {
 	bad := planJSON("go test ./... || true")
-	d := &seqDoer{replies: []string{bad, bad}}
-	p, err := makePlanWithRoute(context.Background(), d, testRoute(), "g", nil, "g")
+	d := &lintReplyDoer{replies: []string{bad, bad}}
+	p, err := makePlanWithRoute(context.Background(), d, testRoute(), "g", nil, event.NopEmitter{}, "plan", "", "g")
 	if err != nil {
 		t.Fatalf("second lint failure must not be fatal, got %v", err)
 	}
@@ -184,8 +185,8 @@ func TestMakePlanWithRouteStripsOnSecondLintFailure(t *testing.T) {
 // retry, which returns the good plan.
 func TestMakePlanWithRouteRetrySucceeds(t *testing.T) {
 	good := planJSON("go build ./... && go test ./...")
-	d := &seqDoer{replies: []string{planJSON("go test ./... || true"), good}}
-	p, err := makePlanWithRoute(context.Background(), d, testRoute(), "g", nil, "g")
+	d := &lintReplyDoer{replies: []string{planJSON("go test ./... || true"), good}}
+	p, err := makePlanWithRoute(context.Background(), d, testRoute(), "g", nil, event.NopEmitter{}, "plan", "", "g")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -202,8 +203,8 @@ func TestMakePlanWithRouteRetrySucceeds(t *testing.T) {
 
 // TestMakePlanWithRouteGoodFirstReply: a valid first reply needs no retry.
 func TestMakePlanWithRouteGoodFirstReply(t *testing.T) {
-	d := &seqDoer{replies: []string{planJSON("go build ./... && go test ./...")}}
-	p, err := makePlanWithRoute(context.Background(), d, testRoute(), "g", nil, "g")
+	d := &lintReplyDoer{replies: []string{planJSON("go build ./... && go test ./...")}}
+	p, err := makePlanWithRoute(context.Background(), d, testRoute(), "g", nil, event.NopEmitter{}, "plan", "", "g")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -218,8 +219,8 @@ func TestMakePlanWithRouteGoodFirstReply(t *testing.T) {
 // TestMakePlanWithRouteNonLintSecondErrorStaysError: a second-attempt failure
 // that is NOT a lint error must still be reported as an error.
 func TestMakePlanWithRouteNonLintSecondErrorStaysError(t *testing.T) {
-	d := &seqDoer{replies: []string{"not json at all", "still not json"}}
-	if _, err := makePlanWithRoute(context.Background(), d, testRoute(), "g", nil, "g"); err == nil {
+	d := &lintReplyDoer{replies: []string{"not json at all", "still not json"}}
+	if _, err := makePlanWithRoute(context.Background(), d, testRoute(), "g", nil, event.NopEmitter{}, "plan", "", "g"); err == nil {
 		t.Fatal("a non-lint second failure must stay an error")
 	}
 	if n := d.calls(); n != 2 {
