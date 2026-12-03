@@ -702,7 +702,7 @@ func TestReasoningDetailsSurviveHistory(t *testing.T) {
 		}
 		return &llm.Response{Message: llm.Message{Role: "assistant", Content: "done"}}, nil
 	}}
-	a := &Agent{Client: d, Registry: NewRegistry(), MaxSteps: 4, Model: "minimax/minimax-m2.1"}
+	a := &Agent{Client: d, Registry: NewRegistry(), MaxSteps: 4, Model: "minimax/minimax-m2.7"}
 	if _, err := a.Run(context.Background(), "do the thing"); err != nil {
 		t.Fatal(err)
 	}

@@ -23,10 +23,10 @@ func TestBodyReasoningReplayPolicy(t *testing.T) {
 		kill    bool
 		wantOut bool
 	}{
-		{"minimax replays", "minimax/minimax-m2.1", false, true},
+		{"minimax replays", "minimax/minimax-m2.7", false, true},
 		{"qwen strips", "qwen/qwen3-coder-next", false, false},
 		{"deepseek strips", "deepseek/deepseek-v3.2", false, false},
-		{"kill-switch strips even minimax", "minimax/minimax-m2.1", true, false},
+		{"kill-switch strips even minimax", "minimax/minimax-m2.7", true, false},
 	}
 	msgs := []Message{
 		{Role: "system", Content: "sys"},
@@ -91,7 +91,7 @@ func TestMessageReasoningRoundTrip(t *testing.T) {
 // Non-streaming Chat must capture reasoning/reasoning_details off the response
 // message (verbatim raw bytes), and the kill-switch must stop capture entirely.
 func TestChatCapturesReasoning(t *testing.T) {
-	respBody := fmt.Sprintf(`{"model":"minimax/minimax-m2.1","choices":[{"message":{"role":"assistant",`+
+	respBody := fmt.Sprintf(`{"model":"minimax/minimax-m2.7","choices":[{"message":{"role":"assistant",`+
 		`"content":"hi","reasoning":"let me think","reasoning_details":%s},"finish_reason":"stop"}],`+
 		`"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`, rdRaw)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -100,7 +100,7 @@ func TestChatCapturesReasoning(t *testing.T) {
 	defer srv.Close()
 	c := New("k", WithBaseURL(srv.URL))
 
-	resp, err := c.Chat(context.Background(), []Message{{Role: "user", Content: "hi"}}, ChatOptions{Model: "minimax/minimax-m2.1"})
+	resp, err := c.Chat(context.Background(), []Message{{Role: "user", Content: "hi"}}, ChatOptions{Model: "minimax/minimax-m2.7"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +112,7 @@ func TestChatCapturesReasoning(t *testing.T) {
 	}
 
 	t.Setenv("OPEN_AGENT_NO_REASONING_REPLAY", "1")
-	resp, err = c.Chat(context.Background(), []Message{{Role: "user", Content: "hi"}}, ChatOptions{Model: "minimax/minimax-m2.1"})
+	resp, err = c.Chat(context.Background(), []Message{{Role: "user", Content: "hi"}}, ChatOptions{Model: "minimax/minimax-m2.7"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,7 +127,7 @@ func TestChatCapturesReasoning(t *testing.T) {
 // distinct index starts a new block — order preserved.
 func TestChatStreamAccumulatesReasoning(t *testing.T) {
 	chunks := []string{
-		`{"model":"minimax/minimax-m2.1","choices":[{"delta":{"reasoning":"let me ","reasoning_details":[{"type":"reasoning.text","text":"let me ","id":"rt-1","format":"minimax-m2","index":0}]}}]}`,
+		`{"model":"minimax/minimax-m2.7","choices":[{"delta":{"reasoning":"let me ","reasoning_details":[{"type":"reasoning.text","text":"let me ","id":"rt-1","format":"minimax-m2","index":0}]}}]}`,
 		`{"choices":[{"delta":{"reasoning":"think","reasoning_details":[{"type":"reasoning.text","text":"think","index":0,"signature":"sig-abc"}]}}]}`,
 		`{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.encrypted","data":"opaque","id":"re-2","format":"minimax-m2","index":1}]}}]}`,
 		`{"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}`,
@@ -143,7 +143,7 @@ func TestChatStreamAccumulatesReasoning(t *testing.T) {
 	c := New("k", WithBaseURL(srv.URL))
 
 	resp, err := c.ChatStream(context.Background(), []Message{{Role: "user", Content: "hi"}},
-		ChatOptions{Model: "minimax/minimax-m2.1"}, nil)
+		ChatOptions{Model: "minimax/minimax-m2.7"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +184,7 @@ func TestChatStreamReasoningKillSwitch(t *testing.T) {
 	t.Setenv("OPEN_AGENT_NO_REASONING_REPLAY", "1")
 	c := New("k", WithBaseURL(srv.URL))
 	resp, err := c.ChatStream(context.Background(), []Message{{Role: "user", Content: "hi"}},
-		ChatOptions{Model: "minimax/minimax-m2.1"}, nil)
+		ChatOptions{Model: "minimax/minimax-m2.7"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
