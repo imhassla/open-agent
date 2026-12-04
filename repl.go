@@ -930,7 +930,7 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 // the user typing "continue" did — a fresh step budget over the carried
 // transcript — so a long task runs to the end instead of stopping every 100
 // steps to wait for a keypress.
-const defaultAutoContinue = 2
+const defaultAutoContinue = 4
 
 // autoContinueLine is the user line recorded for a round the session started
 // itself.

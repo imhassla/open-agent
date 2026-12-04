@@ -121,7 +121,7 @@ output — so continuing does not re-read the tree (and the unchanged prefix is 
 from the prompt cache):
 
 - in a session, a `code` turn that hits the step cap while making progress (it applied
-  edits, or most of its tool calls succeeded) continues on its own, up to 2 more rounds
+  edits, or most of its tool calls succeeded) continues on its own, up to 4 more rounds (500 steps per message)
   (`--auto-continue N`, `0` = always stop; `--max-cost` bounds the whole message). Otherwise,
   or after that, just type a follow-up (`continue`); it resumes on the same role;
 - a one-shot run prints `continue it with: open-agent code --resume <run_id>` (and
