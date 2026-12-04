@@ -18,7 +18,13 @@ const compactKeepRecent = 6
 // session's summary-fold so both worded identically.
 const SummarizeSystemPrompt = "Summarize the following agent transcript into a compact, " +
 	"information-dense note that preserves all decisions, facts discovered, file paths, commands " +
-	"run and their outcomes, and any open threads. Be concise but lossless on load-bearing detail."
+	"run and their outcomes, and any open threads. Start with the user's goal and what remains to do; " +
+	"list the files already read (with line ranges) so they are not read again. " +
+	"Be concise but lossless on load-bearing detail."
+
+// summaryPrefix opens the message a compaction leaves in place of the turns
+// it summarized.
+const summaryPrefix = "[Summary of earlier context]\n"
 
 // compactModel is the cheap model used to summarize (family-specific when set).
 func (a *Agent) compactModel() string {
@@ -65,8 +71,15 @@ func (a *Agent) compact(ctx context.Context, bud *budget.Budget) error {
 	// interleaved-thinking replay, see internal/llm/reasoning.go) are dropped
 	// for the summarized turns. That is acceptable: replay matters most for the
 	// live tool-calling tail, which is kept verbatim.
+	// The user's request for this Send stays verbatim: summarized, the goal
+	// blurs a little more with every compaction of a long run.
+	var task *llm.Message
 	var sb strings.Builder
-	for _, m := range middle {
+	for i, m := range middle {
+		if task == nil && m.Role == "user" && a.sendInput != "" && m.Content == a.sendInput {
+			task = &middle[i]
+			continue
+		}
 		content := m.Content
 		if len(m.ToolCalls) > 0 {
 			names := make([]string, 0, len(m.ToolCalls))
@@ -78,7 +91,11 @@ func (a *Agent) compact(ctx context.Context, bud *budget.Budget) error {
 		if strings.TrimSpace(content) == "" {
 			continue
 		}
-		fmt.Fprintf(&sb, "%s: %s\n", m.Role, truncate(content, 2000))
+		limit := 2000
+		if strings.HasPrefix(content, summaryPrefix) {
+			limit = 12000 // an earlier compaction's summary: cut to 2000 it loses most of the run
+		}
+		fmt.Fprintf(&sb, "%s: %s\n", m.Role, truncate(content, limit))
 	}
 
 	resp, err := a.Client.Chat(ctx, []llm.Message{
@@ -110,9 +127,16 @@ func (a *Agent) compact(ctx context.Context, bud *budget.Budget) error {
 		return fmt.Errorf("compaction produced an empty summary")
 	}
 
-	compacted := make([]llm.Message, 0, head+1+compactKeepRecent)
+	if plan := remainingPlan(a.todos); plan != "" {
+		summary += "\n\n" + plan
+	}
+
+	compacted := make([]llm.Message, 0, head+2+compactKeepRecent)
 	compacted = append(compacted, a.msgs[:head]...) // system (+ preamble, verbatim)
-	compacted = append(compacted, llm.Message{Role: "user", Content: "[Summary of earlier context]\n" + summary})
+	if task != nil {
+		compacted = append(compacted, *task)
+	}
+	compacted = append(compacted, llm.Message{Role: "user", Content: summaryPrefix + summary})
 	tail := append([]llm.Message(nil), a.msgs[keepFrom:]...)
 	// Compaction fires because context is under pressure; replayed reasoning
 	// (MiniMax interleaved thinking) can run thousands of tokens per assistant
@@ -134,5 +158,10 @@ func (a *Agent) compact(ctx context.Context, bud *budget.Budget) error {
 	}
 	compacted = append(compacted, tail...)
 	a.msgs = WithSkillReminder(compacted, a.skillReminder())
+	// Results the repeat guard remembers are gone from the context now:
+	// reading them again is not a loop.
+	a.repeatMu.Lock()
+	a.repeats = nil
+	a.repeatMu.Unlock()
 	return nil
 }

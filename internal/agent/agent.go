@@ -46,6 +46,10 @@ type Agent struct {
 	// bounded nudge to apply (or to confirm no change is needed). Off for every other
 	// role, so prose-answering ask/synthesizer tasks are untouched.
 	RequireApply bool
+	// NudgeNarration re-prompts a reply that only announces its next step
+	// ("Let me read the file.") without a tool call, instead of taking it as
+	// the answer (maxNarrationNudges; then a "no_action" partial). Code role.
+	NudgeNarration bool
 
 	// GuardRecovery gives a tripped loop guard ONE recovery round per Send: the
 	// model is told which loop it is in and the guard state is reset, and only a
@@ -98,6 +102,8 @@ type Agent struct {
 	lastPromptCost      float64    // its prompt-side cost
 	lengthRetries       int        // max_tokens-truncation retries this Send (bounded by maxLengthRetries)
 	loopRetries         int        // replies dropped for a repetition loop this Send (bounded by maxLoopRetries)
+	loopWarm            bool       // the step being retried after a loop samples at loopRetryTemp
+	narrationNudges     int        // "you said it but did not do it" re-prompts this Send (bounded by maxNarrationNudges)
 	editsApplied        int        // successful mutating tool calls this Send (envelope observability)
 
 	skillMu        sync.Mutex
@@ -310,6 +316,8 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 	a.guardRecoveries = 0
 	a.lengthRetries = 0
 	a.loopRetries = 0
+	a.loopWarm = false
+	a.narrationNudges = 0
 	a.editsApplied = 0
 	a.StepsTaken = 0
 	// Loop-guard state is per-Send too: a guard that fired on an earlier turn
@@ -327,7 +335,7 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 
 	opts := llm.ChatOptions{Model: a.Model, Temperature: a.Temperature, TopP: a.TopP, TopK: a.TopK,
 		Tools: a.Registry.Defs(), MaxTokens: llm.EffortMaxTokens(8192, a.ReasoningEffort), JSONObject: a.JSONObject,
-		ReasoningEffort: a.ReasoningEffort}
+		ReasoningEffort: a.ReasoningEffort, DetectLoops: true}
 
 	bud := a.Budget
 	if bud == nil {
@@ -378,6 +386,9 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 			}
 		}
 
+		if a.loopWarm && callOpts.Temperature < loopRetryTemp {
+			callOpts.Temperature = loopRetryTemp
+		}
 		resp, err := a.chat(ctx, callOpts)
 		if err != nil {
 			var ae *llm.APIError
@@ -424,9 +435,10 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 		// A reply stuck in a loop: a streamed one was abandoned before the
 		// provider's usage chunk, so its cost is estimated like a cut-off one.
 		looped := resp.FinishReason == llm.FinishRepetition
+		a.loopWarm = looped
 		if looped && resp.Usage == (llm.Usage{}) {
 			a.chargeCutOff(resp, bud, step)
-			if r := a.onLoop(&opts, step); r != nil {
+			if r := a.onLoop(step); r != nil {
 				return r, nil
 			}
 			continue
@@ -450,7 +462,7 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 			CachedTokens: resp.Usage.CachedTokens(), Cost: stepCost})
 
 		if looped {
-			if r := a.onLoop(&opts, step); r != nil {
+			if r := a.onLoop(step); r != nil {
 				return r, nil
 			}
 			continue
@@ -488,6 +500,18 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 		if len(msg.ToolCalls) == 0 {
 			if a.needApplyNudge() {
 				a.nudgeApply()
+				continue
+			}
+			// "Let me read the file." with no tool call does nothing; taken
+			// as the answer it ends the turn, and folded into the session it
+			// is an example the model copies on every later "continue".
+			if a.NudgeNarration && resp.FinishReason != "length" && announcesAction(msg.Content) {
+				if a.narrationNudges >= maxNarrationNudges {
+					return a.partial("no_action", step), nil
+				}
+				a.narrationNudges++
+				a.emit(event.Event{Kind: "task", TaskID: a.Label, Model: a.Model, Text: "narration-nudge"})
+				a.msgs = append(a.msgs, llm.Message{Role: "user", Content: narrationNote})
 				continue
 			}
 			// An empty answer (e.g. a reasoning model that spent the whole message
@@ -639,18 +663,17 @@ func (a *Agent) chargeCutOff(resp *llm.Response, bud *budget.Budget, step int) {
 }
 
 // onLoop drops a reply that fell into a repetition loop and re-issues the
-// step with a note and warmer sampling; past maxLoopRetries it ends the Send
-// with a partial instead.
-func (a *Agent) onLoop(opts *llm.ChatOptions, step int) *Result {
+// step with a note, sampled warmer (loopWarm); past maxLoopRetries it ends
+// the Send with a partial instead.
+func (a *Agent) onLoop(step int) *Result {
 	a.emit(event.Event{Kind: "task", TaskID: a.Label, Model: a.Model, Text: "repetition-loop"})
 	if a.loopRetries >= maxLoopRetries {
 		return a.partial("repetition", step)
 	}
 	a.loopRetries++
-	if opts.Temperature < loopRetryTemp {
-		opts.Temperature = loopRetryTemp
+	if n := len(a.msgs); n == 0 || a.msgs[n-1].Content != loopNote {
+		a.msgs = append(a.msgs, llm.Message{Role: "user", Content: loopNote})
 	}
-	a.msgs = append(a.msgs, llm.Message{Role: "user", Content: loopNote})
 	return nil
 }
 
@@ -1069,6 +1092,7 @@ type repeatRec struct {
 	step       int
 	originStep int
 	repeats    int
+	turn       int // assistant turn (ordinal in msgs) that made the call
 }
 
 // noteRepeat handles byte-identical repeats of an earlier call: traces show
@@ -1104,11 +1128,18 @@ func (a *Agent) noteRepeat(name, rawArgs, res string) (string, bool) {
 		a.repeats = map[string]repeatRec{}
 	}
 	prev, seen := a.repeats[key]
+	turn := assistantTurns(a.msgs)
+	// The earlier result is no longer in the request (elided to a stub that
+	// says "re-run the tool"): re-running it is what the model was told to
+	// do, not a loop.
+	if seen && len(res) > elideMinBytes && prev.turn <= elideCutTurns(a.msgs) {
+		seen = false
+	}
 	if !seen || prev.sum != sum {
-		a.repeats[key] = repeatRec{sum: sum, step: a.StepsTaken, originStep: a.StepsTaken}
+		a.repeats[key] = repeatRec{sum: sum, step: a.StepsTaken, originStep: a.StepsTaken, turn: turn}
 		return res, false
 	}
-	rec := repeatRec{sum: sum, step: a.StepsTaken, originStep: prev.originStep, repeats: prev.repeats + 1}
+	rec := repeatRec{sum: sum, step: a.StepsTaken, originStep: prev.originStep, repeats: prev.repeats + 1, turn: turn}
 	a.repeats[key] = rec
 	if rec.repeats == 1 {
 		return res + "\n[note: this exact call already returned this identical result — do not repeat it; act on the result you already have]", true

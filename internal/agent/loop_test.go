@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -82,5 +83,148 @@ func TestLoopingEveryTimeStops(t *testing.T) {
 	}
 	if len(d.got) != maxLoopRetries+1 {
 		t.Fatalf("%d calls, want %d", len(d.got), maxLoopRetries+1)
+	}
+}
+
+func TestAnnouncesAction(t *testing.T) {
+	for _, s := range []string{
+		"Let me do it. I'll read the file (whole) and run bash to list msg types in kk2.pcap.",
+		"Let me go. Let me read the file. I'll read 1-380. And bash inspect.",
+		"The parser looks fine.\n\nNow I'll run the tests:",
+		"Okay, let me check the capture again.",
+		"Сейчас прочитаю файл и запущу tshark.",
+		"Next, I will open decode.go",
+	} {
+		if !announcesAction(s) {
+			t.Errorf("not an announcement: %q", s)
+		}
+	}
+	for _, s := range []string{
+		"Done: decode() now handles big-endian headers; all 14 tests pass.",
+		"Fixed the offset bug in parser.go and verified with go test.",
+		"Let me know if you want the CSV export too.",
+		"I'll leave the config as is since the defaults match.\n" + strings.Repeat("More detail on the result. ", 30),
+		"",
+	} {
+		if announcesAction(s) {
+			t.Errorf("flagged as an announcement: %q", s)
+		}
+	}
+}
+
+// A reply that only announces its next step is re-prompted, not taken as
+// the answer; one that keeps announcing ends as a no_action stop.
+func TestNarrationIsNudged(t *testing.T) {
+	d := &optsDoer{fn: func(call int) *llm.Response {
+		if call == 0 {
+			return &llm.Response{Message: llm.Message{Role: "assistant", Content: "Let me read the file."}}
+		}
+		return &llm.Response{Message: llm.Message{Role: "assistant", Content: "Read it: 3 message types."}}
+	}}
+	a := &Agent{Client: d, Registry: NewRegistry(), MaxSteps: 5, NudgeNarration: true}
+	res, err := a.Run(context.Background(), "list msg types")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Answer != "Read it: 3 message types." || res.Stopped {
+		t.Fatalf("result = %+v", res)
+	}
+	if last := d.got[1][len(d.got[1])-1]; last.Content != narrationNote {
+		t.Fatalf("step 2 ended with %q, want the narration note", last.Content)
+	}
+
+	d = &optsDoer{fn: func(int) *llm.Response {
+		return &llm.Response{Message: llm.Message{Role: "assistant", Content: "Let me read the file."}}
+	}}
+	a = &Agent{Client: d, Registry: NewRegistry(), MaxSteps: 10, NudgeNarration: true}
+	if res, _ = a.Run(context.Background(), "list msg types"); !res.Stopped || res.StopReason != "no_action" {
+		t.Fatalf("result = %+v, want a no_action stop", res)
+	}
+	if len(d.got) != maxNarrationNudges+1 {
+		t.Fatalf("%d calls, want %d", len(d.got), maxNarrationNudges+1)
+	}
+
+	// Off (ask role, DAG finalizers): the announcement is the answer.
+	d = &optsDoer{fn: func(int) *llm.Response {
+		return &llm.Response{Message: llm.Message{Role: "assistant", Content: "Let me read the file."}}
+	}}
+	a = &Agent{Client: d, Registry: NewRegistry(), MaxSteps: 5}
+	if res, _ = a.Run(context.Background(), "x"); res.Stopped || len(d.got) != 1 {
+		t.Fatalf("with NudgeNarration off: %+v after %d calls", res, len(d.got))
+	}
+}
+
+// Re-running a call whose earlier result was elided from the request is what
+// the stub asks for — not a repeat to warn about or suppress.
+func TestRepeatOfElidedResultIsNotALoop(t *testing.T) {
+	big := strings.Repeat("x", elideMinBytes+100)
+	call := func(id, args string) llm.Message {
+		return llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: id, Function: llm.FunctionCall{Name: "read_file", Arguments: args}}}}
+	}
+	setup := func() *Agent {
+		a := &Agent{}
+		a.msgs = []llm.Message{{Role: "system"}, {Role: "user", Content: "go"}, call("c0", `{"path":"a"}`)}
+		if _, repeated := a.noteRepeat("read_file", `{"path":"a"}`, big); repeated {
+			t.Fatal("first call flagged")
+		}
+		a.msgs = append(a.msgs, llm.Message{Role: "tool", ToolCallID: "c0", Name: "read_file", Content: big})
+		for i := 1; i <= 9; i++ {
+			id := fmt.Sprintf("c%d", i)
+			a.msgs = append(a.msgs, call(id, fmt.Sprintf(`{"path":"f%d"}`, i)),
+				llm.Message{Role: "tool", ToolCallID: id, Name: "read_file", Content: big})
+		}
+		a.msgs = append(a.msgs, call("c10", `{"path":"a"}`))
+		return a
+	}
+
+	old := elideMinContext
+	defer func() { elideMinContext = old }()
+
+	elideMinContext = 1 << 30 // nothing elided: the repeat is a repeat
+	if _, repeated := setup().noteRepeat("read_file", `{"path":"a"}`, big); !repeated {
+		t.Fatal("a repeat of a result still in the request was not noted")
+	}
+
+	elideMinContext = 1000 // c0's result is a stub now
+	a := setup()
+	if res, repeated := a.noteRepeat("read_file", `{"path":"a"}`, big); repeated || res != big {
+		t.Fatal("re-reading an elided result was treated as a loop")
+	}
+	if stub := elideOldToolResults(a.msgs)[3].Content; !strings.Contains(stub, `(it was called with {"path":"a"})`) {
+		t.Fatalf("stub = %q, want it to name the call", stub)
+	}
+}
+
+// Compaction keeps the Send's request verbatim and the open plan, passes an
+// earlier summary on whole, and forgets the repeat guard's memory.
+func TestCompactKeepsTheGoal(t *testing.T) {
+	var sent string
+	a := &Agent{Client: &optsDoer{fn: func(int) *llm.Response {
+		return &llm.Response{Message: llm.Message{Role: "assistant", Content: "SUMMARY"}}
+	}}}
+	a.sendInput = "analyse kk2.pcap and list every message type"
+	old := summaryPrefix + strings.Repeat("found type 0x17 in frame 40. ", 200)
+	a.msgs = []llm.Message{{Role: "system", Content: "SYS"}, {Role: "user", Content: old}, {Role: "user", Content: a.sendInput}}
+	for i := range 10 {
+		a.msgs = append(a.msgs, llm.Message{Role: "assistant", Content: fmt.Sprintf("a%d", i)}, llm.Message{Role: "user", Content: fmt.Sprintf("u%d", i)})
+	}
+	a.todos = []todoItem{{Content: "decode type 0x17", Status: "in_progress"}}
+	a.repeats = map[string]repeatRec{"k": {}}
+	if err := a.compact(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	d := a.Client.(*optsDoer)
+	sent = d.got[0][1].Content
+	if !strings.Contains(sent, strings.Repeat("found type 0x17 in frame 40. ", 200)) {
+		t.Fatal("the earlier summary was cut before summarizing")
+	}
+	if a.msgs[1].Content != a.sendInput {
+		t.Fatalf("msgs[1] = %q, want the request verbatim", a.msgs[1].Content)
+	}
+	if s := a.msgs[2].Content; !strings.HasPrefix(s, summaryPrefix) || !strings.Contains(s, "decode type 0x17") {
+		t.Fatalf("msgs[2] = %q, want the summary with the open plan", s)
+	}
+	if a.repeats != nil {
+		t.Fatal("repeat memory survived compaction")
 	}
 }

@@ -19,11 +19,15 @@ const seenLoop = "Let me do it. I'll read the file (whole) and run bash to list 
 
 func TestLoopDetectorCatchesLoops(t *testing.T) {
 	for name, text := range map[string]string{
-		"alternating lines":  "I looked at the capture first.\n\n" + strings.Repeat(seenLoop, 7),
+		"alternating lines":  "I looked at the capture first.\n\n" + strings.Repeat(seenLoop, 9),
 		"one sentence":       strings.Repeat("Wait, I need to check the config again. ", 12),
-		"short sentence":     strings.Repeat("Let me go. ", 40),
-		"repeated paragraph": strings.Repeat("First I read the parser. Then I fix the offset bug. Then I run the tests. Finally I report.\n", 6),
-		"cyrillic":           strings.Repeat("Сейчас прочитаю файл и запущу тесты.\n", 10),
+		"short sentence":     strings.Repeat("Let me go. ", 50),
+		"repeated paragraph": strings.Repeat("First I read the parser. Then I fix the offset bug. Then I run the tests. Finally I report.\n", 8),
+		"cyrillic":           strings.Repeat("Сейчас прочитаю файл и запущу тесты.\n", 12),
+		"cjk full stops":     strings.Repeat("我现在读取文件并运行测试脚本检查输出。", 30),
+		"long block":         strings.Repeat(longBlock(20), 9),
+		"loop in open fence": "```bash\n" + strings.Repeat("cat /etc/passwd | grep root\n", 80),
+		"after inline fence": "Run ```ls``` here.\n" + strings.Repeat(seenLoop, 9),
 	} {
 		if !Looping(text) {
 			t.Errorf("%s: not detected", name)
@@ -42,7 +46,12 @@ func TestLoopDetectorLeavesNormalTextAlone(t *testing.T) {
 		"quoted log":    "The scan output:\n" + log + "So the port is closed.",
 		"table":         "| a | b |\n|---|---|\n" + strings.Repeat("| 0 | 0 |\n", 30),
 		"matrix":        strings.Repeat("0, 0, 0, 0, 0, 0, 0, 0,\n", 40),
-		"five repeats":  strings.Repeat("I will now read the parser and the tests again.\n", 5),
+		"seven repeats": strings.Repeat("I will now read the parser and the tests again.\n", 7),
+		"unfenced log":  "Build output:\n" + strings.Repeat("WARN deprecated: ioutil.ReadAll is deprecated\n", 6) + "Harmless.",
+		"tilde fence":   "~~~\n" + strings.Repeat("WARN deprecated: ioutil.ReadAll is deprecated\n", 25) + "~~~\n",
+		"loop then explanation": strings.Repeat(seenLoop, 9) + "\nThat was the model looping; the fix is below. " +
+			"It cuts the stream. It drops the reply. It retries the step with a note and warmer sampling. " +
+			"After two loops the turn stops. Each part has a test. The suite passes. The fix is ready.\n",
 		"prose": "I read the parser. The offset bug is in decode(). I fixed it and ran the tests. " +
 			"All 14 pass. I also checked the CLI. It prints the same output as before. Done.",
 	} {
@@ -78,7 +87,7 @@ func TestStreamAbandonsALoop(t *testing.T) {
 
 	var shown strings.Builder
 	c := New("k", WithBaseURL(srv.URL))
-	resp, err := c.ChatStream(context.Background(), nil, ChatOptions{Model: "m"}, func(s string) { shown.WriteString(s) })
+	resp, err := c.ChatStream(context.Background(), nil, ChatOptions{Model: "m", DetectLoops: true}, func(s string) { shown.WriteString(s) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,12 +111,15 @@ func TestStreamAbandonsAThinkingLoop(t *testing.T) {
 		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 	}))
 	defer srv.Close()
-	resp, err := New("k", WithBaseURL(srv.URL)).ChatStream(context.Background(), nil, ChatOptions{Model: "m"}, nil)
+	resp, err := New("k", WithBaseURL(srv.URL)).ChatStream(context.Background(), nil, ChatOptions{Model: "m", DetectLoops: true}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if resp.FinishReason != FinishRepetition {
 		t.Fatalf("finish = %q, want %q", resp.FinishReason, FinishRepetition)
+	}
+	if len(resp.Message.Reasoning) < 300 {
+		t.Fatalf("reasoning kept = %d bytes: the abandoned thinking cannot be billed", len(resp.Message.Reasoning))
 	}
 }
 
@@ -118,16 +130,37 @@ func TestChatMarksALoop(t *testing.T) {
 		fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","content":%s},"finish_reason":"length"}],"usage":{"prompt_tokens":10,"completion_tokens":8000,"total_tokens":8010}}`, b)
 	}))
 	defer srv.Close()
-	resp, err := New("k", WithBaseURL(srv.URL)).Chat(context.Background(), nil, ChatOptions{Model: "m"})
+	resp, err := New("k", WithBaseURL(srv.URL)).Chat(context.Background(), nil, ChatOptions{Model: "m", DetectLoops: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resp.FinishReason != FinishRepetition || resp.Message.Content != "" || resp.Usage.CompletionTokens != 8000 {
-		t.Fatalf("resp = %+v, want an empty FinishRepetition reply that keeps its usage", resp)
+	if resp.FinishReason != FinishRepetition || resp.Usage.CompletionTokens != 8000 {
+		t.Fatalf("resp = %+v, want a FinishRepetition reply that keeps its usage", resp)
 	}
 }
 
 func jsonString(s string) (string, error) {
 	b, err := json.Marshal(s)
 	return string(b), err
+}
+
+func longBlock(n int) string {
+	var b strings.Builder
+	for i := range n {
+		fmt.Fprintf(&b, "line %c of the block describes the next step\n", 'a'+i)
+	}
+	return b.String()
+}
+
+// Calls that do not ask for loop detection get the reply as it is.
+func TestLoopDetectionIsOptIn(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		b, _ := jsonString(strings.Repeat(seenLoop, 20))
+		fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","content":%s},"finish_reason":"stop"}]}`, b)
+	}))
+	defer srv.Close()
+	resp, err := New("k", WithBaseURL(srv.URL)).Chat(context.Background(), nil, ChatOptions{Model: "m"})
+	if err != nil || resp.FinishReason == FinishRepetition {
+		t.Fatalf("resp = %+v, %v: a call without DetectLoops was checked", resp, err)
+	}
 }

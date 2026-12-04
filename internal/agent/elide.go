@@ -3,6 +3,7 @@ package agent
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/imhassla/open-agent/internal/llm"
 )
@@ -53,6 +54,30 @@ func elideDisabled() bool {
 	return os.Getenv("OPEN_AGENT_NO_ELIDE") == "1"
 }
 
+// elideCutTurns is how many of the oldest assistant turns have their large
+// tool results elided in the next request (0 = none: the context is under
+// elideMinContext, too few turns, or elision is off).
+func elideCutTurns(msgs []llm.Message) int {
+	if elideDisabled() || contextBytes(msgs) < elideMinContext {
+		return 0
+	}
+	assistants := assistantTurns(msgs)
+	if assistants <= elideKeepTurns+elideChunk-1 {
+		return 0
+	}
+	return max(((assistants-elideKeepTurns)/elideChunk)*elideChunk, 0)
+}
+
+func assistantTurns(msgs []llm.Message) int {
+	n := 0
+	for _, m := range msgs {
+		if m.Role == "assistant" {
+			n++
+		}
+	}
+	return n
+}
+
 // elideOldToolResults returns a request-ready copy of msgs in which old, large
 // tool results are replaced by short stubs. It never mutates msgs or its
 // elements and never touches system, user or assistant messages.
@@ -67,24 +92,7 @@ func elideOldToolResults(msgs []llm.Message) []llm.Message {
 		return msgs
 	}
 
-	if contextBytes(msgs) < elideMinContext {
-		return msgs
-	}
-
-	assistants := 0
-	for _, m := range msgs {
-		if m.Role == "assistant" {
-			assistants++
-		}
-	}
-
-	if assistants <= elideKeepTurns+elideChunk-1 {
-		return msgs
-	}
-
-	// cutTurns is the number of oldest assistant turns whose following tool
-	// results are eligible for elision.
-	cutTurns := ((assistants - elideKeepTurns) / elideChunk) * elideChunk
+	cutTurns := elideCutTurns(msgs)
 	if cutTurns <= 0 {
 		return msgs
 	}
@@ -103,6 +111,15 @@ func elideOldToolResults(msgs []llm.Message) []llm.Message {
 	}
 	if cut < 0 {
 		return msgs
+	}
+
+	// The stub names the call it replaces, so the model can re-run exactly
+	// that call (the same read_file range) rather than guess.
+	args := map[string]string{}
+	for i := 0; i < cut; i++ {
+		for _, tc := range msgs[i].ToolCalls {
+			args[tc.ID] = tc.Function.Arguments
+		}
 	}
 
 	var out []llm.Message
@@ -125,7 +142,11 @@ func elideOldToolResults(msgs []llm.Message) []llm.Message {
 		if name == "" {
 			name = "tool"
 		}
-		out[i].Content = fmt.Sprintf("[earlier %s output elided, %d bytes — re-run the tool if you need it]", name, len(m.Content))
+		call := ""
+		if a := strings.TrimSpace(args[m.ToolCallID]); a != "" && a != "{}" {
+			call = " (it was called with " + truncate(a, 200) + ")"
+		}
+		out[i].Content = fmt.Sprintf("[earlier %s output elided, %d bytes — re-run the tool if you need it%s]", name, len(m.Content), call)
 	}
 
 	if out == nil {

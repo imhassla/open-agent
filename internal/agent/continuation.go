@@ -29,6 +29,12 @@ func ContinuationNoteFor(reason string) string {
 	case strings.HasPrefix(reason, "stuck"):
 		return "(Your previous turn was stopped by the loop guard — " + reason + ". Its tool calls and results are above. " +
 			"Do NOT repeat that action: re-read the files involved to see their CURRENT content, then take a different approach.)\n\n"
+	case reason == "no_action":
+		return "(Your previous turn ended with you announcing a step without taking it. Its tool calls and results are above. " +
+			"Take that step now with a tool call — do not describe it first.)\n\n"
+	case reason == "repetition":
+		return "(Your previous turn was stopped because your replies kept repeating the same sentences instead of acting. " +
+			"Its tool calls and results are above. Do not describe what you are about to do — make the next tool call directly.)\n\n"
 	case strings.HasPrefix(reason, "error"):
 		return "(Your previous turn failed (" + reason + "). Its tool calls and results are above; files you edited may have " +
 			"changed since you read them, so re-read a file before editing it again.)\n\n"

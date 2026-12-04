@@ -460,6 +460,12 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 			runErr = fmt.Errorf("interrupted before it finished: %w", context.Canceled)
 		case "timeout":
 			runErr = fmt.Errorf("timed out before it finished: %w", context.DeadlineExceeded)
+		case "no_action":
+			runErr = fmt.Errorf("the model kept announcing its next step without taking it (%d steps)", stepsOf(res))
+		case "repetition":
+			// The model kept falling into a repetition loop: a model failure,
+			// which the router's ratings should see.
+			runErr = fmt.Errorf("the model's replies kept falling into a repetition loop (%d steps)", stepsOf(res))
 		}
 	}
 	// Only attempted model steps train the router. Invalid skill requests fail

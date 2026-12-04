@@ -284,6 +284,7 @@ func BuildWorker(role Role, d *Deps, o Options) (*agent.Agent, error) {
 		// leave it false so read-only/conversational turns are never nudged. Gated on
 		// RoleCode too, so a non-code role (which lacks write tools) is never trapped.
 		RequireApply:    o.RequireApply && role == RoleCode,
+		NudgeNarration:  role == RoleCode,
 		GuardRecovery:   o.GuardRecovery,
 		Steer:           o.Steer,
 		Model:           model,

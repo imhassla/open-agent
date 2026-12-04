@@ -254,6 +254,12 @@ type ChatOptions struct {
 	// count against MaxTokens — callers raising effort must raise that too
 	// (EffortMaxTokens).
 	ReasoningEffort string
+	// DetectLoops watches the reply for a repetition loop: a streamed one is
+	// cut off as soon as the loop is plain, a non-streamed one is checked when
+	// it arrives; either comes back with FinishRepetition. For the agent loop,
+	// which drops such a reply and retries — callers that cannot handle an
+	// empty reply leave it off.
+	DetectLoops bool
 }
 
 // ReasoningEfforts are the accepted --effort / --plan-effort values.
@@ -374,7 +380,7 @@ func (c *Client) Chat(ctx context.Context, msgs []Message, opt ChatOptions) (*Re
 		if err != nil {
 			return nil, err
 		}
-		resp, retryable, err := c.doChat(ctx, body, opt.Model)
+		resp, retryable, err := c.doChat(ctx, body, opt.Model, opt.DetectLoops)
 		if err == nil {
 			return resp, nil
 		}
@@ -387,7 +393,7 @@ func (c *Client) Chat(ctx context.Context, msgs []Message, opt ChatOptions) (*Re
 }
 
 // doChat runs one attempt. Returns (resp,_,nil) on success, (nil,retryable,err) on failure.
-func (c *Client) doChat(ctx context.Context, body []byte, model string) (*Response, bool, error) {
+func (c *Client) doChat(ctx context.Context, body []byte, model string, detectLoops bool) (*Response, bool, error) {
 	if err := c.acquire(ctx); err != nil {
 		return nil, false, err
 	}
@@ -458,9 +464,10 @@ func (c *Client) doChat(ctx context.Context, body []byte, model string) (*Respon
 		cr.Choices[0].Message.Reasoning = ""
 		cr.Choices[0].Message.ReasoningDetails = nil
 	}
-	if Looping(cr.Choices[0].Message.Content) {
+	if detectLoops && len(cr.Choices[0].Message.ToolCalls) == 0 && Looping(cr.Choices[0].Message.Content) {
 		// Paid for already, but the text is garbage: the caller drops it.
-		return &Response{Message: Message{Role: "assistant"}, FinishReason: FinishRepetition,
+		cr.Choices[0].Message.Role = "assistant"
+		return &Response{Message: cr.Choices[0].Message, FinishReason: FinishRepetition,
 			Usage: cr.Usage, Model: cr.Model}, false, nil
 	}
 	return &Response{
@@ -633,6 +640,7 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 	// rather than paid for up to the output limit. Thinking is watched too:
 	// it loops the same way, unseen.
 	var textLoop, thinkLoop loopDetector
+	var thinking strings.Builder // kept only to bill an abandoned reply
 	looped := false
 
 	sc := bufio.NewScanner(stream)
@@ -695,14 +703,17 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 				onText(ch.Delta.Content)
 				emitted = true
 			}
-			if textLoop.feed(ch.Delta.Content) {
+			if opt.DetectLoops && textLoop.feed(ch.Delta.Content) {
 				looped = true
 				break
 			}
 		}
-		if ch.Delta.Reasoning != "" && thinkLoop.feed(ch.Delta.Reasoning) {
-			looped = true
-			break
+		if opt.DetectLoops && ch.Delta.Reasoning != "" {
+			thinking.WriteString(ch.Delta.Reasoning)
+			if thinkLoop.feed(ch.Delta.Reasoning) {
+				looped = true
+				break
+			}
 		}
 		if captureReasoning {
 			if ch.Delta.Reasoning != "" {
@@ -731,7 +742,7 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 		}
 	}
 	if looped {
-		return &Response{Message: Message{Role: "assistant", Content: content.String()},
+		return &Response{Message: Message{Role: "assistant", Content: content.String(), Reasoning: thinking.String()},
 			FinishReason: FinishRepetition, Model: model}, emitted, nil
 	}
 	indices := make([]int, 0, len(toolAcc))

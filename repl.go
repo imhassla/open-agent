@@ -1104,8 +1104,13 @@ func (s *session) converseRound(ctx context.Context, role orchestrator.Role, lin
 		} else if reason == "interrupted" {
 			s.render.Printf("%s", s.dim("(turn interrupted)"))
 			answer += "\n\n(note: the user interrupted this turn before it finished)"
-		} else {
+		} else if len(s.carry) > 0 {
 			s.render.Printf("%s", s.dim(fmt.Sprintf("(turn stopped: %s — partial; type a follow-up (e.g. \"continue\") to resume with its full context)", reason)))
+			answer += fmt.Sprintf("\n\n(note: this turn stopped early (%s); its work may be incomplete)", reason)
+		} else {
+			// Nothing carried (no tool ran, or the transcript outgrew
+			// MaxCarryBytes): a follow-up starts from the conversation summary.
+			s.render.Printf("%s", s.dim(fmt.Sprintf("(turn stopped: %s — partial; a follow-up starts from the conversation so far, not the turn's full context)", reason)))
 			answer += fmt.Sprintf("\n\n(note: this turn stopped early (%s); its work may be incomplete)", reason)
 		}
 	}
