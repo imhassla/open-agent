@@ -97,6 +97,7 @@ type Agent struct {
 	lastPromptTokens    int        // prompt tokens of the last billed step (chargeCutOff's estimate base)
 	lastPromptCost      float64    // its prompt-side cost
 	lengthRetries       int        // max_tokens-truncation retries this Send (bounded by maxLengthRetries)
+	loopRetries         int        // replies dropped for a repetition loop this Send (bounded by maxLoopRetries)
 	editsApplied        int        // successful mutating tool calls this Send (envelope observability)
 
 	skillMu        sync.Mutex
@@ -120,6 +121,19 @@ const (
 	maxLengthRetries    = 2
 	maxCompletionTokens = 32768
 )
+
+// maxLoopRetries bounds how often one Send re-issues a step whose reply fell
+// into a repetition loop; a retry samples at no less than loopRetryTemp
+// (greedy decoding is what tends to fall into a loop and stay there).
+const (
+	maxLoopRetries = 2
+	loopRetryTemp  = 0.7
+)
+
+// loopNote replaces a reply that fell into a repetition loop. The reply
+// itself is dropped: left in the history it is an example the model copies.
+const loopNote = "(your previous reply got stuck repeating the same sentences, so it was cut off and discarded. " +
+	"Do not announce what you are going to do — make the tool call now, or give the final answer if the task is done.)"
 
 // truncatedUnusable reports a completion cut at max_tokens that carries nothing
 // the loop can act on: tool calls (their arguments may be cut mid-JSON) or an
@@ -295,6 +309,7 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 	a.poisonNudges = 0
 	a.guardRecoveries = 0
 	a.lengthRetries = 0
+	a.loopRetries = 0
 	a.editsApplied = 0
 	a.StepsTaken = 0
 	// Loop-guard state is per-Send too: a guard that fired on an earlier turn
@@ -406,6 +421,17 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 			}
 		}
 
+		// A reply stuck in a loop: a streamed one was abandoned before the
+		// provider's usage chunk, so its cost is estimated like a cut-off one.
+		looped := resp.FinishReason == llm.FinishRepetition
+		if looped && resp.Usage == (llm.Usage{}) {
+			a.chargeCutOff(resp, bud, step)
+			if r := a.onLoop(&opts, step); r != nil {
+				return r, nil
+			}
+			continue
+		}
+
 		stepCost := resp.Usage.Cost
 		if stepCost == 0 {
 			stepCost = llm.CostUSD(a.Model, resp.Usage.PromptTokens, resp.Usage.CompletionTokens)
@@ -422,6 +448,13 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 		a.emit(event.Event{Kind: "step", TaskID: a.Label, Model: a.Model, Step: step, Tokens: stepTokens,
 			PromptTokens: resp.Usage.PromptTokens, CompletionTokens: resp.Usage.CompletionTokens,
 			CachedTokens: resp.Usage.CachedTokens(), Cost: stepCost})
+
+		if looped {
+			if r := a.onLoop(&opts, step); r != nil {
+				return r, nil
+			}
+			continue
+		}
 
 		msg := resp.Message
 		msg.Role = "assistant"
@@ -603,6 +636,22 @@ func (a *Agent) chargeCutOff(resp *llm.Response, bud *budget.Budget, step int) {
 	bud.ChargeUsage(prompt, completion, prompt+completion, cost)
 	a.emit(event.Event{Kind: "step", TaskID: a.Label, Model: a.Model, Step: step, Tokens: prompt + completion,
 		PromptTokens: prompt, CompletionTokens: completion, Cost: cost, Text: "estimated: cut off mid-response"})
+}
+
+// onLoop drops a reply that fell into a repetition loop and re-issues the
+// step with a note and warmer sampling; past maxLoopRetries it ends the Send
+// with a partial instead.
+func (a *Agent) onLoop(opts *llm.ChatOptions, step int) *Result {
+	a.emit(event.Event{Kind: "task", TaskID: a.Label, Model: a.Model, Text: "repetition-loop"})
+	if a.loopRetries >= maxLoopRetries {
+		return a.partial("repetition", step)
+	}
+	a.loopRetries++
+	if opts.Temperature < loopRetryTemp {
+		opts.Temperature = loopRetryTemp
+	}
+	a.msgs = append(a.msgs, llm.Message{Role: "user", Content: loopNote})
+	return nil
 }
 
 // partial builds a Result when the budget is exhausted before a final answer,

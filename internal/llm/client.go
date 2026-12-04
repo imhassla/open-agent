@@ -458,6 +458,11 @@ func (c *Client) doChat(ctx context.Context, body []byte, model string) (*Respon
 		cr.Choices[0].Message.Reasoning = ""
 		cr.Choices[0].Message.ReasoningDetails = nil
 	}
+	if Looping(cr.Choices[0].Message.Content) {
+		// Paid for already, but the text is garbage: the caller drops it.
+		return &Response{Message: Message{Role: "assistant"}, FinishReason: FinishRepetition,
+			Usage: cr.Usage, Model: cr.Model}, false, nil
+	}
 	return &Response{
 		Message:      cr.Choices[0].Message,
 		FinishReason: normalizeFinish(cr.Choices[0].FinishReason, cr.Choices[0].NativeFinish),
@@ -624,6 +629,12 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 	model := opt.Model // actual model from server (may differ from request due to routing)
 	var provider string
 
+	// A reply stuck in a loop is abandoned the moment the loop is plain
+	// rather than paid for up to the output limit. Thinking is watched too:
+	// it loops the same way, unseen.
+	var textLoop, thinkLoop loopDetector
+	looped := false
+
 	sc := bufio.NewScanner(stream)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	for sc.Scan() {
@@ -684,6 +695,14 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 				onText(ch.Delta.Content)
 				emitted = true
 			}
+			if textLoop.feed(ch.Delta.Content) {
+				looped = true
+				break
+			}
+		}
+		if ch.Delta.Reasoning != "" && thinkLoop.feed(ch.Delta.Reasoning) {
+			looped = true
+			break
 		}
 		if captureReasoning {
 			if ch.Delta.Reasoning != "" {
@@ -710,6 +729,10 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 			}
 			acc.Function.Arguments += tc.Function.Arguments
 		}
+	}
+	if looped {
+		return &Response{Message: Message{Role: "assistant", Content: content.String()},
+			FinishReason: FinishRepetition, Model: model}, emitted, nil
 	}
 	indices := make([]int, 0, len(toolAcc))
 	for idx := range toolAcc {

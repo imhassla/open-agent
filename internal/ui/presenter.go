@@ -205,6 +205,8 @@ func (p *Presenter) Emit(e event.Event) {
 			p.printLines(p.st.dim(fmt.Sprintf("▶ %s (%s)", task, clean(e.Model))))
 		case "done":
 			p.printLines(p.st.dim(fmt.Sprintf("✓ %s · %d tok · $%.4f", task, e.Tokens, e.Cost)))
+		case "repetition-loop":
+			p.printLines(p.st.dim("· the reply got stuck repeating itself — cut off and dropped"))
 		default:
 			p.printLines(p.st.dim("· " + task + ": " + clip(clean(e.Text), p.width()-6)))
 		}
