@@ -179,6 +179,11 @@ func (e *Editor) paint(window bool) {
 		}
 		rows = append(rows, e.style(hintStyle, h))
 	}
+	if e.Render != nil {
+		e.cursorRow = crow
+		e.Render(rows, crow, ccol)
+		return
+	}
 	var b strings.Builder
 	if e.cursorRow > 0 {
 		fmt.Fprintf(&b, "\x1b[%dA", e.cursorRow)
@@ -200,6 +205,9 @@ func (e *Editor) paint(window bool) {
 // below it.
 func (e *Editor) finish() {
 	e.hint = ""
+	if e.Render != nil {
+		return // the caller echoes the input; the next ReadLine redraws
+	}
 	e.pos = len(e.buf)
 	e.paint(false)
 	e.write("\r\n")

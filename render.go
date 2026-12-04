@@ -93,8 +93,28 @@ func colorEnabled() bool {
 	if os.Getenv("NO_COLOR") != "" {
 		return false
 	}
-	fi, err := os.Stdout.Stat()
+	fi, err := termOut().Stat()
 	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}
+
+// liveTerm is the real terminal while a live session has pointed os.Stdout
+// and os.Stderr at its pane (package screen); nil otherwise.
+var liveTerm *os.File
+
+// termOut is the terminal the program prints to.
+func termOut() *os.File {
+	if liveTerm != nil {
+		return liveTerm
+	}
+	return os.Stdout
+}
+
+// termFiles are the files to ask for the terminal's size.
+func termFiles() []*os.File {
+	if liveTerm != nil {
+		return []*os.File{liveTerm}
+	}
+	return []*os.File{os.Stderr, os.Stdout}
 }
 
 // stdinIsTTY reports whether stdin is an interactive terminal. A non-TTY session
@@ -156,7 +176,7 @@ func isTerminal(f *os.File) bool {
 // $COLUMNS, else 0 (the presenter's default).
 // termHeight is the terminal's row count (0 when unknown).
 func termHeight() int {
-	for _, f := range []*os.File{os.Stderr, os.Stdout} {
+	for _, f := range termFiles() {
 		if ws, err := unix.IoctlGetWinsize(int(f.Fd()), unix.TIOCGWINSZ); err == nil && ws.Row > 0 {
 			return int(ws.Row)
 		}
@@ -166,7 +186,7 @@ func termHeight() int {
 }
 
 func termWidth() int {
-	for _, f := range []*os.File{os.Stderr, os.Stdout} {
+	for _, f := range termFiles() {
 		if ws, err := unix.IoctlGetWinsize(int(f.Fd()), unix.TIOCGWINSZ); err == nil && ws.Col > 0 {
 			return int(ws.Col)
 		}

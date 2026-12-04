@@ -4,104 +4,12 @@ import (
 	"fmt"
 	"math/rand"
 	"regexp"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/imhassla/open-agent/internal/termwidth"
+	"github.com/imhassla/open-agent/internal/vtest"
 )
-
-// vt is a minimal terminal: autowrap with a pending-wrap state, CR, LF with
-// scrolling, CUU/CUF, ED (clear to end of screen), SGR ignored. Wide runes
-// take two cells.
-type vt struct {
-	w, h    int
-	cells   [][]string
-	r, c    int
-	pending bool
-}
-
-func newVT(w, h int) *vt {
-	v := &vt{w: w, h: h}
-	for i := 0; i < h; i++ {
-		v.cells = append(v.cells, make([]string, w))
-	}
-	return v
-}
-
-func (v *vt) lf() {
-	if v.r == v.h-1 {
-		v.cells = append(v.cells[1:], make([]string, v.w))
-	} else {
-		v.r++
-	}
-}
-
-var csiRe = regexp.MustCompile(`^\x1b\[([0-9;?]*)([A-Za-z])`)
-
-func (v *vt) write(s string) {
-	for len(s) > 0 {
-		if m := csiRe.FindStringSubmatch(s); m != nil {
-			n, _ := strconv.Atoi(m[1])
-			if n == 0 {
-				n = 1
-			}
-			switch m[2] {
-			case "A":
-				v.r = max(v.r-n, 0)
-				v.pending = false
-			case "C":
-				v.c = min(v.c+n, v.w-1)
-				v.pending = false
-			case "J":
-				for c := v.c; c < v.w; c++ {
-					v.cells[v.r][c] = ""
-				}
-				for r := v.r + 1; r < v.h; r++ {
-					v.cells[r] = make([]string, v.w)
-				}
-			}
-			s = s[len(m[0]):]
-			continue
-		}
-		r, size := []rune(s)[0], len(string([]rune(s)[0]))
-		s = s[size:]
-		switch r {
-		case '\r':
-			v.c, v.pending = 0, false
-			continue
-		case '\n':
-			v.lf()
-			v.pending = false
-			continue
-		}
-		w := termwidth.Rune(r)
-		if w == 0 {
-			continue
-		}
-		if v.pending || v.c+w > v.w {
-			v.c, v.pending = 0, false
-			v.lf()
-		}
-		v.cells[v.r][v.c] = string(r)
-		if w == 2 {
-			v.cells[v.r][v.c+1] = ""
-		}
-		v.c += w
-		if v.c >= v.w {
-			v.c, v.pending = v.w-1, true
-		}
-	}
-}
-
-func (v *vt) row(i int) string {
-	var b strings.Builder
-	for _, c := range v.cells[i] {
-		b.WriteString(c)
-	}
-	return b.String()
-}
 
 var sgrRe = regexp.MustCompile(`\x1b\[[0-9;]*m`)
 
@@ -114,7 +22,7 @@ func TestScreenFuzz(t *testing.T) {
 	for _, cols := range []int{8, 13, 20, 23, 31, 40} {
 		for seed := int64(1); seed <= 4; seed++ {
 			rng := rand.New(rand.NewSource(seed*100 + int64(cols)))
-			v := newVT(cols, 200)
+			v := vtest.New(cols, 200)
 			var out strings.Builder
 			e := &Editor{Prompt: "› ", Width: func() int { return cols }, Height: func() int { return 200 }, Out: &out, Fd: -1}
 			e.buf, e.tokens, e.nextTok = nil, map[rune]*token{}, tokenBase
@@ -146,25 +54,25 @@ func TestScreenFuzz(t *testing.T) {
 				}
 				out.Reset()
 				e.redraw()
-				v.write(out.String())
+				v.Write(out.String())
 				d := e.layout(cols)
-				start := v.r - e.cursorRow
+				start := v.R - e.cursorRow
 				for i, want := range d.rows {
 					want = strings.TrimRight(sgrRe.ReplaceAllString(want, ""), " ")
-					if got := strings.TrimRight(v.row(start+i), " "); got != want {
+					if got := strings.TrimRight(v.Row(start+i), " "); got != want {
 						t.Fatalf("cols=%d seed=%d step=%d row %d:\n got %q\nwant %q\nbuf=%q", cols, seed, step, i, got, want, string(e.buf))
 					}
 				}
-				for r := start + len(d.rows); r < v.h; r++ {
-					if strings.TrimSpace(v.row(r)) != "" {
-						t.Fatalf("cols=%d seed=%d step=%d: garbage row %d: %q", cols, seed, step, r-start, v.row(r))
+				for r := start + len(d.rows); r < v.H; r++ {
+					if strings.TrimSpace(v.Row(r)) != "" {
+						t.Fatalf("cols=%d seed=%d step=%d: garbage row %d: %q", cols, seed, step, r-start, v.Row(r))
 					}
 				}
-				if start > 0 && strings.TrimSpace(v.row(start-1)) != "" {
-					t.Fatalf("cols=%d seed=%d step=%d: stale row above the input: %q", cols, seed, step, v.row(start-1))
+				if start > 0 && strings.TrimSpace(v.Row(start-1)) != "" {
+					t.Fatalf("cols=%d seed=%d step=%d: stale row above the input: %q", cols, seed, step, v.Row(start-1))
 				}
-				if v.r-start != d.crow || v.c != d.ccol {
-					t.Fatalf("cols=%d seed=%d step=%d: cursor at %d,%d want %d,%d (buf=%q pos=%d)", cols, seed, step, v.r-start, v.c, d.crow, d.ccol, string(e.buf), e.pos)
+				if v.R-start != d.crow || v.C != d.ccol {
+					t.Fatalf("cols=%d seed=%d step=%d: cursor at %d,%d want %d,%d (buf=%q pos=%d)", cols, seed, step, v.R-start, v.C, d.crow, d.ccol, string(e.buf), e.pos)
 				}
 			}
 		}
@@ -172,7 +80,7 @@ func TestScreenFuzz(t *testing.T) {
 }
 
 func TestTallInputScrollsInAWindow(t *testing.T) {
-	v := newVT(30, 10)
+	v := vtest.New(30, 10)
 	var out strings.Builder
 	e := &Editor{Prompt: "› ", Width: func() int { return 30 }, Height: func() int { return 10 }, Out: &out, Fd: -1}
 	e.tokens, e.nextTok = map[rune]*token{}, tokenBase
@@ -182,19 +90,19 @@ func TestTallInputScrollsInAWindow(t *testing.T) {
 		}
 	}
 	e.redraw()
-	v.write(out.String())
+	v.Write(out.String())
 	for i := 0; i < 40; i++ { // 41 lines: the buffer ends with a newline
 		out.Reset()
 		e.vertical(-1)
 		e.redraw()
-		v.write(out.String())
+		v.Write(out.String())
 	}
-	if e.lineStart(e.pos) != 0 || !strings.Contains(v.row(v.r), "line 00") {
-		t.Fatalf("editing line 00 must be visible on the cursor row, got %q", v.row(v.r))
+	if e.lineStart(e.pos) != 0 || !strings.Contains(v.Row(v.R), "line 00") {
+		t.Fatalf("editing line 00 must be visible on the cursor row, got %q", v.Row(v.R))
 	}
 	screen := ""
-	for i := 0; i < v.h; i++ {
-		screen += v.row(i) + "\n"
+	for i := 0; i < v.H; i++ {
+		screen += v.Row(i) + "\n"
 	}
 	if !strings.Contains(screen, "↓ ") || strings.Count(screen, "line 00") != 1 {
 		t.Fatalf("window markers / no duplicated rows:\n%s", screen)

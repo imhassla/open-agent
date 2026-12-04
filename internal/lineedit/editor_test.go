@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // run feeds the editor chunks (each its own read) and returns the result.
@@ -177,5 +178,52 @@ func TestLayoutWrapsByWidth(t *testing.T) {
 	d = e.layout(12)
 	if d.crow != 1 || d.ccol != 0 {
 		t.Fatalf("cursor after a full row goes to the next row: %d,%d", d.crow, d.ccol)
+	}
+}
+
+// Live mode: Tab queues (but still completes a slash command), Shift-Left on
+// an empty input takes the last queued input back, Esc goes to OnEsc, and the
+// drawing goes to Render instead of the terminal.
+func TestLiveModeHooks(t *testing.T) {
+	var drawn [][]string
+	e := &Editor{OnTab: func() bool { return true },
+		Render: func(rows []string, _, _ int) { drawn = append(drawn, rows) }}
+	res, err, out := run(t, e, "later", "\t")
+	if err != nil || !res.Queued || res.Text != "later" {
+		t.Fatalf("Tab: %+v err=%v", res, err)
+	}
+	if out != "" || len(drawn) == 0 {
+		t.Fatalf("live editor wrote to Out (%q) or never rendered", out)
+	}
+
+	e = &Editor{OnTab: func() bool { return true }, Complete: func(string) []string { return []string{"/model"} }}
+	if res, _, _ = run(t, e, "/mo", "\t", "\r"); res.Queued || res.Text != "/model " && res.Text != "/model" {
+		t.Fatalf("Tab on a slash command must complete, got %+v", res)
+	}
+
+	e = &Editor{EditQueued: func() (Result, bool) { return Result{Text: "fix it"}, true }}
+	if res, _, _ = run(t, e, "\x1b[1;2D", "!\r"); res.Text != "fix it!" {
+		t.Fatalf("Shift-Left edit queued: %q", res.Text)
+	}
+	if res, _, _ = run(t, e, "ab", "\x1b[1;2D", "X\r"); res.Text != "aXb" {
+		t.Fatalf("Shift-Left in text must move left: %q", res.Text)
+	}
+
+	escs := 0
+	ch := make(chan []byte, 2)
+	e = &Editor{OnEsc: func() bool { escs++; return true }, In: ch, Out: io.Discard, Fd: -1}
+	ch <- []byte("\x1b")
+	go func() { time.Sleep(150 * time.Millisecond); ch <- []byte("x\r") }()
+	if res, _ := e.ReadLine(""); res.Text != "x" {
+		t.Fatalf("after Esc: %q", res.Text)
+	}
+	if escs != 1 {
+		t.Fatalf("OnEsc called %d times", escs)
+	}
+
+	e = &Editor{}
+	res, _, _ = run(t, e, "\x1b[200~"+strings.Repeat("line\n", 30)+"\x1b[201~", "\r")
+	if !strings.HasPrefix(res.Display, "[Pasted text #1") || strings.Count(res.Text, "\n") < 29 {
+		t.Fatalf("Display %q / Text lines %d", res.Display, strings.Count(res.Text, "\n"))
 	}
 }

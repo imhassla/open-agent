@@ -738,3 +738,37 @@ func TestRegisterReplacesWithoutDuplicating(t *testing.T) {
 		t.Fatalf("Defs() has %d entries for one name, want 1", n)
 	}
 }
+
+// A message the user sends mid-turn (Steer) reaches the model at the next
+// step as a user message, after the tool results of the step before.
+func TestSteerJoinsTheNextStep(t *testing.T) {
+	var pending []string
+	d := &reasoningDoer{fn: func(call int) (*llm.Response, error) {
+		if call == 0 {
+			pending = append(pending, "use port 8080")
+			return toolCallResp("checking"), nil
+		}
+		return &llm.Response{Message: llm.Message{Role: "assistant", Content: "done"}}, nil
+	}}
+	a := &Agent{Client: d, Registry: NewRegistry(), MaxSteps: 5, Steer: func() []string {
+		out := pending
+		pending = nil
+		return out
+	}}
+	if _, err := a.Run(context.Background(), "start the server"); err != nil {
+		t.Fatal(err)
+	}
+	second := d.got[1]
+	last := second[len(second)-1]
+	if last.Role != "user" || !strings.HasPrefix(last.Content, SteerNote) || !strings.HasSuffix(last.Content, "use port 8080") {
+		t.Fatalf("step 2 ended with %s %q, want the steered user message", last.Role, last.Content)
+	}
+	if prev := second[len(second)-2]; prev.Role != "tool" {
+		t.Fatalf("steer must follow the tool results, got %s before it", prev.Role)
+	}
+	for _, m := range d.got[0] {
+		if strings.Contains(m.Content, "port 8080") {
+			t.Fatal("step 1 already saw a message sent after it started")
+		}
+	}
+}

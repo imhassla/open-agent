@@ -456,16 +456,20 @@ func clipStyled(s string, n int) string {
 	return clip(plain, n)
 }
 
-// renderPlan is the cell of a todo_write: ✔ done, ▸ in progress, □ pending.
-func renderPlan(st style, c *call, width int) cellOut {
+type planItem struct {
+	text  string
+	state byte // 'd' done, 'a' in progress, 'p' pending
+}
+
+// planItems reads a todo_write's items.
+func planItems(c *call) []planItem {
 	raw, _ := c.args["todos"].([]any)
 	if raw == nil {
 		if s, ok := c.args["todos"].(string); ok {
 			_ = json.Unmarshal([]byte(s), &raw)
 		}
 	}
-	done := 0
-	var rows, full []string
+	var items []planItem
 	for _, x := range raw {
 		m, _ := x.(map[string]any)
 		text := clean(strings.TrimSpace(argString(m, "content", "task", "title")))
@@ -474,15 +478,72 @@ func renderPlan(st style, c *call, width int) cellOut {
 		}
 		switch strings.ToLower(argString(m, "status")) {
 		case "done", "completed", "complete":
-			done++
-			rows = append(rows, st.dim("✔ ")+st.strike(clip(text, width-6)))
-			full = append(full, "✔ "+text)
+			items = append(items, planItem{text, 'd'})
 		case "in_progress", "in-progress", "doing", "active":
-			rows = append(rows, st.accent("▸ "+clip(text, width-6)))
-			full = append(full, "▸ "+text)
+			items = append(items, planItem{text, 'a'})
 		default:
-			rows = append(rows, st.dim("□ "+clip(text, width-6)))
-			full = append(full, "□ "+text)
+			items = append(items, planItem{text, 'p'})
+		}
+	}
+	return items
+}
+
+func (st style) planRow(it planItem, width int) string {
+	switch it.state {
+	case 'd':
+		return st.dim("✔ ") + st.strike(clip(it.text, width-6))
+	case 'a':
+		return st.accent("▸ " + clip(it.text, width-6))
+	}
+	return st.dim("□ " + clip(it.text, width-6))
+}
+
+// pinnedPlan is the plan kept in the live pane: a header and at most
+// maxItems items around the first unfinished one.
+func pinnedPlan(st style, items []planItem, width, maxItems int) []string {
+	done, first := 0, -1
+	for i, it := range items {
+		if it.state == 'd' {
+			done++
+		} else if first < 0 {
+			first = i
+		}
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	if first < 0 {
+		first = len(items) - 1
+	}
+	from := max(0, min(first-1, len(items)-maxItems))
+	to := min(len(items), from+maxItems)
+	rows := []string{st.accent("•") + " " + st.bold("Plan") + st.dim(fmt.Sprintf(" · %d/%d done", done, len(items)))}
+	if from > 0 {
+		rows = append(rows, st.dim(fmt.Sprintf("  … %d done above", from)))
+	}
+	for _, it := range items[from:to] {
+		rows = append(rows, "  "+st.planRow(it, width-2))
+	}
+	if to < len(items) {
+		rows = append(rows, st.dim(fmt.Sprintf("  … +%d more", len(items)-to)))
+	}
+	return rows
+}
+
+// renderPlan is the cell of a todo_write: ✔ done, ▸ in progress, □ pending.
+func renderPlan(st style, c *call, width int) cellOut {
+	done := 0
+	var rows, full []string
+	for _, it := range planItems(c) {
+		rows = append(rows, st.planRow(it, width))
+		switch it.state {
+		case 'd':
+			done++
+			full = append(full, "✔ "+it.text)
+		case 'a':
+			full = append(full, "▸ "+it.text)
+		default:
+			full = append(full, "□ "+it.text)
 		}
 	}
 	total := len(full)

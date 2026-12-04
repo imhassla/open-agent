@@ -276,3 +276,33 @@ func TestBinaryAndTruncatedDiff(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+// Streamed text wraps at word boundaries with the hanging indent: no word is
+// split across lines, and no line is wider than the terminal.
+func TestStreamedTextWrapsAtWords(t *testing.T) {
+	r := newRig(true, false)
+	r.p.o.Width = func() int { return 24 }
+	r.p.BeginTurn()
+	w := r.p.TextWriter()
+	for _, chunk := range []string{"Created notes.txt with num", "bers one to three, then ran ", "the command which printed them."} {
+		w.Write([]byte(chunk))
+	}
+	r.p.EndTurn(Stats{})
+	words := map[string]bool{}
+	for _, l := range strings.Split(strings.TrimRight(r.out.String(), "\n"), "\n") {
+		if displayWidth(l) > 23 {
+			t.Fatalf("line wider than the terminal: %q", l)
+		}
+		if !strings.HasPrefix(l, "• ") && !strings.HasPrefix(l, "  ") {
+			t.Fatalf("line without the hanging indent: %q", l)
+		}
+		for _, f := range strings.Fields(strings.TrimPrefix(l, "• ")) {
+			words[f] = true
+		}
+	}
+	for _, want := range []string{"numbers", "command", "printed"} {
+		if !words[want] {
+			t.Fatalf("%q was split across lines:\n%s", want, r.out.String())
+		}
+	}
+}

@@ -31,6 +31,8 @@ const (
 	keyEsc
 	keyPaste // bracketed paste; text in key.text
 	keyCtrl  // other control keys; letter in key.r ('a'..'z')
+	keyShiftLeft
+	keyAltUp
 )
 
 type key struct {
@@ -143,6 +145,9 @@ func parseEscape(b []byte, final bool) (key, int, bool) {
 	if more {
 		return key{}, 0, true
 	}
+	if k.kind == keyUp { // ESC ESC [ A: Alt-Up (macOS terminals)
+		k.kind = keyAltUp
+	}
 	return k, n + 1, false
 }
 
@@ -155,6 +160,9 @@ func csiKey(params string, final byte) key {
 	ctrlOrAlt := mod == 3 || mod == 5 || mod == 7 || mod == 9
 	switch final {
 	case 'A':
+		if mod == 3 {
+			return key{kind: keyAltUp}
+		}
 		return key{kind: keyUp}
 	case 'B':
 		return key{kind: keyDown}
@@ -166,6 +174,9 @@ func csiKey(params string, final byte) key {
 	case 'D':
 		if ctrlOrAlt {
 			return key{kind: keyWordLeft}
+		}
+		if mod == 2 {
+			return key{kind: keyShiftLeft}
 		}
 		return key{kind: keyLeft}
 	case 'a': // rxvt Shift-arrows

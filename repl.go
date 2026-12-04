@@ -75,6 +75,8 @@ type session struct {
 	idleIntAt  time.Time          // last Ctrl-C at the idle prompt
 	busy       bool               // a submitted line is being handled (not waiting at the prompt)
 	preCancel  bool               // Ctrl-C while busy before the turn's context existed
+	busyFlag   atomic.Bool        // busy, readable without intMu
+	live       *live              // the pinned input pane (nil: classic prompt)
 
 	traceID       string            // run id of this session's events.jsonl trace
 	lastRole      orchestrator.Role // role of the last conversational turn ("continue" resumes it)
@@ -222,6 +224,7 @@ func (s *session) drainLines() {
 func (s *session) setBusy(b bool) {
 	s.intMu.Lock()
 	s.busy = b
+	s.busyFlag.Store(b)
 	if b {
 		s.canceledAt, s.preCancel = time.Time{}, false
 	}
@@ -233,6 +236,7 @@ func (s *session) setBusy(b bool) {
 // closed here rather than left to notice stdin EOF — a wrapper script that
 // ignores EOF would be orphaned.
 func (s *session) quit() {
+	s.closeLive()
 	lineedit.Restore()
 	if s.traceID != "" {
 		fmt.Fprintf(os.Stderr, "%s\n", s.dim("trace: open-agent show "+s.traceID))
@@ -283,6 +287,7 @@ func (s *session) handleInterrupts() {
 	signal.Notify(term, syscall.SIGTERM, syscall.SIGHUP)
 	go func() {
 		<-term // killed or the terminal closed: leave the tty usable
+		s.closeLive()
 		lineedit.Restore()
 		os.Exit(143)
 	}()
@@ -290,33 +295,45 @@ func (s *session) handleInterrupts() {
 	signal.Notify(ch, os.Interrupt)
 	go func() {
 		for range ch {
-			now := time.Now()
-			s.intMu.Lock()
-			switch {
-			case (s.cancelTurn != nil || s.busy) && s.canceledAt.IsZero():
-				s.canceledAt = now
-				if s.cancelTurn != nil {
-					s.cancelTurn()
-				} else {
-					s.preCancel = true
-				}
-			case s.cancelTurn != nil || s.busy:
-				if now.Sub(s.canceledAt) > 3*time.Second {
-					fmt.Fprintln(os.Stderr, "\n(the turn did not stop — quitting)")
-					s.quit()
-				}
-				// else: still stopping — the first Ctrl-C is being handled
-			case now.Sub(s.idleIntAt) < 2*time.Second:
-				fmt.Fprintln(os.Stderr, "\nbye")
-				s.quit()
-			default:
-				s.idleIntAt = now
-				fmt.Fprint(os.Stderr, "\n"+s.dim("(Ctrl-C again to quit, or /exit)")+"\n› ")
-			}
-			s.intMu.Unlock()
+			s.interrupt()
 		}
 	}()
 }
+
+// interrupt is one Ctrl-C (the signal, or the key/Esc in a live session).
+func (s *session) interrupt() {
+	now := time.Now()
+	s.intMu.Lock()
+	defer s.intMu.Unlock()
+	switch {
+	case (s.cancelTurn != nil || s.busy) && s.canceledAt.IsZero():
+		s.canceledAt = now
+		if s.cancelTurn != nil {
+			s.cancelTurn()
+		} else {
+			s.preCancel = true
+		}
+	case s.cancelTurn != nil || s.busy:
+		if now.Sub(s.canceledAt) > 3*time.Second {
+			fmt.Fprintln(os.Stderr, "\n(the turn did not stop — quitting)")
+			s.quit()
+		}
+		// else: still stopping — the first Ctrl-C is being handled
+	case now.Sub(s.idleIntAt) < 2*time.Second:
+		fmt.Fprintln(os.Stderr, "\nbye")
+		s.quit()
+	case s.live != nil:
+		s.idleIntAt = now
+		fmt.Fprintln(os.Stderr, s.dim("(Ctrl-C again to quit, or /exit)"))
+	default:
+		s.idleIntAt = now
+		fmt.Fprint(os.Stderr, "\n"+s.dim("(Ctrl-C again to quit, or /exit)")+"\n› ")
+	}
+}
+
+// isBusy reports whether a submitted line is being handled. Lock-free: the
+// live pane asks while drawing, which interrupt (holding intMu) can wait on.
+func (s *session) isBusy() bool { return s.busyFlag.Load() }
 
 // startInputPump launches the SINGLE goroutine that owns os.Stdin, emitting one
 // inputLine per line and closing the channel after the first error/EOF. Every reader
@@ -429,7 +446,10 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 	}
 	// An interactive terminal gets the line editor (cursor keys, history,
 	// paste chips, Ctrl-V images); piped input keeps the plain line pump.
-	if stdinIsTTY() && isTerminal(os.Stderr) && os.Getenv("OPEN_AGENT_PLAIN_INPUT") == "" {
+	if liveEnabled() && s.startLive() == nil {
+		// The pinned pane: input stays open during turns (see live.go).
+		defer s.closeLive()
+	} else if stdinIsTTY() && isTerminal(os.Stderr) && os.Getenv("OPEN_AGENT_PLAIN_INPUT") == "" {
 		s.tty = startTTYInput()
 		s.lines = coalescePaste(s.tty.lines, pasteGap)
 		s.editor = newEditor(s.tty, s.color)
@@ -500,7 +520,21 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 		s.images = nil
 		var in inputLine
 		var ok bool
-		if s.editor != nil {
+		if s.live != nil {
+			s.live.setFooter(statusLine(deps, s.pin, s.manual, s.model, s.tokens, s.cost))
+			r := s.live.next()
+			ok = true
+			in = inputLine{text: r.res.Text, err: r.err, edited: true, at: time.Now()}
+			if r.err == nil {
+				s.images = r.res.Images
+				if r.res.Pastes > 0 || strings.Contains(r.res.Text, "\n") {
+					in.pasted = 2
+				}
+				if !r.echoed && strings.TrimSpace(r.res.Text) != "" {
+					s.live.echo(r.res.Display)
+				}
+			}
+		} else if s.editor != nil {
 			in, ok = s.editInput()
 			if ok && in.err == errIdleInterrupt {
 				continue
@@ -541,7 +575,11 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 		}
 		s.checkpointTurn()
 		s.turn(line)
+		if s.live != nil {
+			s.live.unreadSteer()
+		}
 	}
+	s.closeLive()
 	fmt.Fprintf(os.Stderr, "\nbye — session used %d tokens (~$%.4f)\n", s.tokens, s.cost)
 	if s.traceID != "" {
 		fmt.Fprintf(os.Stderr, "%s\n", s.dim("trace: open-agent show "+s.traceID))
@@ -980,6 +1018,7 @@ func (s *session) converseRound(ctx context.Context, role orchestrator.Role, lin
 		ProgressNotes:  s.render.Interactive(),
 		GuardRecovery:  true,
 		Task:           line, // relevant memory is injected up front, not fetched with a step
+		Steer:          s.steerHook(),
 	})
 	if err != nil {
 		s.render.Printf("error: %v", err)
@@ -1137,8 +1176,10 @@ func (s *session) orchestrate(ctx context.Context, line string) {
 
 	printPlan(os.Stderr, plan)
 	if s.manual {
-		s.holdTypeahead()
-		switch askApproval(ctx, s.lines) {
+		answers, done := s.approvalInput()
+		choice := askApproval(ctx, answers)
+		done()
+		switch choice {
 		case approveReject:
 			fmt.Fprintln(os.Stderr, "(skipped)")
 			charge()
@@ -1246,8 +1287,10 @@ func (s *session) commandApprover(ctx context.Context) agent.CommandApproveFunc 
 		for _, l := range strings.Split(strings.TrimRight(cmd, "\n"), "\n") {
 			fmt.Fprintf(os.Stderr, "  │ %s\n", stripControl(l)) // model text: no escape sequences to the terminal
 		}
-		s.holdTypeahead()
-		switch askChoice(ctx, s.lines, "run it? [a]pply / [r]eject / a[l]l (a): ") {
+		answers, done := s.approvalInput()
+		choice := askChoice(ctx, answers, "run it? [a]pply / [r]eject / a[l]l (a): ")
+		done()
+		switch choice {
 		case approveReject:
 			return false
 		case approveAuto:
@@ -1294,8 +1337,10 @@ func (s *session) editApprover(ctx context.Context, role orchestrator.Role) orch
 		if autoAll || !s.manual {                          // "all" here or at a command prompt
 			return true
 		}
-		s.holdTypeahead()
-		switch askEditApproval(ctx, s.lines) {
+		answers, done := s.approvalInput()
+		choice := askEditApproval(ctx, answers)
+		done()
+		switch choice {
 		case approveReject:
 			return false
 		case approveAuto:
@@ -1376,7 +1421,7 @@ func (s *session) slash(line string) bool {
 	case "/exit", "/quit", "/q":
 		return true
 	case "/help", "/?":
-		printSessionHelp(s.editor != nil)
+		printSessionHelp(s.editor != nil, s.live != nil)
 	case "/skills":
 		runSkillInventory(fields[1:], os.Stdout, os.Stderr, false)
 	case "/reset":
@@ -1483,7 +1528,7 @@ func (s *session) slash(line string) bool {
 	return false
 }
 
-func printSessionHelp(editor bool) {
+func printSessionHelp(editor, live bool) {
 	fmt.Print(`commands:
   (just type)               intent is auto-detected: ask · code-edit · orchestrate
   /ask | /code | /research  pin intent to a role (re-issue to return to auto)
@@ -1514,6 +1559,17 @@ input line:
   paste                     multi-line or long text becomes [Pasted text #N +L lines]
   Ctrl-V                    attach the clipboard's image as [Image #N] (or paste/drag an image path)
   Ctrl-C                    clear the line; on an empty line twice to quit
+`)
+	if !live {
+		return
+	}
+	fmt.Print(`
+while a turn runs (the input stays open under the output):
+  Enter                     tell the running agent now — it reads the message before its next step
+  Tab                       queue the message for after the turn
+  Shift+← / Alt+↑           (empty input) take the last queued message back to edit it
+  Esc / Ctrl-C              stop the turn
+  OPEN_AGENT_LIVE=0         environment switch back to the classic prompt
 `)
 }
 

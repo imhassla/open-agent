@@ -88,6 +88,18 @@ or `wl-paste`), and pasting or dragging an image file's path does the same; a tu
 with images uses a model that accepts them. `OPEN_AGENT_PLAIN_INPUT=1` falls back
 to the plain line reader.
 
+The input stays pinned at the bottom of the terminal while a turn runs — the
+output scrolls above it, with the turn's plan and status line just over the input:
+
+- **Enter** sends the message to the running agent; it reads it before its next
+  step (a correction, an extra requirement, an answer to its question);
+- **Tab** queues the message for after the turn (queued messages are listed above
+  the input and run in order);
+- **Shift+←** (or Alt+↑) on an empty input takes the last queued message back to edit;
+- **Esc** or Ctrl-C stops the turn; an approval prompt is answered in the same input.
+
+`OPEN_AGENT_LIVE=0` keeps the classic prompt (input only between turns).
+
 ### Terminal output
 
 Work is shown as compact cells, not a raw stream — the command or edit, a status, and a

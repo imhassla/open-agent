@@ -53,6 +53,10 @@ type Agent struct {
 	// non-JSON one-shots), where an abort means "the work just stopped"; scripted
 	// and DAG workers keep the immediate abort, whose caller retries another model.
 	GuardRecovery bool
+	// Steer, when set, is polled before every model call for messages the
+	// user sent while the turn runs; each joins the conversation as a user
+	// message, so the next step already takes it into account.
+	Steer func() []string
 
 	// Attach are images for the NEXT Send's user message (consumed by it).
 	Attach []llm.ImagePart
@@ -328,6 +332,12 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 		}
 		step++
 		a.StepsTaken = step
+		if a.Steer != nil {
+			for _, m := range a.Steer() {
+				a.msgs = append(a.msgs, llm.Message{Role: "user", Content: SteerNote + m})
+				a.emit(event.Event{Kind: "user", TaskID: a.Label, Text: m})
+			}
+		}
 
 		// Clamp the completion cap to the remaining token budget so one in-flight
 		// generation can't massively overshoot --max-tokens (the between-step gate

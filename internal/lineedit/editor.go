@@ -62,6 +62,12 @@ type Result struct {
 	Text   string  // what to send: pasted text expanded, images as "[Image #N]"
 	Images []Image // attached images, in [Image #N] order
 	Pastes int     // collapsed pastes in the input
+	// Display is the input as it was shown (chips as their labels), for
+	// echoing it back without dumping a whole paste.
+	Display string
+	// Queued is set when Tab submitted it (OnTab): run it after the current
+	// turn instead of now.
+	Queued bool
 }
 
 // Editor reads one input at a time. Fields are set by the caller; the zero
@@ -81,6 +87,24 @@ type Editor struct {
 	ClipboardImage func() (Image, error)
 	// Fd is the terminal to switch into raw mode while editing (-1: don't).
 	Fd int
+
+	// Live mode: the editor is one part of a pinned bottom pane (see package
+	// screen) and keeps running while a turn does.
+	//
+	// Render, when set, receives every drawing — rows (each at most Width
+	// wide) and the caret's row and column — instead of the editor writing to
+	// Out; a submitted input is not left on screen (the caller echoes it).
+	Render func(rows []string, crow, ccol int)
+	// OnClear handles Ctrl-L when set (the pane owner clears the screen).
+	OnClear func()
+	// OnTab, when set and true, makes Tab submit the input as Queued (Tab
+	// still completes a slash command).
+	OnTab func() bool
+	// OnEsc handles Esc; it returns true when it used the key.
+	OnEsc func() bool
+	// EditQueued, on Shift-Left or Alt-Up with an empty input, takes back the
+	// most recently queued input to edit it again.
+	EditQueued func() (Result, bool)
 
 	buf       []rune
 	pos       int
@@ -277,8 +301,30 @@ func (e *Editor) handle(k key) (done bool, res Result, err error) {
 	case keyDown:
 		e.vertical(+1)
 	case keyTab:
+		if e.OnTab != nil && len(e.buf) > 0 && e.buf[0] != '/' && e.OnTab() {
+			res := e.submit()
+			res.Queued = true
+			return true, res, nil
+		}
 		e.complete()
+	case keyShiftLeft, keyAltUp:
+		if len(e.buf) == 0 && e.EditQueued != nil {
+			if q, ok := e.EditQueued(); ok {
+				e.load(q)
+				break
+			}
+		}
+		if k.kind == keyShiftLeft {
+			if e.pos > 0 {
+				e.pos--
+			}
+		} else {
+			e.vertical(-1)
+		}
 	case keyEsc:
+		if e.OnEsc != nil {
+			e.OnEsc()
+		}
 	case keyPaste:
 		if k.cont && e.lastPaste != nil {
 			e.lastPaste.text += normalizeNewlines(k.text)
@@ -330,6 +376,10 @@ func (e *Editor) control(c rune) (bool, Result, error) {
 			e.insert(r)
 		}
 	case 'l':
+		if e.OnClear != nil {
+			e.OnClear()
+			break
+		}
 		e.write("\x1b[H\x1b[2J")
 		e.cursorRow = 0
 	case 'c':
@@ -351,6 +401,25 @@ func (e *Editor) control(c rune) (bool, Result, error) {
 		e.pasteImageFromClipboard()
 	}
 	return false, Result{}, nil
+}
+
+// load replaces the buffer with an input taken back for editing: its text,
+// with each attached image as a chip again.
+func (e *Editor) load(r Result) {
+	e.buf, e.pos = nil, 0
+	text := r.Text
+	for i, img := range r.Images {
+		label := fmt.Sprintf("[Image #%d]", i+1)
+		before, after, _ := strings.Cut(text, label)
+		for _, c := range before {
+			e.insert(c)
+		}
+		e.addImage(img)
+		text = after // "" when the label was gone: its text is all in already
+	}
+	for _, c := range text {
+		e.insert(c)
+	}
 }
 
 func (e *Editor) insert(r rune) {
@@ -632,6 +701,19 @@ func imageFromPath(text string) (Image, bool) {
 	return Image{MIME: mime, Data: data}, true
 }
 
+// display is the buffer with chips shown as their labels.
+func (e *Editor) display() string {
+	var b strings.Builder
+	for _, r := range e.buf {
+		if t, ok := e.tokens[r]; ok {
+			b.WriteString(t.label)
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 // submit leaves the input on screen and returns it with chips expanded.
 func (e *Editor) submit() Result {
 	e.finish()
@@ -651,6 +733,7 @@ func (e *Editor) submit() Result {
 		}
 	}
 	res.Text = b.String()
+	res.Display = e.display()
 	if e.History != nil && strings.TrimSpace(res.Text) != "" && len(res.Images) == 0 {
 		// Pasted text (logs, keys, configs) stays in memory, off the disk.
 		e.History.add(res.Text, res.Pastes == 0)

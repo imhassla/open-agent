@@ -121,3 +121,7 @@ func wellFormedPrefix(msgs []llm.Message) []llm.Message {
 	}
 	return msgs[:end]
 }
+
+// SteerNote prefixes a message the user sent while the turn was running.
+const SteerNote = "(The user sent this while you were working. Take it into account from now on — it may add to, " +
+	"correct or redirect the task; if it asks a question, answer it in your final answer.)\n\n"

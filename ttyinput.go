@@ -21,6 +21,7 @@ type ttyInput struct {
 	raw     chan []byte
 	lines   chan inputLine
 	editing atomic.Bool
+	closed  atomic.Bool // stdin ended (set before the channels close)
 }
 
 func startTTYInput() *ttyInput {
@@ -56,6 +57,7 @@ func (t *ttyInput) pump() {
 			if len(partial) > 0 {
 				t.lines <- inputLine{text: string(partial), at: time.Now()}
 			}
+			t.closed.Store(true)
 			t.lines <- inputLine{err: err, at: time.Now()}
 			close(t.lines)
 			close(t.raw)

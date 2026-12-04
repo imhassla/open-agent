@@ -24,7 +24,14 @@ type Options struct {
 	// Hint is how a user expands a cell, shown in the footer when some cell
 	// was collapsed: "/show <#>" in a session, "open-agent show <run> <#>".
 	Hint string
-	now  func() time.Time
+	// Live, when set, receives the status line and the pinned plan whenever
+	// they change instead of the presenter drawing a status line itself: a
+	// live pane (package screen) shows them under the scrolling output.
+	// Called with the presenter's lock held: it must not call back into it.
+	Live func(status string, plan []string)
+	// InterruptHint is the status line's "how to stop" note.
+	InterruptHint string
+	now           func() time.Time
 }
 
 // maxKeptCells bounds the full expansions a long session keeps for /show.
@@ -56,7 +63,10 @@ type Presenter struct {
 	textOpen    bool
 	atLineStart bool
 	pendingNL   int
-	wroteText   bool // the current message has visible text
+	wroteText   bool            // the current message has visible text
+	col         int             // display column on the current text line (TTY)
+	word        strings.Builder // the word being streamed, held until it is known to fit
+	wordW       int
 
 	// status line
 	turnStart time.Time
@@ -67,13 +77,17 @@ type Presenter struct {
 	drawn     bool
 	frame     int
 	stop      chan struct{}
-	tools     int // tool calls finished this turn
+	tools     int      // tool calls finished this turn
+	plan      []string // the turn's latest plan, pinned in a live pane
 }
 
 // New builds a Presenter.
 func New(o Options) *Presenter {
 	if o.now == nil {
 		o.now = time.Now
+	}
+	if o.InterruptHint == "" {
+		o.InterruptHint = "ctrl+c to interrupt"
 	}
 	return &Presenter{o: o, st: style{color: o.Color}, calls: map[string]*call{},
 		groups: map[string][]exploreItem{}, cells: map[int]string{}}
@@ -252,6 +266,8 @@ func (p *Presenter) finish(c *call, d *event.ToolDetail) {
 		o = renderRan(p.st, c, d, w, p.o.Verbose)
 	case c.name == "todo_write" && !d.Err:
 		o = renderPlan(p.st, c, w)
+		p.plan = pinnedPlan(p.st, planItems(c), p.width(), 5)
+		p.redraw()
 	case d.Diff != "" || isEditTool(c.name):
 		o = renderEdited(p.st, c, d, w, p.o.Verbose)
 	default:
@@ -391,9 +407,11 @@ func (t textWriter) Write(b []byte) (int, error) {
 		return len(b), nil // leading whitespace of a message not yet started
 	}
 	var sb strings.Builder
+	width := p.rawWidth() - 1
 	for _, r := range string(b) {
 		if r == '\n' {
 			if p.wroteText {
+				p.flushWord(&sb, width)
 				p.pendingNL++
 			}
 			continue
@@ -415,13 +433,50 @@ func (t textWriter) Write(b []byte) (int, error) {
 			} else {
 				sb.WriteString("  ")
 			}
-			p.atLineStart = false
+			p.atLineStart, p.col = false, 2
 		}
-		sb.WriteRune(r)
 		p.wroteText = true
+		// Wrap at word boundaries with the hanging indent: a word is held
+		// until a space or line break shows where it ends, then goes on this
+		// line if it fits, else on the next.
+		if r == ' ' || r == '\t' {
+			p.flushWord(&sb, width)
+			if p.col+1 >= width {
+				sb.WriteString("\n  ")
+				p.col = 2
+			} else {
+				sb.WriteRune(r)
+				p.col += runeWidth(r)
+			}
+			continue
+		}
+		p.word.WriteRune(r)
+		p.wordW += runeWidth(r)
+		if p.wordW >= width-2 { // longer than a line (a URL): let it break where it must
+			p.flushWord(&sb, width)
+		}
 	}
 	_, err := io.WriteString(p.o.Out, sb.String())
 	return len(b), err
+}
+
+// flushWord writes the held word, first breaking the line when it would
+// not fit.
+func (p *Presenter) flushWord(sb *strings.Builder, width int) {
+	if p.wordW == 0 && p.word.Len() == 0 {
+		return
+	}
+	if p.col+p.wordW > width && p.col > 2 {
+		sb.WriteString("\n  ")
+		p.col = 2
+	}
+	sb.WriteString(p.word.String())
+	p.col += p.wordW
+	if width > 0 && p.col > width {
+		p.col %= width
+	}
+	p.word.Reset()
+	p.wordW = 0
 }
 
 // closeText ends the current streamed message on its own line.
@@ -432,6 +487,11 @@ func (p *Presenter) closeText() {
 	p.textOpen = false
 	if !p.o.TTY {
 		return
+	}
+	if p.word.Len() > 0 {
+		var sb strings.Builder
+		p.flushWord(&sb, p.rawWidth()-1)
+		io.WriteString(p.o.Out, sb.String())
 	}
 	if p.wroteText {
 		io.WriteString(p.o.Out, "\n")
@@ -449,7 +509,7 @@ func (p *Presenter) BeginTurn() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.closeText()
-	p.turnStart, p.active, p.tools, p.hidden = p.o.now(), true, 0, false
+	p.turnStart, p.active, p.tools, p.hidden, p.plan = p.o.now(), true, 0, false, nil
 	p.paused, p.statusOff = false, false // a turn that ended inside a prompt must not stay paused
 	if p.o.TTY && p.stop == nil {
 		p.stop = make(chan struct{})
@@ -494,11 +554,12 @@ func (p *Presenter) EndTurn(s Stats) {
 	p.flushAll()
 	p.closeText()
 	p.clearStatus()
-	p.active = false
+	p.active, p.plan = false, nil
 	if p.stop != nil {
 		close(p.stop)
 		p.stop = nil
 	}
+	p.redraw() // a live pane drops the status line and the plan
 	parts := []string{"Worked " + fmtElapsed(p.o.now().Sub(p.turnStart))}
 	if p.tools > 0 {
 		parts = append(parts, fmt.Sprintf("%d %s", p.tools, plural(p.tools, "tool", "tools")))
@@ -559,6 +620,7 @@ func (p *Presenter) Pause() {
 	p.closeText()
 	p.clearStatus()
 	p.paused = true
+	p.redraw()
 }
 
 func (p *Presenter) Resume() {
@@ -592,6 +654,7 @@ func (p *Presenter) StatusOff() {
 	defer p.mu.Unlock()
 	p.clearStatus()
 	p.statusOff = true
+	p.redraw()
 }
 
 func (p *Presenter) StatusOn() {
@@ -617,6 +680,9 @@ func (p *Presenter) Printf(format string, a ...any) {
 var spinner = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
 func (p *Presenter) clearStatus() {
+	if p.o.Live != nil {
+		return // the pane keeps the status line out of the output's way
+	}
 	if p.drawn {
 		io.WriteString(p.o.Err, "\r\x1b[K")
 		p.drawn = false
@@ -629,26 +695,43 @@ func (p *Presenter) clearStatus() {
 // someone else owns the terminal; never wider than the terminal (a wrapped
 // status line can't be cleared with \r and would spam the scrollback).
 func (p *Presenter) redraw() {
+	if p.o.Live != nil {
+		line := ""
+		if p.active && !p.paused && !p.statusOff {
+			line = p.statusLine()
+		}
+		p.o.Live(line, p.plan)
+		return
+	}
 	if !p.o.TTY || !p.active || p.paused || p.statusOff || p.textOpen {
 		return
 	}
+	if line := p.statusLine(); line != "" {
+		io.WriteString(p.o.Err, "\r\x1b[K"+line)
+		p.drawn = true
+	}
+}
+
+// statusLine is the spinner, what is happening, elapsed time and the
+// interrupt hint, then the newest line of a running command's output; ""
+// when the terminal is too narrow for it.
+func (p *Presenter) statusLine() string {
 	avail := p.rawWidth() - 1
 	elapsed := fmtElapsed(p.o.now().Sub(p.turnStart))
-	hint := " (" + elapsed + " · ctrl+c to interrupt)"
+	hint := " (" + elapsed + " · " + p.o.InterruptHint + ")"
 	if displayWidth(hint)+12 > avail {
 		hint = " (" + elapsed + ")"
 	}
 	label := clip(p.activity(), avail-2-displayWidth(hint))
 	used := 2 + displayWidth(label) + displayWidth(hint)
 	if used > avail {
-		return // too narrow to say anything useful
+		return "" // too narrow to say anything useful
 	}
 	line := p.st.accent(spinner[p.frame%len(spinner)]) + " " + label + p.st.dim(hint)
 	if tail := p.runningTail(); tail != "" && avail-used > 12 {
 		line += p.st.dim("  │ " + clip(tail, avail-used-4))
 	}
-	io.WriteString(p.o.Err, "\r\x1b[K"+line)
-	p.drawn = true
+	return line
 }
 
 // activity names what the agent is doing right now.
