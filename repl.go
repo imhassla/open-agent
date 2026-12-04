@@ -922,10 +922,58 @@ var reContinue = regexp.MustCompile(`(?i)^\s*(ok[,.]?\s*|ок[,.]?\s*|давай
 // converse runs a single conversational turn (ask or code-edit) on an ephemeral
 // worker seeded from the transcript, then folds the exchange back into history.
 func (s *session) converse(ctx context.Context, role orchestrator.Role, line string) {
+	s.converseRound(ctx, role, line, 0, s.cost)
+}
+
+// defaultAutoContinue is how many rounds a code turn resumes by itself after
+// hitting its step cap (--auto-continue overrides). Each round is exactly what
+// the user typing "continue" did — a fresh step budget over the carried
+// transcript — so a long task runs to the end instead of stopping every 100
+// steps to wait for a keypress.
+const defaultAutoContinue = 2
+
+// autoContinueLine is the user line recorded for a round the session started
+// itself.
+const autoContinueLine = "continue (auto: the previous round reached its step limit)"
+
+func (s *session) autoContinueRounds() int {
+	if s.opts.autoCont >= 0 {
+		return s.opts.autoCont
+	}
+	return defaultAutoContinue
+}
+
+// shouldAutoContinue reports whether a round that just finished may be resumed
+// without asking: a code turn that ran out of STEPS (not cost, tokens, time,
+// a loop guard or a Ctrl-C), still has its transcript to carry, and was doing
+// real work — it applied an edit, or most of its tool calls succeeded. A round
+// that mostly hit errors waits for the user instead of burning another budget.
+func (s *session) shouldAutoContinue(ctx context.Context, role orchestrator.Role, res *agent.Result, toolErrors, round int, spent float64) bool {
+	if role != orchestrator.RoleCode || res == nil || !res.Stopped || res.StopReason != "max_steps" {
+		return false
+	}
+	if ctx.Err() != nil || len(s.carry) == 0 || s.carryRole != role || round >= s.autoContinueRounds() {
+		return false
+	}
+	if s.opts.maxCostUSD > 0 && spent >= s.opts.maxCostUSD {
+		return false
+	}
+	return res.EditsApplied > 0 || toolErrors*2 < res.Steps
+}
+
+// converseRound is one round of converse; round > 0 is an automatic
+// continuation of a round that hit its step cap. chainStart is the session
+// cost before round 0, so --max-cost bounds the whole user message, not each
+// round.
+func (s *session) converseRound(ctx context.Context, role orchestrator.Role, line string, round int, chainStart float64) {
 	s.reconcileSkillMounts()
+	opts := s.opts
+	if opts.maxCostUSD > 0 {
+		opts.maxCostUSD -= s.cost - chainStart
+	}
 	w, err := orchestrator.BuildWorker(role, s.deps, orchestrator.Options{
 		ModelOverride: s.model, MaxSteps: s.opts.maxSteps,
-		Streaming: !s.opts.noStream, StreamOut: s.render.TextWriter(), Budget: oneShotBudgetFor(s.opts, role),
+		Streaming: !s.opts.noStream, StreamOut: s.render.TextWriter(), Budget: oneShotBudgetFor(opts, role),
 		ApproveEdit:    s.editApprover(ctx, role), // P2 diff-preview gate (manual code-edit turns only)
 		ApproveCommand: s.commandApprover(ctx),    // manual mode: shell commands that may change things
 		Class:          orchestrator.ClassifyGoal(role, line),
@@ -999,7 +1047,11 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 	// An interrupted/partial turn (Ctrl-C, budget, length) is folded with a
 	// marker so the next turn knows it was cut short and can resume deliberately.
 	answer := res.Answer
-	if res.Stopped {
+	auto := s.shouldAutoContinue(ctx, role, res, len(w.ToolErrors), round, s.cost+w.TotalCost-chainStart)
+	if auto {
+		s.render.Printf("%s", s.dim(fmt.Sprintf("(step limit reached while making progress — continuing on its own, round %d/%d; Ctrl-C stops it)", round+1, s.autoContinueRounds())))
+		answer += "\n\n(note: this round reached its step limit; the session continued it automatically)"
+	} else if res.Stopped {
 		reason := res.StopReason
 		if reason == "" {
 			reason = "stopped"
@@ -1028,6 +1080,9 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 		Kind: string(role), Task: truncate(line, 200), Model: w.Model,
 		Steps: res.Steps, Tokens: w.TotalTokens, Cost: w.TotalCost, OK: true, ToolErrors: w.ToolErrors,
 	})
+	if auto {
+		s.converseRound(ctx, role, autoContinueLine, round+1, chainStart)
+	}
 }
 
 // orchestrate runs a multi-step goal as one super-turn: plan → (manual gate) → execute

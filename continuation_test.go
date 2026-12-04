@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -208,5 +210,50 @@ func TestResumedTurnKeepsCarriedApply(t *testing.T) {
 	}
 	if model.nudged {
 		t.Fatal("resumed turn got an apply nudge although its carry already wrote out.txt")
+	}
+}
+
+// A code turn that runs out of steps while working resumes by itself (the
+// same carried transcript a typed "continue" gets) and finishes in one user
+// message; a round whose calls mostly failed stops and waits instead.
+func TestSessionAutoContinuesProductiveTurn(t *testing.T) {
+	root, home := t.TempDir(), t.TempDir()
+	t.Chdir(root)
+	t.Setenv("HOME", home)
+	for i := 1; i <= 10; i++ {
+		if err := os.WriteFile(filepath.Join(root, fmt.Sprintf("f%d.txt", i)), []byte("x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	model := &readerModel{}
+	deps := &orchestrator.Deps{Client: model, Tlog: telemetry.Open(home + "/t.jsonl")}
+	s := &session{deps: deps, opts: options{noStream: true, maxSteps: 3, autoCont: -1}}
+
+	s.converse(context.Background(), orchestrator.RoleCode, "survey the files")
+	if len(s.carry) != 0 {
+		t.Fatal("the auto-continued turn should have finished and cleared the carry")
+	}
+	if got := s.history[len(s.history)-1].Content; got != "Finished." {
+		t.Fatalf("last answer = %q, want the continued round's answer", got)
+	}
+	if got := s.history[len(s.history)-2].Content; got != autoContinueLine {
+		t.Fatalf("auto round recorded as %q", got)
+	}
+}
+
+func TestSessionDoesNotAutoContinueFailingTurn(t *testing.T) {
+	root, home := t.TempDir(), t.TempDir()
+	t.Chdir(root)
+	t.Setenv("HOME", home)
+	model := &readerModel{} // every read_file targets a missing file
+	deps := &orchestrator.Deps{Client: model, Tlog: telemetry.Open(home + "/t.jsonl")}
+	s := &session{deps: deps, opts: options{noStream: true, maxSteps: 3, autoCont: -1}}
+
+	s.converse(context.Background(), orchestrator.RoleCode, "survey the files")
+	if len(s.carry) == 0 {
+		t.Fatal("an error-dominated round must stop and keep its carry for the user")
+	}
+	if got := s.history[len(s.history)-2].Content; got != "survey the files" {
+		t.Fatalf("unexpected extra round: last user line %q", got)
 	}
 }

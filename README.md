@@ -120,7 +120,10 @@ A turn that stops on the step cap (`code` defaults to 100 steps, other roles to 
 output — so continuing does not re-read the tree (and the unchanged prefix is served
 from the prompt cache):
 
-- in a session, just type a follow-up (`continue`); it resumes on the same role;
+- in a session, a `code` turn that hits the step cap while making progress (it applied
+  edits, or most of its tool calls succeeded) continues on its own, up to 2 more rounds
+  (`--auto-continue N`, `0` = always stop; `--max-cost` bounds the whole message). Otherwise,
+  or after that, just type a follow-up (`continue`); it resumes on the same role;
 - a one-shot run prints `continue it with: open-agent code --resume <run_id>` (and
   `--json` reports `"resumable": true`); an optional prompt adds an instruction:
 

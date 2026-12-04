@@ -613,6 +613,7 @@ type options struct {
 	sandboxImage string
 	verbose      bool
 	maxSteps     int
+	autoCont     int // session: extra rounds a code turn may take on its own after max_steps (-1 = default)
 	maxTokens    int
 	maxCostUSD   float64
 	deadline     time.Duration
@@ -635,6 +636,7 @@ type options struct {
 // parsing (everything after it is positional, even if it starts with '-').
 func parseArgs(args []string) (options, []string, error) {
 	var o options
+	o.autoCont = -1
 	var positional []string
 	// next returns the value of a flag or an error if it's missing.
 	next := func(i *int, flag string) (string, error) {
@@ -712,6 +714,13 @@ func parseArgs(args []string) (options, []string, error) {
 			if v, err = next(&i, "--steps"); err == nil {
 				if o.maxSteps, err = strconv.Atoi(v); err != nil {
 					err = fmt.Errorf("invalid value %q for --steps", v)
+				}
+			}
+		case "--auto-continue":
+			var v string
+			if v, err = next(&i, "--auto-continue"); err == nil {
+				if o.autoCont, err = strconv.Atoi(v); err != nil || o.autoCont < 0 {
+					err = fmt.Errorf("invalid value %q for --auto-continue", v)
 				}
 			}
 		case "--max-tokens":
@@ -913,6 +922,8 @@ Flags:
   -m, --model <slug>   Override the model for a single-role run
   -v, --verbose        Show tool calls and token/cost summary
       --steps <n>      Max agent steps (default 50, code 100; for "do", global budget default 150)
+      --auto-continue <n>  Session: rounds a code turn resumes by itself after hitting the step cap
+                       while it is making progress (default 2; 0 = always stop and wait)
       --max-tokens <n> Token ceiling (do/bench/one-shot; 0 = unbounded)
       --max-cost <usd> Cost ceiling in USD (do/bench/one-shot; 0 = unbounded)
       --deadline <dur> Wall-clock ceiling, e.g. 10m (do/bench/one-shot; 0 = none)
