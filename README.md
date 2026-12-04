@@ -488,6 +488,13 @@ in-task step plan for long tasks) · `glob` · `grep` · `repo_map` ·
 `final_answer`. Code workers also get `spawn_subagent` (one-level delegation),
 `read_artifact`, and `code_consensus` (best-of-N with a cross-family judge).
 
+Code workers look things up rather than guess: an unfamiliar error or tool flag,
+the docs of a specific installed version, current facts (CVEs, advisories, release
+notes), or two failed attempts from memory send them to `web_search`. `web_fetch`
+returns a page in parts sized to the model's context window (about a sixteenth of
+it, 6k–40k characters; 12k when the window is unknown), and a cut page names the
+`start` offset of the next part.
+
 ## Security
 
 **By default `bash` runs on the host with your privileges.** Only run open-agent on

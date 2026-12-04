@@ -87,6 +87,13 @@ func SearchDDG(ctx context.Context, query string, maxResults int) (string, error
 
 // FetchPage fetches a URL and returns its text with markup stripped.
 func FetchPage(ctx context.Context, rawurl string, maxChars int) (string, error) {
+	return FetchPageFrom(ctx, rawurl, 0, maxChars)
+}
+
+// FetchPageFrom returns at most maxChars characters of a page's text starting
+// at character start; a cut page ends with a marker naming the start of the
+// next part, so a long page is read in parts rather than lost past the cut.
+func FetchPageFrom(ctx context.Context, rawurl string, start, maxChars int) (string, error) {
 	if maxChars <= 0 {
 		maxChars = 6000
 	}
@@ -101,15 +108,25 @@ func FetchPage(ctx context.Context, rawurl string, maxChars int) (string, error)
 	body = html.UnescapeString(body)
 	body = reWS.ReplaceAllString(body, " ")
 
-	fields := strings.Fields(body)
-	text := strings.Join(fields, " ")
-	if len(text) > maxChars {
-		text = text[:maxChars] + "\n…[truncated]"
-	}
-	if text == "" {
+	text := []rune(strings.Join(strings.Fields(body), " "))
+	if len(text) == 0 {
 		return "(no extractable text)", nil
 	}
-	return text, nil
+	if start < 0 {
+		start = 0
+	}
+	if start >= len(text) {
+		return fmt.Sprintf("(the page has only %d characters; start=%d is past its end)", len(text), start), nil
+	}
+	end := min(start+maxChars, len(text))
+	out := string(text[start:end])
+	if start > 0 {
+		out = fmt.Sprintf("[characters %d–%d of %d]\n", start, end, len(text)) + out
+	}
+	if end < len(text) {
+		out += fmt.Sprintf("\n…[truncated at character %d of %d — call web_fetch with start=%d to read on]", end, len(text), end)
+	}
+	return out, nil
 }
 
 // decodeDDGURL unwraps DuckDuckGo's /l/?uddg= redirect into the real URL.

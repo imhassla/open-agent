@@ -355,7 +355,13 @@ the whole run — write a large new file in parts (write_file the first part, th
 append=true for each next part). After editing, build
 and/or run tests with bash to verify. Implement the GENERAL solution: never hardcode a test's expected
 value, special-case its specific inputs, or otherwise satisfy a check without genuinely solving the task —
-a green gate on gamed code is a failure. When the task is complete and verified, call final_answer with a
+a green gate on gamed code is a failure. Look things up instead of guessing: call web_search (current,
+cited answers) and web_fetch (read the page itself; a long page continues with start) when you hit an
+error message or a tool flag you do not recognize, when you need the docs or syntax of a SPECIFIC version
+of a library, CLI or tool (check the installed version first), when the task needs current facts — CVEs,
+advisories, exploits, release notes, changed APIs — and after two attempts from memory have failed. Prefer
+the project's own docs and the official page over a forum snippet, and say in your summary what you
+looked up. When the task is complete and verified, call final_answer with a
 concise summary of what changed and the verification.`
 
 	// consensusHint steers code workers to code_consensus. Not for the lean

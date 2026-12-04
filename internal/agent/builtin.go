@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 
+	"github.com/imhassla/open-agent/internal/llm"
 	"github.com/imhassla/open-agent/internal/tools"
 )
 
@@ -27,15 +28,31 @@ func AskTools() *Registry {
 			return tools.SearchDDG(ctx, argStr(a, "query"), argInt(a, "max_results"))
 		},
 	})
-	r.Register(Tool{
-		Def: schema("web_fetch",
-			"Fetch a URL and return its cleaned text content (markup stripped). Use to read a specific page a search surfaced.",
-			obj(props{"url": str("The URL to fetch")}, "url")),
-		Handler: func(ctx context.Context, a map[string]any) (string, error) {
-			return tools.FetchPage(ctx, argStr(a, "url"), 0)
-		},
-	})
+	r.Register(WebFetchTool(llm.FetchCharsDefault))
 	return r
+}
+
+// WebFetchTool reads a page's text, maxChars characters per call; a longer
+// page is read on with start. Size maxChars to the model's window
+// (llm.FetchChars): a small page cap cut READMEs and man pages mid-way.
+func WebFetchTool(maxChars int) Tool {
+	return Tool{
+		Def: schema("web_fetch",
+			fmt.Sprintf("Fetch a URL and return its cleaned text content (markup stripped), up to %d characters per call. "+
+				"Use to read a page a search surfaced, docs, a README or a man page. A longer page ends with a marker: "+
+				"call again with start set to read the next part.", maxChars),
+			obj(props{"url": str("The URL to fetch"), "start": integer("Character offset to read from (default 0)")}, "url")),
+		Handler: func(ctx context.Context, a map[string]any) (string, error) {
+			return tools.FetchPageFrom(ctx, argStr(a, "url"), argInt(a, "start"), maxChars)
+		},
+	}
+}
+
+// RegisterWebFetch swaps web_fetch for one sized to the model's window.
+func RegisterWebFetch(r *Registry, model string) {
+	if _, ok := r.Get("web_fetch"); ok {
+		r.Register(WebFetchTool(llm.FetchChars(model)))
+	}
 }
 
 // CoreTools returns the default tool registry: web search/fetch, bash, file
@@ -52,14 +69,7 @@ func CoreTools() *Registry {
 		},
 	})
 
-	r.Register(Tool{
-		Def: schema("web_fetch",
-			"Fetch a URL and return its cleaned text content (markup stripped).",
-			obj(props{"url": str("The URL to fetch")}, "url")),
-		Handler: func(ctx context.Context, a map[string]any) (string, error) {
-			return tools.FetchPage(ctx, argStr(a, "url"), 0)
-		},
-	})
+	r.Register(WebFetchTool(llm.FetchCharsDefault))
 
 	r.Register(Tool{
 		Def: schema("bash",

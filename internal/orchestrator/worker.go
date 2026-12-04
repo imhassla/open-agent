@@ -240,6 +240,7 @@ func BuildWorker(role Role, d *Deps, o Options) (*agent.Agent, error) {
 	// approves each edit before it writes. nil ApproveEdit → no-op (one-shot/DAG/auto
 	// unchanged). Mutually exclusive with RequireApply by construction (see Options).
 	reg := RegistryFor(role, d, o.Budget, o.TaskID)
+	agent.RegisterWebFetch(reg, model)
 	var catalog *skills.Catalog
 	if role == RoleAsk || role == RoleCode || role == RoleResearch {
 		catalog = discoverSkillCatalog()

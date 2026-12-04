@@ -193,6 +193,38 @@ func SupportsImages(slug string) bool {
 	return visionModels == nil || visionModels[slug]
 }
 
+// contextLengths are the catalog's context windows in tokens (nil = the
+// catalog was never fetched).
+var contextLengths map[string]int
+
+// ContextLength is a model's context window in tokens per the live catalog,
+// 0 when unknown.
+func ContextLength(slug string) int {
+	pricingMu.RLock()
+	defer pricingMu.RUnlock()
+	return contextLengths[slug]
+}
+
+// Page sizes for web_fetch: one fetched page may take about a sixteenth of
+// the model's window (at ~3.5 characters per token), between a floor that
+// still holds a typical README section and a ceiling that keeps one page
+// from crowding out the task on million-token models.
+const (
+	FetchCharsDefault = 12000 // window unknown
+	fetchCharsMin     = 6000
+	fetchCharsMax     = 40000
+)
+
+// FetchChars is how many characters of a page web_fetch returns per call
+// for a model.
+func FetchChars(slug string) int {
+	n := ContextLength(slug)
+	if n <= 0 {
+		return FetchCharsDefault
+	}
+	return min(max(n*7/32, fetchCharsMin), fetchCharsMax)
+}
+
 // ModelLive reports whether slug is servable per the last fetched catalog.
 // Unknown = live when the catalog was never fetched (offline / fetch failed).
 func ModelLive(slug string) bool {
@@ -285,6 +317,7 @@ func RefreshPricing(ctx context.Context, c *Client) error {
 		Data []struct {
 			ID             string `json:"id"`
 			ExpirationDate string `json:"expiration_date"`
+			ContextLength  int    `json:"context_length"`
 			Architecture   struct {
 				InputModalities []string `json:"input_modalities"`
 			} `json:"architecture"`
@@ -314,8 +347,15 @@ func RefreshPricing(ctx context.Context, c *Client) error {
 				}
 			}
 		}
+		ctxLen := map[string]int{}
+		for _, m := range out.Data {
+			if m.ContextLength > 0 {
+				ctxLen[m.ID] = m.ContextLength
+			}
+		}
 		pricingMu.Lock()
 		visionModels = vision
+		contextLengths = ctxLen
 		pricingMu.Unlock()
 	}
 	pricingMu.Lock()
