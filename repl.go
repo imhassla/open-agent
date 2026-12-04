@@ -517,6 +517,12 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 	}
 	for {
 		s.setBusy(false)
+		if s.live != nil {
+			// After busy is off, so nothing typed from here on becomes a
+			// steer: messages no turn read (sent during a slash command, or
+			// after the agent's last step) run next as their own requests.
+			s.live.unreadSteer()
+		}
 		s.images = nil
 		var in inputLine
 		var ok bool
@@ -575,9 +581,6 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 		}
 		s.checkpointTurn()
 		s.turn(line)
-		if s.live != nil {
-			s.live.unreadSteer()
-		}
 	}
 	s.closeLive()
 	fmt.Fprintf(os.Stderr, "\nbye — session used %d tokens (~$%.4f)\n", s.tokens, s.cost)
@@ -1003,12 +1006,19 @@ func (s *session) shouldAutoContinue(ctx context.Context, role orchestrator.Role
 // continuation of a round that hit its step cap. chainStart is the session
 // cost before round 0, so --max-cost bounds the whole user message, not each
 // round.
+// chainCap is what is left of --max-cost for the next round of a chain that
+// has spent spent. Never <= 0 for a set cap: that would mean "no cap".
+func chainCap(maxCost, spent float64) float64 {
+	if maxCost <= 0 {
+		return maxCost
+	}
+	return max(maxCost-spent, 1e-9)
+}
+
 func (s *session) converseRound(ctx context.Context, role orchestrator.Role, line string, round int, chainStart float64) {
 	s.reconcileSkillMounts()
 	opts := s.opts
-	if opts.maxCostUSD > 0 {
-		opts.maxCostUSD -= s.cost - chainStart
-	}
+	opts.maxCostUSD = chainCap(opts.maxCostUSD, s.cost-chainStart)
 	w, err := orchestrator.BuildWorker(role, s.deps, orchestrator.Options{
 		ModelOverride: s.model, MaxSteps: s.opts.maxSteps,
 		Streaming: !s.opts.noStream, StreamOut: s.render.TextWriter(), Budget: oneShotBudgetFor(opts, role),
@@ -1044,6 +1054,11 @@ func (s *session) converseRound(ctx context.Context, role orchestrator.Role, lin
 		s.render.Printf("%s", s.dim(fmt.Sprintf("[%s · %s]", role, w.Model)))
 	}
 	res, rerr := w.Send(ctx, prompt)
+	if s.live != nil {
+		if heard := s.live.takeHeard(); len(heard) > 0 {
+			line += "\n\n(added while the turn ran: " + strings.Join(heard, " / ") + ")"
+		}
+	}
 	// Only tool-using roles carry: an ask turn gathers nothing to resume, and a
 	// carried ask role would capture a follow-up the classifier sends to code.
 	if role != orchestrator.RoleAsk && (rerr != nil || (res != nil && res.Stopped)) {
@@ -1124,7 +1139,10 @@ func (s *session) converseRound(ctx context.Context, role orchestrator.Role, lin
 		Kind: string(role), Task: truncate(line, 200), Model: w.Model,
 		Steps: res.Steps, Tokens: w.TotalTokens, Cost: w.TotalCost, OK: true, ToolErrors: w.ToolErrors,
 	})
-	if auto {
+	// Re-check after the fold: compacting the history charges the session,
+	// and a round whose remaining cap is spent would run unbounded (a budget
+	// of <= 0 means no cap). Esc during the fold stops here too.
+	if auto && ctx.Err() == nil && (s.opts.maxCostUSD <= 0 || s.cost-chainStart < s.opts.maxCostUSD) {
 		s.converseRound(ctx, role, autoContinueLine, round+1, chainStart)
 	}
 }

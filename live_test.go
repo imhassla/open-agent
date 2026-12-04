@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/imhassla/open-agent/internal/lineedit"
+	"github.com/imhassla/open-agent/internal/orchestrator"
 	"github.com/imhassla/open-agent/internal/screen"
 )
 
@@ -85,5 +86,41 @@ func TestWordWrap(t *testing.T) {
 	}
 	if got := wordWrap(strings.Repeat("x", 25), 10); len(got) != 3 {
 		t.Fatalf("long word = %q", got)
+	}
+}
+
+// Compaction between auto rounds can push a chain past --max-cost; the next
+// round must get a spent budget, not an unbounded one.
+func TestChainCapNeverUnbounds(t *testing.T) {
+	b := oneShotBudgetFor(options{maxCostUSD: chainCap(0.05, 0.0512)}, orchestrator.RoleCode)
+	b.Charge(1000, 0.01)
+	if ex, _ := b.Exhausted(); !ex {
+		t.Fatal("a chain past its cap got an unbounded round")
+	}
+	if chainCap(0, 3) != 0 {
+		t.Fatal("no cap must stay no cap")
+	}
+}
+
+// Messages the turn read are kept for its history; ones it did not read run
+// next; a prompt waiting when input ends gets the error, not a hang.
+func TestLiveSteerBookkeeping(t *testing.T) {
+	s, lv := newTestLive(t)
+	s.setBusy(true)
+	lv.route(lineedit.Result{Text: "use port 8080", Display: "use port 8080"})
+	if got := lv.takeSteer(); len(got) != 1 {
+		t.Fatalf("steer = %q", got)
+	}
+	lv.route(lineedit.Result{Text: "and log it", Display: "and log it"})
+	if heard := lv.takeHeard(); len(heard) != 1 || heard[0] != "use port 8080" {
+		t.Fatalf("heard = %q", heard)
+	}
+	if heard := lv.takeHeard(); heard != nil {
+		t.Fatalf("heard twice: %q", heard)
+	}
+	s.setBusy(false)
+	lv.unreadSteer()
+	if r := lv.next(); r.res.Text != "and log it" {
+		t.Fatalf("unread steer = %q, want it queued", r.res.Text)
 	}
 }

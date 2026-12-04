@@ -174,6 +174,10 @@ func DockerAvailable() bool {
 // kill the whole tree — background jobs (`&`), pipelines and subshells — not just
 // the top-level shell. Without this a leaked child keeps the output pipe open and
 // the wait blocks long past the deadline (the "hangs after timeout_sec" bug).
+//
+// Not a new session (Setsid): the command keeps the controlling terminal, so
+// sudo finds the credentials the user cached in it (`sudo -v` before a Kali
+// session) — without a terminal every sudo would need NOPASSWD.
 func groupCmd(cctx context.Context, dir, name string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(cctx, name, args...)
 	cmd.Dir = dir // empty => inherit the process working directory

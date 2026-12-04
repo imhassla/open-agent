@@ -2,9 +2,11 @@ package screen
 
 import (
 	"fmt"
+	"io"
 	"math/rand"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/imhassla/open-agent/internal/vtest"
 )
@@ -120,4 +122,50 @@ func stripSGR(s string) string {
 		}
 	})
 	return b.String()
+}
+
+// A huge line without a newline and a long progress bar stay cheap: the
+// partial line is kept short, and what the screen shows is unchanged.
+func TestScreenLongPartialStaysShort(t *testing.T) {
+	pane := func(int, int) Pane { return Pane{Rows: []string{"› "}, CursorRow: 0, CursorCol: 2} }
+	fast := New(io.Discard, func() int { return 40 }, func() int { return 30 }, pane)
+	start := time.Now()
+	for i := 0; i < 4096; i++ {
+		fast.Write([]byte(fmt.Sprintf("\rprogress %d%%", i)))
+	}
+	for i := 0; i < 4096; i++ {
+		fast.Write([]byte(strings.Repeat("y", 128)))
+	}
+	if len(fast.partial) > maxPartial+128 {
+		t.Fatalf("partial grew to %d bytes", len(fast.partial))
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("took %v", d)
+	}
+	fast.Close()
+
+	v := vtest.New(40, 30)
+	s := New(termBuf{v}, func() int { return 40 }, func() int { return 30 }, pane)
+	defer s.Close()
+	for i := 0; i < 50; i++ {
+		s.Write([]byte(fmt.Sprintf("\rprogress %d%%", i)))
+	}
+	s.Write([]byte("\n"))
+	for i := 0; i < 40; i++ {
+		s.Write([]byte(strings.Repeat("y", 128)))
+	}
+	s.Write([]byte("\nend\n"))
+	if got := strings.TrimSpace(v.Row(v.R - 1)); got != "end" {
+		t.Fatalf("row above the pane = %q", got)
+	}
+	if got := strings.TrimSpace(v.Row(v.R - 2)); got != strings.Repeat("y", 40) {
+		t.Fatalf("wrapped tail row = %q", got)
+	}
+	for r := 0; r < v.R; r++ {
+		if strings.HasPrefix(v.Row(r), "progress") {
+			if got := strings.TrimSpace(v.Row(r)); got != "progress 49%" {
+				t.Fatalf("progress row = %q", got)
+			}
+		}
+	}
 }

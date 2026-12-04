@@ -97,6 +97,9 @@ type Editor struct {
 	Render func(rows []string, crow, ccol int)
 	// OnClear handles Ctrl-L when set (the pane owner clears the screen).
 	OnClear func()
+	// OnSuspend handles Ctrl-Z when set: with the terminal in raw mode for
+	// the whole session the key reaches the editor instead of the kernel.
+	OnSuspend func()
 	// OnTab, when set and true, makes Tab submit the input as Queued (Tab
 	// still completes a slash command).
 	OnTab func() bool
@@ -374,6 +377,10 @@ func (e *Editor) control(c rune) (bool, Result, error) {
 				continue
 			}
 			e.insert(r)
+		}
+	case 'z':
+		if e.OnSuspend != nil {
+			e.OnSuspend()
 		}
 	case 'l':
 		if e.OnClear != nil {

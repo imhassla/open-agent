@@ -25,6 +25,9 @@ type live struct {
 	s       *session
 	scr     *screen.Screen
 	unRaw   func()
+	rawMu   sync.Mutex // unRaw, rawOff (Ctrl-Z swaps raw mode off and on)
+	rawOff  bool       // closeLive ran: never take raw mode again
+	term    *os.File
 	closing sync.Once
 
 	mu     sync.Mutex
@@ -37,6 +40,7 @@ type live struct {
 	answer chan inputLine
 	queue  []liveRequest // messages waiting for the turn to end
 	steer  []string      // messages for the running agent, not yet read
+	heard  []string      // steer messages the running turn has read (folded into its history)
 	wake   chan struct{}
 }
 
@@ -66,6 +70,7 @@ func (s *session) startLive() error {
 		return err
 	}
 	liveTerm = term
+	lv.term = term
 	lv.unRaw = lineedit.EnterRaw(int(os.Stdin.Fd()), func(x string) { io.WriteString(term, x) })
 	s.live = lv
 
@@ -76,6 +81,7 @@ func (s *session) startLive() error {
 	ed.Height = func() int { return max(termHeight()-8, 4) }
 	ed.Render = lv.setEditor
 	ed.OnClear = lv.scr.Clear
+	ed.OnSuspend = lv.suspend
 	ed.OnTab = s.isBusy
 	ed.OnEsc = func() bool {
 		if s.isBusy() {
@@ -87,13 +93,15 @@ func (s *session) startLive() error {
 	ed.EditQueued = lv.takeBackQueued
 	s.editor = ed
 
-	s.render = ui.New(ui.Options{Out: os.Stdout, Err: os.Stderr, TTY: true, Color: s.color,
+	out := lv.scr.Writer()
+	s.render = ui.New(ui.Options{Out: out, Err: out, TTY: true, Color: s.color,
 		Verbose: s.opts.verbose, Width: termWidth, Hint: "/show <#>",
 		Live: lv.setStatus, InterruptHint: "esc to interrupt"})
 
 	winch := make(chan os.Signal, 1)
 	signal.Notify(winch, syscall.SIGWINCH)
 	go func() {
+		defer s.restoreOnPanic()
 		for range winch {
 			lv.scr.Invalidate()
 		}
@@ -113,8 +121,37 @@ func (s *session) closeLive() {
 	lv.closing.Do(func() {
 		lv.scr.Close()
 		liveTerm = nil
+		lv.rawMu.Lock()
 		lv.unRaw()
+		lv.rawOff = true
+		lv.rawMu.Unlock()
 	})
+}
+
+// restoreOnPanic gives the terminal back before a panic on one of the live
+// session's goroutines ends the program: otherwise the shell is left in raw
+// mode (no echo, no line editing) with the cursor hidden.
+func (s *session) restoreOnPanic() {
+	if p := recover(); p != nil {
+		s.closeLive()
+		panic(p)
+	}
+}
+
+// suspend is Ctrl-Z: raw mode keeps the kernel from stopping the program on
+// the key, so it puts the terminal back, stops itself the way the key would,
+// and takes the terminal again once the shell resumes it (fg).
+func (lv *live) suspend() {
+	lv.rawMu.Lock()
+	defer lv.rawMu.Unlock()
+	if lv.rawOff {
+		return
+	}
+	lv.scr.Suspend()
+	lv.unRaw()
+	_ = syscall.Kill(syscall.Getpid(), syscall.SIGTSTP) // returns once continued
+	lv.unRaw = lineedit.EnterRaw(int(os.Stdin.Fd()), func(x string) { io.WriteString(lv.term, x) })
+	lv.scr.Resume()
 }
 
 // --- pane --------------------------------------------------------------------
@@ -225,6 +262,7 @@ func (lv *live) style(code, t string) string {
 
 // inputLoop runs the editor for the whole session and routes each input.
 func (lv *live) inputLoop() {
+	defer lv.s.restoreOnPanic()
 	for {
 		res, err := lv.s.editor.ReadLine("")
 		switch {
@@ -235,6 +273,12 @@ func (lv *live) inputLoop() {
 			if errors.Is(err, io.EOF) && lv.s.isBusy() && !lv.s.tty.closed.Load() {
 				continue // Ctrl-D mid-turn: not a request to quit the session
 			}
+			lv.mu.Lock()
+			if ch := lv.answer; ch != nil { // a prompt waiting for an answer that cannot come
+				lv.answer = nil
+				ch <- inputLine{err: err}
+			}
+			lv.mu.Unlock()
 			lv.enqueue(liveRequest{err: err})
 			return
 		}
@@ -334,6 +378,18 @@ func (lv *live) takeSteer() []string {
 	defer lv.mu.Unlock()
 	out := lv.steer
 	lv.steer = nil
+	lv.heard = append(lv.heard, out...)
+	return out
+}
+
+// takeHeard returns the steer messages the turn read, for its history: the
+// carried transcript has them, but the folded dialog that later turns see
+// would otherwise keep only the request that started it.
+func (lv *live) takeHeard() []string {
+	lv.mu.Lock()
+	defer lv.mu.Unlock()
+	out := lv.heard
+	lv.heard = nil
 	return out
 }
 

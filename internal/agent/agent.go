@@ -916,7 +916,7 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) llm.Message {
 	start := time.Now()
 	snaps := a.snapshotEditTargets(tc)
 	var run toolRun
-	msg := a.dispatchCall(ctx, tc, &run)
+	msg := a.dispatchSafely(ctx, tc, &run)
 	if errors.Is(ctx.Err(), context.Canceled) {
 		// Without this a command killed by Ctrl-C reads like any failure, and a
 		// continued turn re-runs it — straight back into what the user stopped.
@@ -934,6 +934,20 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) llm.Message {
 	}
 	a.emit(event.Event{Kind: "toolres", TaskID: a.Label, Model: a.Model, Text: run.note, Tool: det})
 	return msg
+}
+
+// dispatchSafely is dispatchCall with a tool's panic turned into that call's
+// error: the tool runs on its own goroutine, where a panic would kill the
+// whole process — mid-session, with the terminal still in raw mode.
+func (a *Agent) dispatchSafely(ctx context.Context, tc llm.ToolCall, run *toolRun) (msg llm.Message) {
+	defer func() {
+		if p := recover(); p != nil {
+			text := fmt.Sprintf("ERROR: the %s tool crashed (%v) — a bug in the tool, not in your call; get the result another way", tc.Function.Name, p)
+			run.err, run.note, run.output = true, tc.Function.Name+" crashed", text
+			msg = llm.Message{Role: "tool", ToolCallID: tc.ID, Name: tc.Function.Name, Content: text}
+		}
+	}()
+	return a.dispatchCall(ctx, tc, run)
 }
 
 func (a *Agent) dispatchCall(ctx context.Context, tc llm.ToolCall, run *toolRun) llm.Message {

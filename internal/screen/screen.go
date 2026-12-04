@@ -47,12 +47,15 @@ type Screen struct {
 	cursorCol int
 	lastCols  int
 	closed    bool
+	paused    bool // Suspend: output goes up as plain lines, no pane
 
 	dirty chan struct{}
 	stop  chan struct{}
 	done  chan struct{}
 
 	restoreCapture func()
+	capMu          sync.RWMutex
+	capW           *os.File // the capture pipe's write end while Capture is on
 }
 
 // New draws pane under the output written to it, on out (the terminal).
@@ -103,6 +106,10 @@ func (s *Screen) Refresh() {
 	}
 }
 
+// maxPartial is the size past which an unterminated output line is moved to
+// the scrollback row by row.
+const maxPartial = 2 << 10
+
 // Write commits whole lines of p above the pane and keeps the rest as the
 // pane's leading partial row.
 func (s *Screen) Write(p []byte) (int, error) {
@@ -118,6 +125,18 @@ func (s *Screen) Write(p []byte) (int, error) {
 	} else {
 		s.partial = text
 	}
+	// Keep the partial line short, or every write re-wraps all of it: a
+	// progress bar rewritten with "\r" shows only its last state (a "\r" at
+	// the very end may be half of "\r\n", so it stays), and a line too long
+	// for one screen moves its full rows to the scrollback.
+	if i := strings.LastIndexByte(s.partial[:max(len(s.partial)-1, 0)], '\r'); i >= 0 {
+		s.partial = s.partial[i+1:]
+	}
+	if len(s.partial) > maxPartial {
+		rows := Wrap(s.partial, s.cols())
+		committed += strings.Join(rows[:len(rows)-1], "\n") + "\n"
+		s.partial = rows[len(rows)-1]
+	}
 	s.draw(committed)
 	return len(p), nil
 }
@@ -131,6 +150,30 @@ func (s *Screen) Clear() {
 	}
 	io.WriteString(s.out, "\x1b[H\x1b[2J")
 	s.widths, s.cursorRow, s.cursorCol = nil, 0, 0
+	s.draw("")
+}
+
+// Suspend erases the pane and shows the cursor before the program stops
+// (Ctrl-Z); output meanwhile is written plainly. Resume draws the pane again
+// wherever the cursor is then.
+func (s *Screen) Suspend() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.paused {
+		return
+	}
+	io.WriteString(s.out, s.erase(s.cols())+"\x1b[?25h")
+	s.widths, s.cursorRow, s.cursorCol, s.paused = nil, 0, 0, true
+}
+
+// Resume ends Suspend.
+func (s *Screen) Resume() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || !s.paused {
+		return
+	}
+	s.paused = false
 	s.draw("")
 }
 
@@ -202,6 +245,10 @@ func (s *Screen) erase(cols int) string {
 // draw erases the region, writes committed output, and draws the partial
 // line and the pane, leaving the cursor where the pane asks.
 func (s *Screen) draw(committed string) {
+	if s.paused {
+		io.WriteString(s.out, strings.ReplaceAll(strings.ReplaceAll(committed, "\r\n", "\n"), "\n", "\x1b[0m\r\n"))
+		return
+	}
 	cols, maxRows := s.cols(), s.rows()-1
 	var b strings.Builder
 	b.WriteString("\x1b[?2026h") // synchronized update: no flicker where supported
@@ -286,6 +333,9 @@ func (s *Screen) Capture() error {
 	}
 	oldOut, oldErr := os.Stdout, os.Stderr
 	os.Stdout, os.Stderr = w, w
+	s.capMu.Lock()
+	s.capW = w
+	s.capMu.Unlock()
 	log.SetOutput(w)
 	drained := make(chan struct{})
 	go func() {
@@ -304,7 +354,10 @@ func (s *Screen) Capture() error {
 	s.restoreCapture = func() {
 		os.Stdout, os.Stderr = oldOut, oldErr
 		log.SetOutput(oldErr)
+		s.capMu.Lock()
+		s.capW = nil
 		w.Close()
+		s.capMu.Unlock()
 		select {
 		case <-drained:
 		case <-time.After(time.Second):
@@ -312,6 +365,25 @@ func (s *Screen) Capture() error {
 		r.Close()
 	}
 	return nil
+}
+
+// Writer writes into the capture pipe while Capture is on — in order with
+// everything else printed — and straight to the screen after Close, so a
+// late write (a turn still streaming when the session quits) is not lost on
+// a closed pipe.
+func (s *Screen) Writer() io.Writer { return capWriter{s} }
+
+type capWriter struct{ s *Screen }
+
+func (c capWriter) Write(p []byte) (int, error) {
+	c.s.capMu.RLock()
+	w := c.s.capW
+	if w != nil {
+		defer c.s.capMu.RUnlock()
+		return w.Write(p)
+	}
+	c.s.capMu.RUnlock()
+	return c.s.Write(p)
 }
 
 // Width is the display width of a styled string (escape sequences take no
