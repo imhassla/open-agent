@@ -50,6 +50,8 @@ type session struct {
 	carry       []llm.Message
 	carryRole   orchestrator.Role
 	carryReason string            // why the carried turn stopped (agent.ContinuationNoteFor)
+	goal        string            // the request a run of "continue" turns is working on (see converseRound)
+	carryModel  string            // the model the carried turn ran on (continuing keeps it: see converseRound)
 	pin         orchestrator.Role // "" = auto-classify each turn; else force this role
 	manual      bool              // manual-first plan-approval gate (orchestrate turns)
 	model       string            // model override ("" = #17 router / family default)
@@ -487,7 +489,7 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 		if st, ok := loadSession(); ok {
 			s.history = st.History
 			s.tokens, s.cost = st.Tokens, st.Cost
-			s.carry, s.carryRole, s.carryReason = st.Carry, orchestrator.Role(st.CarryRole), st.CarryReason
+			s.carry, s.carryRole, s.carryReason, s.goal, s.carryModel = st.Carry, orchestrator.Role(st.CarryRole), st.CarryReason, st.Goal, st.CarryModel
 			s.restoreSettings(st.Settings, pin)
 			fmt.Fprintf(os.Stderr, "continuing previous session (%d exchange(s), ~$%.4f so far)\n", len(st.History)/2, st.Cost)
 		} else {
@@ -898,7 +900,7 @@ func (s *session) restoreSettings(st *sessionSettings, pin orchestrator.Role) {
 
 // dropCarry forgets a cut-short turn's transcript (the next turn starts from
 // the folded dialog).
-func (s *session) dropCarry() { s.carry, s.carryRole, s.carryReason = nil, "", "" }
+func (s *session) dropCarry() { s.carry, s.carryRole, s.carryReason, s.carryModel = nil, "", "", "" }
 
 // beginTurn starts the UI's turn (status line) and returns the func that ends
 // it with this turn's spend in the footer.
@@ -1006,6 +1008,17 @@ func (s *session) shouldAutoContinue(ctx context.Context, role orchestrator.Role
 // continuation of a round that hit its step cap. chainStart is the session
 // cost before round 0, so --max-cost bounds the whole user message, not each
 // round.
+// carryKeepsModel reports whether a turn that stopped for reason should be
+// continued on the same model: yes when it ran out of room (steps, budget,
+// time) or was interrupted, no when the model itself failed.
+func carryKeepsModel(reason string) bool {
+	switch {
+	case reason == "repetition", reason == "no_action", strings.HasPrefix(reason, "stuck"), strings.HasPrefix(reason, "error"):
+		return false
+	}
+	return true
+}
+
 // chainCap is what is left of --max-cost for the next round of a chain that
 // has spent spent. Never <= 0 for a set cap: that would mean "no cap".
 func chainCap(maxCost, spent float64) float64 {
@@ -1019,15 +1032,36 @@ func (s *session) converseRound(ctx context.Context, role orchestrator.Role, lin
 	s.reconcileSkillMounts()
 	opts := s.opts
 	opts.maxCostUSD = chainCap(opts.maxCostUSD, s.cost-chainStart)
+	// The goal is the request the work started from. "continue" (typed, or
+	// an auto round) and a follow-up inside a carried turn keep it: recall,
+	// routing class and the continued prompt use it rather than the word
+	// "continue", and compaction keeps it verbatim (it is in the request).
+	willContinue := len(s.carry) > 0 && s.carryRole == role
+	if !willContinue && line != autoContinueLine && !reContinue.MatchString(line) {
+		s.goal = line
+	}
+	task := line
+	if s.goal != "" && (willContinue || line == autoContinueLine || reContinue.MatchString(line)) {
+		task = s.goal
+	}
+	// Continuing a carried turn stays on its model: a router re-pick changes
+	// the system prompt, so the whole carried transcript misses the prompt
+	// cache and is billed in full again, every round of a long task. A turn
+	// that stopped because the model failed (a loop, a guard, an error) is
+	// left to the router, which may pick a better one.
+	model := s.model
+	if model == "" && willContinue && s.carryModel != "" && carryKeepsModel(s.carryReason) {
+		model = s.carryModel
+	}
 	w, err := orchestrator.BuildWorker(role, s.deps, orchestrator.Options{
-		ModelOverride: s.model, MaxSteps: s.opts.maxSteps,
+		ModelOverride: model, MaxSteps: s.opts.maxSteps,
 		Streaming: !s.opts.noStream, StreamOut: s.render.TextWriter(), Budget: oneShotBudgetFor(opts, role),
 		ApproveEdit:    s.editApprover(ctx, role), // P2 diff-preview gate (manual code-edit turns only)
 		ApproveCommand: s.commandApprover(ctx),    // manual mode: shell commands that may change things
-		Class:          orchestrator.ClassifyGoal(role, line),
+		Class:          orchestrator.ClassifyGoal(role, task),
 		ProgressNotes:  s.render.Interactive(),
 		GuardRecovery:  true,
-		Task:           line, // relevant memory is injected up front, not fetched with a step
+		Task:           task, // relevant memory is injected up front, not fetched with a step
 		Steer:          s.steerHook(),
 	})
 	if err != nil {
@@ -1040,11 +1074,14 @@ func (s *session) converseRound(ctx context.Context, role orchestrator.Role, lin
 	s.lastModel = w.Model
 	s.lastRole = role
 	prompt := line
-	prevCarry, prevRole, prevReason := s.carry, s.carryRole, s.carryReason
+	prevCarry, prevRole, prevReason, prevModel := s.carry, s.carryRole, s.carryReason, s.carryModel
 	continuing := len(s.carry) > 0 && s.carryRole == role
 	if continuing {
 		w.LoadHistory(s.carry)
 		prompt = agent.ContinuationNoteFor(s.carryReason) + line
+		if s.goal != "" && s.goal != line {
+			prompt = agent.ContinuationNoteFor(s.carryReason) + "Task being continued: " + truncate(s.goal, 600) + "\n\n" + line
+		}
 		s.render.Printf("%s", s.dim("(keeping the previous turn's full context)"))
 	} else {
 		w.LoadHistory(s.history)
@@ -1063,7 +1100,7 @@ func (s *session) converseRound(ctx context.Context, role orchestrator.Role, lin
 	// carried ask role would capture a follow-up the classifier sends to code.
 	if role != orchestrator.RoleAsk && (rerr != nil || (res != nil && res.Stopped)) {
 		if t := w.Transcript(); len(t) > 0 {
-			s.carry, s.carryRole = t, role
+			s.carry, s.carryRole, s.carryModel = t, role, w.Model
 			if rerr != nil {
 				s.carryReason = "error: " + truncate(rerr.Error(), 160)
 			} else {
@@ -1074,7 +1111,7 @@ func (s *session) converseRound(ctx context.Context, role orchestrator.Role, lin
 			// still thinking): nothing new to carry, but the context being
 			// continued is still the right one — dropping it here made the
 			// next "continue" start over from the folded dialog.
-			s.carry, s.carryRole, s.carryReason = prevCarry, prevRole, prevReason
+			s.carry, s.carryRole, s.carryReason, s.carryModel = prevCarry, prevRole, prevReason, prevModel
 		}
 	}
 	if rerr != nil {
@@ -1450,6 +1487,7 @@ func (s *session) slash(line string) bool {
 	case "/reset":
 		s.history = nil
 		s.dropCarry()
+		s.goal = ""
 		s.reconcileSkillMounts()
 		_ = saveSession(s)
 		fmt.Println("(conversation history cleared)")

@@ -117,3 +117,26 @@ func remainingPlan(items []todoItem) string {
 	}
 	return b.String()
 }
+
+// parseRenderedTodos reads a plan back from its rendered form (renderTodos), so a
+// worker that continues a carried transcript starts with the plan the
+// previous round left — not with none, which dropped the "remaining plan"
+// from partial answers and compaction summaries after the first continue.
+// ok is false when text is not a rendered plan.
+func parseRenderedTodos(text string) (items []todoItem, ok bool) {
+	if strings.HasPrefix(text, "(todo list cleared)") {
+		return nil, true
+	}
+	if !strings.HasPrefix(text, "Plan (") {
+		return nil, false
+	}
+	for _, line := range strings.Split(text, "\n")[1:] {
+		line = strings.TrimSpace(line)
+		for mark, status := range map[string]string{"☑": "done", "▶": "in_progress", "☐": "pending"} {
+			if rest, found := strings.CutPrefix(line, mark+" "); found && strings.TrimSpace(rest) != "" {
+				items = append(items, todoItem{Content: strings.TrimSpace(rest), Status: status})
+			}
+		}
+	}
+	return items, len(items) > 0
+}

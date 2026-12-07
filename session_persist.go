@@ -30,6 +30,10 @@ type sessionState struct {
 	CarryRole string        `json:"carry_role,omitempty"`
 	// CarryReason is why that turn stopped (see agent.ContinuationNoteFor).
 	CarryReason string `json:"carry_reason,omitempty"`
+	// Goal is the request the carried work started from (session.goal).
+	Goal string `json:"goal,omitempty"`
+	// CarryModel is the model the carried turn ran on (session.carryModel).
+	CarryModel string `json:"carry_model,omitempty"`
 	// Settings are the session's /commands state, restored by --continue.
 	Settings *sessionSettings `json:"settings,omitempty"`
 }
@@ -49,7 +53,7 @@ type sessionSettings struct {
 // failure must never break the live session, so the error is returned for the
 // caller to ignore (or log) rather than surfaced to the user mid-turn.
 func saveSession(s *session) error {
-	st := sessionState{History: s.history, Tokens: s.tokens, Cost: s.cost, Carry: s.carry, CarryRole: string(s.carryRole), CarryReason: s.carryReason,
+	st := sessionState{History: s.history, Tokens: s.tokens, Cost: s.cost, Carry: s.carry, CarryRole: string(s.carryRole), CarryReason: s.carryReason, Goal: s.goal, CarryModel: s.carryModel,
 		Settings: &sessionSettings{Pin: string(s.pin), Auto: !s.manual && stdinIsTTY(), Model: s.model, Verbose: s.render.Verbose()}}
 	if s.deps != nil {
 		st.Settings.Family, st.Settings.NoRoute = string(s.deps.Family), !s.deps.Routing

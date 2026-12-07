@@ -179,6 +179,17 @@ func (a *Agent) LoadHistory(prior []llm.Message) {
 		a.msgs = append(a.msgs, llm.Message{Role: "user", Content: a.Preamble})
 	}
 	a.msgs = append(a.msgs, prior...)
+	a.todoMu.Lock()
+	a.todos = nil
+	for i := len(prior) - 1; i >= 0; i-- {
+		if m := prior[i]; m.Role == "tool" && m.Name == "todo_write" {
+			if items, ok := parseRenderedTodos(m.Content); ok {
+				a.todos = items
+				break
+			}
+		}
+	}
+	a.todoMu.Unlock()
 	a.carriedApplied = false
 	for _, m := range prior {
 		if m.Role != "tool" || a.Registry == nil || strings.HasPrefix(m.Content, "ERROR:") {
@@ -727,7 +738,10 @@ func (a *Agent) bestPartialAnswer() (string, bool) {
 	}
 	for i := len(msgs) - 1; i >= 0; i-- {
 		if msgs[i].Role == "tool" && strings.TrimSpace(msgs[i].Content) != "" {
-			return "(stopped before a final answer; last tool output below)\n\n" + msgs[i].Content, false
+			// Capped: the answer is folded into the session history, which a
+			// 64 KB command output would push into a paid compaction every
+			// round (the full output stays in the carried transcript).
+			return "(stopped before a final answer; last tool output below)\n\n" + truncate(msgs[i].Content, 4000), false
 		}
 	}
 	return "(stopped before producing any output)", false
@@ -1030,11 +1044,24 @@ func (a *Agent) dispatchCall(ctx context.Context, tc llm.ToolCall, run *toolRun)
 	if err != nil {
 		// Tool errors are the diagnostic gold in a trace: record them verbatim
 		// (truncated) so replay shows WHY a worker burned steps.
-		fail(tc.Function.Name+" ERROR: "+truncate(err.Error(), 160), "ERROR: "+err.Error())
+		errText := fmt.Sprintf("ERROR: %v", err)
+		// A command that timed out still printed results until then (a
+		// scan's hosts so far): dropping them wastes the whole run. The loop
+		// guards fingerprint the error alone — partial output differs on
+		// every retry and would hide a command that times out every time.
+		partial := ""
+		if strings.TrimSpace(res) != "" {
+			partial = "\n--- output before the error ---\n" + res
+		}
+		fail(tc.Function.Name+" ERROR: "+truncate(err.Error(), 160), errText+partial)
 		// noteStuck sees the RAW error (its fingerprint must not include
 		// noteRepeat's changing "#N suppressed" text); noteRepeat then dedups
 		// byte-identical calls on top.
-		return reply(a.guardResult(tc.Function.Name, tc.Function.Arguments, fmt.Sprintf("ERROR: %v", err)))
+		out := a.guardResult(tc.Function.Name, tc.Function.Arguments, errText)
+		if strings.HasPrefix(out, errText) {
+			out += partial
+		}
+		return reply(out)
 	}
 	// Result size feeds token-bloat diagnosis (an oversized read shows up here).
 	// Informational web tools also record a short PREVIEW: research-quality

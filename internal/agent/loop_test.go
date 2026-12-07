@@ -228,3 +228,51 @@ func TestCompactKeepsTheGoal(t *testing.T) {
 		t.Fatal("repeat memory survived compaction")
 	}
 }
+
+// A tool that fails after printing (a command that timed out) passes its
+// output on with the error.
+func TestToolErrorKeepsPartialOutput(t *testing.T) {
+	reg := NewRegistry()
+	reg.Register(Tool{Def: schema("scan", "s", obj(props{})), Handler: func(context.Context, map[string]any) (string, error) {
+		return "host 10.0.0.5 up\nhost 10.0.0.9 up", fmt.Errorf("command timed out after 30s")
+	}})
+	d := &optsDoer{fn: func(call int) *llm.Response {
+		if call == 0 {
+			return &llm.Response{Message: llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "c1", Type: "function", Function: llm.FunctionCall{Name: "scan", Arguments: "{}"}}}}}
+		}
+		return &llm.Response{Message: llm.Message{Role: "assistant", Content: "done"}}
+	}}
+	a := &Agent{Client: d, Registry: reg, MaxSteps: 4}
+	if _, err := a.Run(context.Background(), "scan"); err != nil {
+		t.Fatal(err)
+	}
+	got := d.got[1][len(d.got[1])-1].Content
+	if !strings.HasPrefix(got, "ERROR: command timed out") || !strings.Contains(got, "host 10.0.0.9 up") {
+		t.Fatalf("tool result = %q", got)
+	}
+}
+
+// A transcript over MaxCarryBytes is carried as the model last saw it — old
+// large tool results elided — instead of being dropped.
+func TestOversizedTranscriptIsCarriedElided(t *testing.T) {
+	var prior []llm.Message
+	for i := range 160 {
+		id := fmt.Sprintf("c%d", i)
+		prior = append(prior,
+			llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: id, Function: llm.FunctionCall{Name: "bash", Arguments: fmt.Sprintf(`{"command":"scan %d"}`, i)}}}},
+			llm.Message{Role: "tool", ToolCallID: id, Name: "bash", Content: strings.Repeat("open port\n", 400)})
+	}
+	if wireBytes(prior) <= MaxCarryBytes {
+		t.Fatal("test transcript is not oversized")
+	}
+	a := &Agent{System: "s"}
+	a.LoadHistory(prior)
+	a.toolResultsThisSend = 1
+	got := a.Transcript()
+	if got == nil {
+		t.Fatal("an oversized transcript that elides under the cap was dropped")
+	}
+	if wireBytes(got) > MaxCarryBytes || !strings.HasPrefix(got[1].Content, stubPrefix) || got[len(got)-1].Content != prior[len(prior)-1].Content {
+		t.Fatalf("carry = %d bytes, first result %.60q", wireBytes(got), got[1].Content)
+	}
+}

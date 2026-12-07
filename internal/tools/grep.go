@@ -2,6 +2,7 @@ package tools
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io/fs"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // Glob returns paths matching the pattern. A "**/" segment matches any depth
@@ -42,8 +44,18 @@ func Glob(pattern string) ([]string, error) {
 	return out, err
 }
 
+// Grep output bounds: grep results stay in the context like any tool result,
+// and one match in a minified bundle (a 400 KB line) or a binary file used
+// to flood it for the rest of a long run.
+const (
+	grepLineMax  = 300
+	grepTotalMax = 32 << 10
+)
+
 // Grep walks root and returns up to max "path:line:text" matches of the regex,
-// skipping VCS/dependency noise directories.
+// skipping VCS/dependency noise directories. A binary file (a NUL byte in its
+// first 8 KB: a pcap, a core dump) is reported as matching, not dumped; long
+// lines and the whole output are capped.
 func Grep(ctx context.Context, pattern, root string, max int) (string, error) {
 	if max <= 0 {
 		max = 100
@@ -74,17 +86,32 @@ func Grep(ctx context.Context, pattern, root string, max int) (string, error) {
 			return nil
 		}
 		defer f.Close()
-		sc := bufio.NewScanner(f)
+		br := bufio.NewReaderSize(f, 64*1024)
+		head, _ := br.Peek(8 << 10)
+		binary := bytes.IndexByte(head, 0) >= 0
+		sc := bufio.NewScanner(br)
 		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 		ln := 0
 		for sc.Scan() {
 			ln++
-			if re.MatchString(sc.Text()) {
-				fmt.Fprintf(&b, "%s:%d:%s\n", p, ln, strings.TrimSpace(sc.Text()))
-				count++
-				if count >= max {
-					return filepath.SkipAll
+			if !re.Match(sc.Bytes()) {
+				continue
+			}
+			if binary {
+				fmt.Fprintf(&b, "%s: binary file matches (first at line %d; use strings/xxd/tshark to look inside)\n", p, ln)
+			} else {
+				line := strings.TrimSpace(sc.Text())
+				if len(line) > grepLineMax {
+					line = clipBytes(line, grepLineMax) + fmt.Sprintf(" …[line is %d bytes]", len(sc.Text()))
 				}
+				fmt.Fprintf(&b, "%s:%d:%s\n", p, ln, line)
+			}
+			count++
+			if count >= max || b.Len() >= grepTotalMax {
+				return filepath.SkipAll
+			}
+			if binary {
+				break
 			}
 		}
 		if err := sc.Err(); err != nil {
@@ -104,6 +131,8 @@ func Grep(ctx context.Context, pattern, root string, max int) (string, error) {
 	}
 	if count >= max {
 		res += fmt.Sprintf("\n…[capped at %d matches]", max)
+	} else if b.Len() >= grepTotalMax {
+		res += fmt.Sprintf("\n…[output capped at %d KB after %d matches — narrow the pattern or the path]", grepTotalMax>>10, count)
 	}
 	if len(skipped) > 0 {
 		res += "\n…[warnings]"
@@ -124,4 +153,15 @@ func skipNoise(root, p string, d fs.DirEntry) error {
 		return filepath.SkipDir
 	}
 	return nil
+}
+
+// clipBytes cuts s to at most n bytes without splitting a UTF-8 rune.
+func clipBytes(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }

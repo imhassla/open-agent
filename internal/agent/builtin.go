@@ -77,7 +77,10 @@ func CoreTools() *Registry {
 				"Output returns only when the command FINISHES (not streamed), and the whole process group is killed at "+
 				"timeout_sec. So make long work SELF-BOUNDED rather than relying on the timeout: prefer per-item timeouts "+
 				"and a hard overall budget (e.g. `nmap -sn --host-timeout 2s`, `fping -a -g`, `timeout 20 <cmd>`, "+
-				"`curl --max-time 5`), and avoid unbounded scans/backgrounded jobs whose children outlive the shell.",
+				"`curl --max-time 5`), and avoid unbounded scans/backgrounded jobs whose children outlive the shell. "+
+				"Work that really takes minutes (a full port scan, a build, cracking): set timeout_sec to fit (no upper limit), "+
+				"write the full output to a file (`cmd > scan.txt 2>&1`) and return a summary (`tail`, `grep`), so a later step "+
+				"reads the file instead of re-running it. A command that times out still returns what it printed so far.",
 			obj(props{"command": str("The bash command to run"), "timeout_sec": integer("Timeout in seconds (default 30)")}, "command")),
 		Handler: func(ctx context.Context, a map[string]any) (string, error) {
 			return tools.BashExec(ctx, argStr(a, "command"), argInt(a, "timeout_sec"))

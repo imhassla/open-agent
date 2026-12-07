@@ -124,3 +124,12 @@ func TestLiveSteerBookkeeping(t *testing.T) {
 		t.Fatalf("unread steer = %q, want it queued", r.res.Text)
 	}
 }
+
+func TestCarryKeepsModel(t *testing.T) {
+	for reason, want := range map[string]bool{"max_steps": true, "interrupted": true, "budget": true, "timeout": true,
+		"repetition": false, "no_action": false, "stuck: bash 6× identical": false, "error: 502": false} {
+		if carryKeepsModel(reason) != want {
+			t.Errorf("carryKeepsModel(%q) = %v", reason, !want)
+		}
+	}
+}

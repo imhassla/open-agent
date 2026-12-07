@@ -68,7 +68,8 @@ const MaxCarryBytes = 512 * 1024
 // results are not all present (an interrupt mid-tool) is dropped together with
 // its partial results, since providers reject unanswered tool calls. Returns
 // nil when the current Send ran no tool (nothing gathered worth carrying) or
-// the serialized transcript exceeds MaxCarryBytes.
+// the serialized transcript exceeds MaxCarryBytes even with old tool results
+// elided.
 func (a *Agent) Transcript() []llm.Message {
 	skip := 0
 	if len(a.msgs) > 0 && a.msgs[0].Role == "system" {
@@ -84,6 +85,13 @@ func (a *Agent) Transcript() []llm.Message {
 		return nil
 	}
 	msgs := wellFormedPrefix(a.msgs[skip:])
+	if len(msgs) > 0 && wireBytes(msgs) > MaxCarryBytes {
+		// Carry what the model last saw: old large tool results as the stubs
+		// the requests already sent in their place. Dropping the transcript
+		// instead ended the auto-continue chain and sent the next "continue"
+		// back to re-reading everything.
+		msgs = elideOldToolResults(msgs)
+	}
 	if len(msgs) == 0 || wireBytes(msgs) > MaxCarryBytes {
 		return nil
 	}
