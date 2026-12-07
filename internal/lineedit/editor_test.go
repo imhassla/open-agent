@@ -145,15 +145,13 @@ func TestHistoryNavigation(t *testing.T) {
 	h := OpenHistory(filepath.Join(t.TempDir(), "h"), 10)
 	h.Add("first")
 	h.Add("second\nline")
-	res, _, _ := run(t, &Editor{History: h}, "draft", "\x1b[A", "\r")
+	res, _, _ := run(t, &Editor{History: h}, "draft", "\x1b[1;5A", "\r")
 	if res.Text != "second\nline" {
-		t.Fatalf("up recalls the last entry: %q", res.Text)
+		t.Fatalf("Ctrl+Up recalls the last entry: %q", res.Text)
 	}
-	// Key presses come tens of milliseconds apart; sent at once they would
-	// read as a mouse wheel (TestWheelBurstIsNotHistory).
-	res, _ = runTimed(t, &Editor{History: h}, 30*time.Millisecond, "draft", "\x1b[A", "\x1b[A", "\x1b[A", "\x1b[B", "\x1b[B", "\x1b[B", "\r")
+	res, _, _ = run(t, &Editor{History: h}, "draft", "\x10", "\x10", "\x10", "\x0e", "\x0e", "\x0e", "\r")
 	if res.Text != "draft" {
-		t.Fatalf("down past the newest restores the draft: %q", res.Text)
+		t.Fatalf("Ctrl-N past the newest restores the draft: %q", res.Text)
 	}
 	reload := OpenHistory(h.path, 10)
 	if e := reload.Entries(); len(e) != 3 || e[1] != "second\nline" {
@@ -249,28 +247,44 @@ func TestLiveModeHooks(t *testing.T) {
 // empty scrollback) sends the mouse wheel as a burst of Up/Down keys: that
 // must not walk the input history. Single presses, and two bunched together
 // (a held key over SSH), still do.
-func TestWheelBurstIsNotHistory(t *testing.T) {
-	hist := func() *History { // fresh per case: a submitted line joins the history
+// Ctrl-P twice walks two entries back; plain Up/Down never leave the input
+// for the history (a terminal may send the mouse wheel as Up/Down), and
+// inside a multi-line input they move the cursor between lines.
+func TestPlainArrowsStayInTheInput(t *testing.T) {
+	hist := func() *History {
 		h := OpenHistory(filepath.Join(t.TempDir(), "h"), 10)
 		h.Add("first")
 		h.Add("second")
 		return h
 	}
-	res, _ := runTimed(t, &Editor{History: hist()}, 30*time.Millisecond, "draft", "\x1b[A\x1b[A\x1b[A", "\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B", "\r")
+	if res, _, _ := run(t, &Editor{History: hist()}, "draft", "\x10", "\x10", "\r"); res.Text != "first" {
+		t.Fatalf("Ctrl-P twice = %q", res.Text)
+	}
+	if res, _, _ := run(t, &Editor{History: hist()}, "draft", "\x1b[1;5A", "\x1b[1;5B", "\r"); res.Text != "draft" {
+		t.Fatalf("Ctrl+Up then Ctrl+Down = %q", res.Text)
+	}
+	res, _ := runTimed(t, &Editor{History: hist()}, 30*time.Millisecond, "draft", "\x1b[A", "\x1b[A", "\x1b[B", "\r")
 	if res.Text != "draft" {
-		t.Fatalf("wheel bursts in one read changed the input to %q", res.Text)
+		t.Fatalf("plain Up/Down walked the history: %q", res.Text)
 	}
-	res, _ = runTimedThen(t, &Editor{History: hist()}, 2*time.Millisecond, []string{"draft", "\x1b[A", "\x1bOA", "\x1b[A"}, "\r")
+	res, _ = runTimed(t, &Editor{History: hist()}, 30*time.Millisecond, "ab\x1b\rcd", "\x1b[A", "X", "\r")
+	if res.Text != "abX\ncd" {
+		t.Fatalf("Up inside a multi-line input = %q", res.Text)
+	}
+}
+
+func TestWheelBurstIsNotHistory(t *testing.T) {
+	h := OpenHistory(filepath.Join(t.TempDir(), "h"), 10)
+	h.Add("first")
+	h.Add("second")
+	// A wheel burst inside a multi-line input does not move the cursor.
+	res, _ := runTimed(t, &Editor{History: h}, 30*time.Millisecond, "l1\x1b\rl2\x1b\rl3", "\x1b[A\x1b[A\x1b[A", "X", "\r")
+	if res.Text != "l1\nl2\nl3X" {
+		t.Fatalf("a wheel burst moved the cursor: %q", res.Text)
+	}
+	res, _ = runTimed(t, &Editor{History: h}, 30*time.Millisecond, "draft", "\x1b[A\x1b[A\x1b[A", "\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B", "\r")
 	if res.Text != "draft" {
-		t.Fatalf("a wheel burst over several reads changed the input to %q", res.Text)
-	}
-	res, _ = runTimed(t, &Editor{History: hist()}, 30*time.Millisecond, "draft", "\x1b[A\x1b[A", "\r")
-	if res.Text != "first" {
-		t.Fatalf("two bunched Up keys = %q, want two history steps", res.Text)
-	}
-	res, _ = runTimed(t, &Editor{History: hist()}, 30*time.Millisecond, "draft", "\x1b[A", "\r")
-	if res.Text != "second" {
-		t.Fatalf("one Up = %q", res.Text)
+		t.Fatalf("wheel bursts changed the input to %q", res.Text)
 	}
 }
 

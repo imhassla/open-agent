@@ -33,7 +33,9 @@ const (
 	keyCtrl  // other control keys; letter in key.r ('a'..'z')
 	keyShiftLeft
 	keyAltUp
-	keyWheel // a burst of Up/Down that is a mouse wheel, not key presses (arrowOrWheel)
+	keyWheel    // a burst of Up/Down that is a mouse wheel, not key presses (arrowOrWheel)
+	keyHistPrev // Ctrl+Up, Ctrl-P: the previous history entry
+	keyHistNext // Ctrl+Down, Ctrl-N: the next history entry
 )
 
 type key struct {
@@ -161,11 +163,17 @@ func csiKey(params string, final byte) key {
 	ctrlOrAlt := mod == 3 || mod == 5 || mod == 7 || mod == 9
 	switch final {
 	case 'A':
-		if mod == 3 {
+		switch mod {
+		case 3:
 			return key{kind: keyAltUp}
+		case 5, 6:
+			return key{kind: keyHistPrev}
 		}
 		return key{kind: keyUp}
 	case 'B':
+		if mod == 5 || mod == 6 {
+			return key{kind: keyHistNext}
+		}
 		return key{kind: keyDown}
 	case 'C':
 		if ctrlOrAlt {

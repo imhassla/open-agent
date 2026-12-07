@@ -79,8 +79,10 @@ Global learning (memory, router ratings, `do` run traces) lives in `~/.open-agen
 ### Input line
 
 In a terminal the session prompt is a small editor: arrow keys and Home/End move
-the cursor (Alt/Ctrl+arrows by word), ↑/↓ walk multi-line input and then the
-history (kept in `~/.open-agent/input_history.jsonl`), Tab completes `/commands`,
+the cursor (Alt/Ctrl+arrows by word), ↑/↓ move between the lines of a multi-line
+input, Ctrl+↑/↓ or Ctrl-P/Ctrl-N walk the history of earlier messages (kept in
+`~/.open-agent/input_history.jsonl`; on macOS Ctrl+↑/↓ belong to Mission Control
+unless that shortcut is turned off, so use Ctrl-P/N there), Tab completes `/commands`,
 and `\` + Enter, Alt+Enter or Ctrl-J start a new line. A multi-line or long paste
 collapses to `[Pasted text #1 +42 lines]` — the full text is what gets sent.
 Ctrl-V attaches the clipboard's image as `[Image #1]` (macOS; Linux needs `xclip`
@@ -100,10 +102,11 @@ output scrolls above it, with the turn's plan and status line just over the inpu
 
 `OPEN_AGENT_LIVE=0` keeps the classic prompt (input only between turns).
 
-The mouse wheel scrolls the terminal, never the input history. Where the
-terminal has nothing to scroll it sends the wheel as ↑/↓ keys (tmux and screen,
-Konsole/QTerminal before any output has scrolled); those bursts are ignored. In
-tmux, `set -g mouse on` makes the wheel scroll tmux's own scrollback.
+The mouse wheel never changes the input. A terminal may send the wheel as ↑/↓
+keys (tmux and screen, Konsole/QTerminal before any output has scrolled, macOS
+Terminal in some states): plain ↑/↓ never reach the history, and a burst of them
+does not move the cursor. In tmux, `set -g mouse on` makes the wheel scroll tmux's
+own scrollback.
 
 ### Terminal output
 

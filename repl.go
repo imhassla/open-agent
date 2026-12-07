@@ -1613,7 +1613,8 @@ func printSessionHelp(editor, live bool) {
 	}
 	fmt.Print(`
 input line:
-  ←/→ Home/End (Ctrl-A/E)   move; Alt/Ctrl+←/→ by word; ↑/↓ lines, then history
+  ←/→ Home/End (Ctrl-A/E)   move; Alt/Ctrl+←/→ by word; ↑/↓ between lines
+  Ctrl+↑/↓ or Ctrl-P/N      earlier / later messages (history)
   Enter                     send; "\" + Enter, Alt+Enter or Ctrl-J add a new line
   Ctrl-W / Ctrl-U / Ctrl-K  delete word / to line start / to line end (Ctrl-Y pastes it back)
   Tab                       complete a /command

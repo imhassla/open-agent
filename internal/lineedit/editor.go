@@ -358,6 +358,10 @@ func (e *Editor) handle(k key) (done bool, res Result, err error) {
 		e.vertical(-1)
 	case keyDown:
 		e.vertical(+1)
+	case keyHistPrev:
+		e.historyStep(-1)
+	case keyHistNext:
+		e.historyStep(+1)
 	case keyTab:
 		if e.OnTab != nil && len(e.buf) > 0 && e.buf[0] != '/' && e.OnTab() {
 			res := e.submit()
@@ -411,9 +415,9 @@ func (e *Editor) control(c rune) (bool, Result, error) {
 			e.pos++
 		}
 	case 'p':
-		e.vertical(-1)
+		e.historyStep(-1)
 	case 'n':
-		e.vertical(+1)
+		e.historyStep(+1)
 	case 'k':
 		end := e.lineEnd(e.pos)
 		if end == e.pos && end < len(e.buf) {
@@ -570,9 +574,11 @@ func (e *Editor) lineEnd(p int) int {
 func (e *Editor) vertical(dir int) {
 	start := e.lineStart(e.pos)
 	col := e.pos - start
+	// Up/Down never leave the input for the history (that is Ctrl+Up/Down,
+	// Ctrl-P/N): a terminal may send the mouse wheel as Up/Down, and a
+	// scroll must not replace what is being typed.
 	if dir < 0 {
 		if start == 0 {
-			e.historyStep(-1)
 			return
 		}
 		prevStart := e.lineStart(start - 1)
@@ -581,7 +587,6 @@ func (e *Editor) vertical(dir int) {
 	}
 	end := e.lineEnd(e.pos)
 	if end == len(e.buf) {
-		e.historyStep(+1)
 		return
 	}
 	nextStart := end + 1
