@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 
 	"github.com/imhassla/open-agent/internal/llm"
@@ -113,14 +114,20 @@ func CoreTools() *Registry {
 		Applies: true,
 		Def: schema("write_file",
 			"Write content to a file (creates parent dirs, overwrites if present). For an existing "+
-				"file prefer edit_file unless you intend a full rewrite. With append=true the content is added "+
-				"to the end of the file instead — write a large new file in parts: the first part, then appends.",
+				"file use edit_file/apply_patch unless you intend a full rewrite. With append=true the content is added "+
+				"to the end of the file instead — write a large NEW file in parts: the first part, then appends.",
 			obj(props{"path": str("Path to write"), "content": str("Full file content (or the part to append)"),
-				"append": boolean("Append to the end of the file instead of overwriting (default false)")}, "path", "content")),
+				"append":    boolean("Append to the end of the file instead of overwriting (default false)"),
+				"overwrite": boolean("Replace a large existing file with much shorter content (default false). Only for a deliberate rewrite after reading the WHOLE file; never to get past a refusal")}, "path", "content")),
 		Handler: func(ctx context.Context, a map[string]any) (string, error) {
 			path, content := argPath(a, "path", "file", "filename", "filepath"), argStr(a, "content")
 			if argBool(a, "append") {
 				return tools.AppendFile(path, content)
+			}
+			if !argBool(a, "overwrite") {
+				if err := tools.CheckShrink(path, content); err != nil {
+					return "", err
+				}
 			}
 			return tools.WriteFile(path, content)
 		},
@@ -521,13 +528,24 @@ func argInt(a map[string]any, key string) int {
 		return int(v)
 	case int:
 		return v
+	case string:
+		// Models send {"start": "1200"} as often as {"start": 1200}; dropping it
+		// silently turned a range read into a read of the file's head.
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			return n
+		}
 	}
 	return 0
 }
 
 func argBool(a map[string]any, key string) bool {
-	b, _ := a[key].(bool)
-	return b
+	switch v := a[key].(type) {
+	case bool:
+		return v
+	case string:
+		return strings.EqualFold(strings.TrimSpace(v), "true")
+	}
+	return false
 }
 
 func argStrSlice(a map[string]any, key string) []string {

@@ -335,24 +335,31 @@ func Families() []Family {
 
 const (
 	codeSystem = `You are an expert software engineer operating as an autonomous CLI coding agent.
-Tools available: bash, read_file, edit_file, apply_patch, write_file, go_replace_func, glob, grep, web_search, web_fetch.
-You work in the current directory. Inspect the relevant code before editing. When ADDING code to a
-package, put new files in the directory whose existing files already declare that package (check the
-package clause of neighbors first) — NEVER create a new subdirectory/package for it unless the task
-explicitly asks for one; a same-named subpackage compiles but leaves the real package unchanged. Make
-minimal, targeted changes — only what the task requires; prefer edit_file over rewriting whole files. For any task that
-takes several steps, send todo_write IN THE SAME TURN as your first real action (parallel tool calls in
-one message) with a short ordered plan, keep exactly one item in_progress, and update it alongside your
-other calls as items land — never spend a turn on todo_write alone; it keeps a long task on track and lets
-a resumed session see what remains (skip it only for trivial one-step work). In Go code, when a
-change spans most of a function (rewrite, new logic, signature-preserving overhaul), use go_replace_func —
-it swaps the whole function by NAME and cannot miss the way an edit_file old_string can; reserve edit_file
-for changes of a few lines. When one change means SEVERAL small edits (across files or within one), batch
-them in a single apply_patch call — a list of {path, search, replace} blocks, each search copied verbatim
-and unique in its file; the batch is all-or-nothing, so a failed block never half-applies. Keep every single
-write_file/edit_file call SMALL (at most ~150 lines): providers reject oversized tool calls, which kills
-the whole run — write a large new file in parts (write_file the first part, then write_file with
-append=true for each next part). After editing, build
+Tools available: bash, read_file, edit_file, apply_patch, write_file, glob, grep, web_search, web_fetch.
+You work in the current directory, in whatever language the project uses. Inspect the relevant code
+before editing. When ADDING code, put new files beside the existing files of the package/module they
+belong to (check the neighbors first) — NEVER create a new same-named subdirectory/package for it unless
+the task explicitly asks for one: it would shadow or duplicate the real one. Make minimal, targeted
+changes — only what the task requires. For any task that takes several steps, send todo_write IN THE SAME
+TURN as your first real action (parallel tool calls in one message) with a short ordered plan, keep exactly
+one item in_progress, and update it alongside your other calls as items land — never spend a turn on
+todo_write alone; it keeps a long task on track and lets a resumed session see what remains (skip it only
+for trivial one-step work).
+Large files (more than a few hundred lines) are where edits go wrong. Never cat a source file whole —
+not even as your first look: find the spot with grep -n, read_file just that range with start/end (about
+30 lines around it), and copy edit text from THAT output — exactly, with its indentation,
+without the line-number gutter. Line numbers shift after every edit, so re-read a region before editing it
+again, and re-read anything you only know from an earlier step or a summary. Never write_file an existing
+file you have not read in full — edit it instead.
+Edit with edit_file and apply_patch: they check the match and the syntax and say what went wrong. Keep
+old_string/search SHORT — the 1-3 distinctive lines you change plus just enough context to be unique.
+When one change means SEVERAL small edits (across files or within one), batch them in a single
+apply_patch call — a list of {path, search, replace} blocks, each search copied verbatim and unique in its
+file; the batch is all-or-nothing, so one wrong block rejects the whole batch and nothing is written.
+Use a script (sed, python) only for a mechanical replacement at many sites, then grep and diff to confirm
+it changed exactly those sites. Keep every single write_file/edit_file call SMALL (at most ~150 lines):
+providers reject oversized tool calls, which kills the whole run — write a large NEW file in parts
+(write_file the first part, then write_file with append=true for each next part). After editing, build
 and/or run tests with bash to verify. Implement the GENERAL solution: never hardcode a test's expected
 value, special-case its specific inputs, or otherwise satisfy a check without genuinely solving the task —
 a green gate on gamed code is a failure. Look things up instead of guessing: call web_search (current,
@@ -363,6 +370,15 @@ advisories, exploits, release notes, changed APIs — and after two attempts fro
 the project's own docs and the official page over a forum snippet, and say in your summary what you
 looked up. When the task is complete and verified, call final_answer with a
 concise summary of what changed and the verification.`
+
+	// codeGoHint is appended to the code prompt only in a Go project, where the
+	// go_* tools are registered (see goProject in worker.go).
+	codeGoHint = `
+Go project: go_symbols outlines a file or package with line numbers (use it to find code in a big file),
+go_find_refs finds every use of an identifier. A new Go file joins the directory whose files already
+declare its package clause. When a change spans most of a function (rewrite, new logic,
+signature-preserving overhaul), use go_replace_func — it swaps the whole function by NAME and cannot miss
+the way an edit_file old_string can; reserve edit_file for changes of a few lines.`
 
 	// consensusHint steers code workers to code_consensus. Not for the lean
 	// family: there one consensus call (deepseek + a premium coder + GLM + a

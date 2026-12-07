@@ -296,6 +296,9 @@ func BuildWorker(role Role, d *Deps, o Options) (*agent.Agent, error) {
 	// 57/57 runs). Only entries relevant to the task cost prompt space; an empty
 	// store gets a one-liner so the model still knows memory_store exists.
 	system := rt.System + addendum
+	if role == RoleCode && goProject() {
+		system += codeGoHint
+	}
 	if role == RoleCode && d.Family != FamilyLean {
 		system += consensusHint
 	}
@@ -316,6 +319,7 @@ func BuildWorker(role Role, d *Deps, o Options) (*agent.Agent, error) {
 		// RoleCode too, so a non-code role (which lacks write tools) is never trapped.
 		RequireApply:    o.RequireApply && role == RoleCode,
 		NudgeNarration:  role == RoleCode,
+		VerifyEdits:     role == RoleCode,
 		GuardRecovery:   o.GuardRecovery,
 		Steer:           o.Steer,
 		Model:           model,

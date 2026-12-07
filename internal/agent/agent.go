@@ -50,6 +50,11 @@ type Agent struct {
 	// ("Let me read the file.") without a tool call, instead of taking it as
 	// the answer (maxNarrationNudges; then a "no_action" partial). Code role.
 	NudgeNarration bool
+	// VerifyEdits runs the post-edit checks (parse check, LSP advisory) after
+	// every file mutation, like RequireApply does — for code workers that are
+	// not apply-gated: the interactive session, where nothing else would
+	// notice a broken file until the tests run (if they run). Code role.
+	VerifyEdits bool
 
 	// GuardRecovery gives a tripped loop guard ONE recovery round per Send: the
 	// model is told which loop it is in and the guard state is reset, and only a
@@ -1072,6 +1077,7 @@ func (a *Agent) dispatchCall(ctx context.Context, tc llm.ToolCall, run *toolRun)
 	// step don't garble each other.
 	var res string
 	var err error
+	scripted := a.scriptTargets(tc.Function.Name, args)
 	if tool.Stream != nil && a.Streaming {
 		res, err = tool.Stream(ctx, args, a.toolStreamWriter(tc.ID))
 	} else {
@@ -1111,7 +1117,10 @@ func (a *Agent) dispatchCall(ctx context.Context, tc llm.ToolCall, run *toolRun)
 	// append a fast gofmt-parse finding so a syntax-breaking edit is caught on
 	// this step. Best-effort and appended to res BEFORE noteRepeat so the note is
 	// part of the fingerprint (an identical edit+finding still de-dupes).
-	if note := a.postEditVerify(tc.Function.Name, tool, args); note != "" {
+	if note := a.postEditVerify(tc.Function.Name, tool, args); note != "" && !strings.HasPrefix(res, rejectedPrefix) {
+		res += note
+	}
+	if note := scriptEditVerify(scripted); note != "" {
 		res += note
 	}
 	if tool.Applies {
@@ -1139,11 +1148,17 @@ func noopEditMessage(name string, args map[string]any) string {
 		if err != nil {
 			return "" // a malformed patch is the handler's error to report
 		}
+		// Only a batch of NOTHING but no-op blocks is a no-op call: the tool
+		// skips a no-op block inside a real batch and applies the rest.
+		noop := len(edits) > 0
 		for _, e := range edits {
-			if e.Search != "" && e.Search == e.Replace {
-				return "ERROR: no-op edit: search and replace are identical, so nothing would change. " +
-					"The file is NOT modified. Re-read the file and make a real change, or call final_answer if the work is already done."
+			if e.Search == "" || e.Search != e.Replace {
+				noop = false
 			}
+		}
+		if noop {
+			return "ERROR: no-op edit: every block has identical search and replace, so nothing would change. " +
+				"The file is NOT modified. Re-read the file and make a real change, or call final_answer if the work is already done."
 		}
 	}
 	return ""

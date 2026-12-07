@@ -62,7 +62,7 @@ func TestEditFileIndentMismatchQuotesExactLines(t *testing.T) {
 		t.Fatal("an indentation-only match must not be applied")
 	}
 	msg := err.Error()
-	for _, want := range []string{"not found in", "read_file it again", "line 2", "\tif x {\n\t\treturn\n\t}"} {
+	for _, want := range []string{"not found in", "read_file the exact range again", "line 2", "\tif x {\n\t\treturn\n\t}"} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("error lacks %q:\n%s", want, msg)
 		}

@@ -115,8 +115,8 @@ func TestBoundedCaptureReportsTrueCappedCount(t *testing.T) {
 	if capOutput(s) != s {
 		t.Error("capOutput re-capped an already bounded capture")
 	}
-	keep := maxBashBytes/2 - 32
-	want := fmt.Sprintf("[%d bytes capped]", 1000000-2*keep)
+	keep := maxBashBytes/2 - capReserve
+	want := fmt.Sprintf("[%d bytes capped —", 1000000-2*keep)
 	if !strings.Contains(s, want) {
 		t.Errorf("marker missing %q", want)
 	}

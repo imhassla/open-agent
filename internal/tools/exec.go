@@ -294,9 +294,9 @@ func (c *boundedCapture) String() string {
 	// finalizeResult runs capOutput again, and an over-limit string would be
 	// re-capped through the middle — dropping this marker and reporting a bogus
 	// "[~30 bytes capped]" instead of the real count.
-	keep := maxBashBytes/2 - 32
+	keep := maxBashBytes/2 - capReserve
 	head, tail := c.head[:min(keep, len(c.head))], c.tail[len(c.tail)-min(keep, len(c.tail)):]
-	return fmt.Sprintf("%s\n…[%d bytes capped]…\n%s", head, c.total-len(head)-len(tail), tail)
+	return fmt.Sprintf("%s\n…[%d bytes capped%s]…\n%s", head, c.total-len(head)-len(tail), capHint, tail)
 }
 
 // capOutput keeps the head and tail of oversized output with a marker between.
@@ -305,5 +305,12 @@ func capOutput(s string) string {
 		return s
 	}
 	half := maxBashBytes / 2
-	return fmt.Sprintf("%s\n…[%d bytes capped]…\n%s", s[:half], len(s)-maxBashBytes, s[len(s)-half:])
+	return fmt.Sprintf("%s\n…[%d bytes capped%s]…\n%s", s[:half], len(s)-maxBashBytes, capHint, s[len(s)-half:])
 }
+
+// capHint follows the capped count in the marker: models cat a whole large
+// source file, see its head and tail, and edit the middle from guesses.
+const capHint = " — the middle is NOT shown; for a source file grep -n the spot and read_file start/end, for long output redirect it to a file and grep/tail that"
+
+// capReserve is what head+tail give up so the marker fits in maxBashBytes.
+const capReserve = 128

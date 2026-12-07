@@ -41,12 +41,13 @@ race:
 	go test -race ./...
 
 # preflight — the pre-publication regression ritual: full test suite, then the
-# execution-grounded bench matrix across the three main worker families (live
-# OpenRouter calls, ~$0.15, several minutes). Publish only on a green preflight;
-# a family regressing here means a change is family-specific or broke routing.
+# execution-grounded bench on the default worker only — lean pins code to
+# deepseek-v4.1-flash at low effort, the model the project runs on (live
+# OpenRouter calls, a few cents). Other families are not benched before a
+# release. Publish only on a green preflight.
 preflight: install
 	go test ./...
-	$(BIN) bench --families qwen,glm,minimax --max-cost 0.08
+	$(BIN) bench --families lean --max-cost 0.08
 
 # --- tree-sitter variant (CGo; needs clang/gcc) ---
 build-treesitter:

@@ -495,6 +495,17 @@ in-task step plan for long tasks) · `glob` · `grep` · `repo_map` ·
 `web_search` (grounded + cited, via OpenRouter Sonar) · `web_fetch` · `memory_store` · `memory_retrieve` ·
 `final_answer`. Code workers also get `spawn_subagent` (one-level delegation),
 `read_artifact`, and `code_consensus` (best-of-N with a cross-family judge).
+`apply_patch` batches several search/replace edits; the `go_*` tools are offered
+only in Go projects.
+
+Editing large files: code workers find the spot with `grep -n`, read just that
+range, and edit those lines. Every edit is parse-checked on the spot (Go, Python,
+JavaScript) — in interactive sessions too, and also when a `bash` command such as
+`sed -i` or a Python script rewrites a source file it names. An edit in a file of
+200+ lines reports the line it landed on and the file's new length. `write_file`
+refuses to replace a 300+-line file with less than half of it (the worker edits
+it instead), and a truncated `read_file` lists the declarations further down,
+methods included.
 
 Code workers look things up rather than guess: an unfamiliar error or tool flag,
 the docs of a specific installed version, current facts (CVEs, advisories, release

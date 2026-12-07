@@ -199,10 +199,10 @@ func closestLineHint(content string, oldLines []string) string {
 // missError formats a not-found edit error. The "not found in" wording is what
 // the fault profile (telemetry/faults.go) classifies edit misses by.
 func missError(prefix, path, hint string) error {
-	msg := prefix + " not found in " + path +
-		" — the file may have changed since you read it: read_file it again and copy the text exactly, including indentation"
+	// A known cause comes FIRST: cheap models act on the first clause, and the
+	// generic "re-read it" sent them to re-read a file that had not changed.
 	if hint != "" {
-		msg += "; " + hint
+		return fmt.Errorf("%s not found in %s — %s; otherwise read_file the exact range again and copy the text exactly, including indentation", prefix, path, hint)
 	}
-	return fmt.Errorf("%s", msg)
+	return fmt.Errorf("%s not found in %s — the file may have changed since you read it: read_file the exact range again (grep -n to find it) and copy the text exactly, including indentation", prefix, path)
 }

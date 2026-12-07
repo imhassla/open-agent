@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"os"
+	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -40,7 +42,7 @@ import (
 // Tools that already validate their own output (go_replace_func, go_fmt) are
 // skipped.
 func (a *Agent) postEditVerify(name string, tool Tool, args map[string]any) string {
-	if !a.RequireApply {
+	if !a.RequireApply && !a.VerifyEdits {
 		return "" // only code workers edit files; ask/synthesizer roles are untouched
 	}
 	if !tool.Applies || (tool.AppliesWhen != nil && !tool.AppliesWhen(args)) {
@@ -73,6 +75,12 @@ func (a *Agent) postEditVerify(name string, tool Tool, args map[string]any) stri
 				" — fix it before moving on]"
 		}
 	default:
+		return ""
+	}
+	if !a.RequireApply {
+		// Interactive sessions get the parse check only: the LSP advisory
+		// boots a language server that would live for the whole session and
+		// can block an edit for up to 2s once warm.
 		return ""
 	}
 	return a.lspAdvisory(path)
@@ -116,4 +124,58 @@ func hasAnySuffix(s string, suffixes ...string) bool {
 		}
 	}
 	return false
+}
+
+// scriptPathRe finds source-file paths named in a shell command — the files a
+// `sed -i` or a `python - <<EOF … open(p, "w")` script may rewrite.
+var scriptPathRe = regexp.MustCompile(`[\w./-]+\.(?:go|py|js|mjs|cjs)\b`)
+
+// scriptTargets snapshots the mtimes of the existing source files a bash
+// command names, so scriptEditVerify can tell which ones it changed. Models
+// edit by script as well as by edit_file (traces: a third of deepseek's edits),
+// and those edits skipped every check. nil when there is nothing to watch.
+func (a *Agent) scriptTargets(name string, args map[string]any) map[string]time.Time {
+	if name != "bash" || (!a.RequireApply && !a.VerifyEdits) {
+		return nil
+	}
+	var m map[string]time.Time
+	for _, p := range scriptPathRe.FindAllString(argStr(args, "command"), 20) {
+		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
+			if m == nil {
+				m = map[string]time.Time{}
+			}
+			m[p] = st.ModTime()
+		}
+	}
+	return m
+}
+
+// scriptEditVerify parse-checks the files from scriptTargets that the command
+// actually modified — the same check edit_file gets, so a script that breaks
+// a file is caught on this step. Paths relative to a directory the command
+// cd'd into are not resolved: best-effort, silent when unsure.
+func scriptEditVerify(targets map[string]time.Time) string {
+	paths := make([]string, 0, len(targets))
+	for p := range targets {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	var notes strings.Builder
+	for _, p := range paths {
+		st, err := os.Stat(p)
+		if err != nil || !st.ModTime().After(targets[p]) {
+			continue
+		}
+		var cerr error
+		if strings.HasSuffix(p, ".go") {
+			cerr = tools.CheckGoSyntax(p)
+		} else {
+			cerr = tools.CheckPyJSSyntax(p)
+		}
+		if cerr != nil {
+			notes.WriteString("\n[verify: this command changed " + p + " and it now has a syntax error — " +
+				truncate(strings.ReplaceAll(cerr.Error(), "\n", " "), 200) + " — fix it before moving on]")
+		}
+	}
+	return notes.String()
 }

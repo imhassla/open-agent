@@ -26,14 +26,34 @@ type PatchEdit struct {
 // ("not found" / "occurs N times") so the fault profile classifies both tools'
 // misses identically.
 func planPatch(edits []PatchEdit) (order []string, before, after map[string]string, err error) {
+	order, before, after, _, err = planPatchSkipping(edits)
+	return order, before, after, err
+}
+
+// planPatchSkipping is planPatch that also reports the 1-based numbers of the
+// blocks it skipped. A block whose search equals its replace changes nothing:
+// cheap models repeat an already-made change inside a new batch, and rejecting
+// the whole batch for it cost round-trips (one run resent the same batch three
+// times). It is skipped and reported; a batch of ONLY such blocks is still an
+// error.
+func planPatchSkipping(edits []PatchEdit) (order []string, before, after map[string]string, skipped []int, err error) {
 	if len(edits) == 0 {
-		return nil, nil, nil, fmt.Errorf("apply_patch needs at least one edit")
+		return nil, nil, nil, nil, fmt.Errorf("apply_patch needs at least one edit")
+	}
+	real := 0
+	for _, e := range edits {
+		if e.Search == "" || e.Search != e.Replace {
+			real++
+		}
+	}
+	if real == 0 {
+		return nil, nil, nil, nil, fmt.Errorf("every edit has identical search and replace, so nothing would change (nothing was written)")
 	}
 	before = map[string]string{}
 	after = map[string]string{}
 	for i, e := range edits {
 		if e.Path == "" {
-			return nil, nil, nil, fmt.Errorf("edit %d: path must not be empty (nothing was written)", i+1)
+			return nil, nil, nil, nil, fmt.Errorf("edit %d: path must not be empty (nothing was written)", i+1)
 		}
 		// Normalize BEFORE keying: cheap models mix "./x" and "x" (or "a//b") for
 		// the same file in one batch; unnormalized, those become two independent
@@ -41,13 +61,10 @@ func planPatch(edits []PatchEdit) (order []string, before, after map[string]stri
 		// last-write-wins silently drops the other edit while reporting success.
 		e.Path = filepath.Clean(e.Path)
 		if cerr := ConfineWrite(e.Path); cerr != nil {
-			return nil, nil, nil, fmt.Errorf("edit %d: %w (nothing was written)", i+1, cerr)
+			return nil, nil, nil, nil, fmt.Errorf("edit %d: %w (nothing was written)", i+1, cerr)
 		}
 		if e.Search == "" {
-			return nil, nil, nil, fmt.Errorf("edit %d: search must not be empty (nothing was written)", i+1)
-		}
-		if e.Search == e.Replace {
-			return nil, nil, nil, fmt.Errorf("edit %d: search and replace are identical (nothing was written)", i+1)
+			return nil, nil, nil, nil, fmt.Errorf("edit %d: search must not be empty (nothing was written)", i+1)
 		}
 		cur, seen := after[e.Path]
 		if !seen {
@@ -57,32 +74,48 @@ func planPatch(edits []PatchEdit) (order []string, before, after map[string]stri
 				// silently patch a different file than the one named.
 				if os.IsNotExist(rerr) {
 					if hint := notFoundHint(e.Path, resolveNear(e.Path)); hint != "" {
-						return nil, nil, nil, fmt.Errorf("edit %d: %s (pass the correct path explicitly; nothing was written)", i+1, hint)
+						return nil, nil, nil, nil, fmt.Errorf("edit %d: %s (pass the correct path explicitly; nothing was written)", i+1, hint)
 					}
 				}
-				return nil, nil, nil, fmt.Errorf("edit %d: %w (nothing was written)", i+1, rerr)
+				return nil, nil, nil, nil, fmt.Errorf("edit %d: %w (nothing was written)", i+1, rerr)
 			}
 			cur = string(data)
 			before[e.Path] = cur
 			order = append(order, e.Path)
 		}
+		if e.Search == e.Replace {
+			// Unchanged block: skip it — but only when its text really is in
+			// the file, so a wrong copy is not reported as "nothing to change".
+			if strings.Contains(cur, e.Search) {
+				skipped = append(skipped, i+1)
+				continue
+			}
+			return nil, nil, nil, nil, fmt.Errorf("edit %d: %w (nothing was written)", i+1, missError("search text", e.Path, closestLineHint(cur, strings.Split(e.Search, "\n"))))
+		}
 		switch n := strings.Count(cur, e.Search); {
 		case n == 0:
 			out, _, ok, hint := looseReplace(cur, e.Search, e.Replace)
 			if !ok {
-				return nil, nil, nil, fmt.Errorf("edit %d: %w (nothing was written)", i+1, missError("search text", e.Path, hint))
+				if cur != before[e.Path] && strings.Count(before[e.Path], e.Search) == 1 {
+					// The text IS in the file — an earlier block of this batch
+					// rewrote it. "Re-read the file" would show it unchanged and
+					// the model would resend the same batch.
+					return nil, nil, nil, nil, fmt.Errorf("edit %d: search text not found in %s as an earlier edit of this same batch leaves it — the text IS in the file, but that earlier block already changed those lines: "+
+						"merge the overlapping blocks into one, or write this search against the text as the earlier block leaves it (nothing was written)", i+1, e.Path)
+				}
+				return nil, nil, nil, nil, fmt.Errorf("edit %d: %w (nothing was written)", i+1, missError("search text", e.Path, hint))
 			}
 			if out == cur {
-				return nil, nil, nil, fmt.Errorf("edit %d: search and replace differ only in whitespace %s does not have, so nothing would change (nothing was written)", i+1, e.Path)
+				return nil, nil, nil, nil, fmt.Errorf("edit %d: search and replace differ only in whitespace %s does not have, so nothing would change (nothing was written)", i+1, e.Path)
 			}
 			after[e.Path] = out
 			continue
 		case n > 1:
-			return nil, nil, nil, fmt.Errorf("edit %d: search text occurs %d times in %s; add surrounding context to make it unique (nothing was written)", i+1, n, e.Path)
+			return nil, nil, nil, nil, fmt.Errorf("edit %d: search text occurs %d times in %s; add surrounding context to make it unique (nothing was written)", i+1, n, e.Path)
 		}
 		after[e.Path] = strings.Replace(cur, e.Search, e.Replace, 1)
 	}
-	return order, before, after, nil
+	return order, before, after, skipped, nil
 }
 
 // ApplyPatch applies a batch of search/replace edits ALL-OR-NOTHING: every
@@ -92,7 +125,7 @@ func planPatch(edits []PatchEdit) (order []string, before, after map[string]stri
 // (the same advisory the post-edit verify hook would add — apply_patch
 // self-validates like go_replace_func, so the hook skips it).
 func ApplyPatch(edits []PatchEdit) (string, error) {
-	order, before, after, err := planPatch(edits)
+	order, before, after, skipped, err := planPatchSkipping(edits)
 	if err != nil {
 		return "", err
 	}
@@ -104,12 +137,29 @@ func ApplyPatch(edits []PatchEdit) (string, error) {
 			return "", fmt.Errorf("writing %s: %w (earlier files in this patch WERE written — re-read them before retrying)", p, err)
 		}
 	}
-	res := fmt.Sprintf("applied %d edit(s) across %d file(s): %s", len(edits), len(order), strings.Join(order, ", "))
+	res := fmt.Sprintf("applied %d edit(s) across %d file(s): %s", len(edits)-len(skipped), len(order), strings.Join(order, ", "))
+	if len(skipped) > 0 {
+		res += fmt.Sprintf(" (skipped edit(s) %s: search and replace were identical — nothing to change there)", joinInts(skipped))
+	}
 	for _, p := range order {
-		if strings.HasSuffix(p, ".go") {
+		if w := whereChanged(before[p], after[p]); w != "" {
+			res += "\n" + p + w
+		}
+	}
+	for _, p := range order {
+		switch {
+		case strings.HasSuffix(p, ".go"):
 			if err := CheckGoSyntax(p); err != nil {
 				res += "\n[verify: " + p + " is not valid Go after this patch — " +
 					strings.ReplaceAll(err.Error(), "\n", " ") + " — fix it before moving on]"
+			}
+		case hasPyJSSuffix(p):
+			if err := CheckPyJSSyntax(p); err != nil {
+				msg := strings.ReplaceAll(err.Error(), "\n", " ")
+				if len(msg) > 200 {
+					msg = msg[:200] + "…"
+				}
+				res += "\n[verify: " + p + " has a syntax error after this patch — " + msg + " — fix it before moving on]"
 			}
 		}
 	}
@@ -121,4 +171,21 @@ func ApplyPatch(edits []PatchEdit) (string, error) {
 // uses it to show, then faithfully apply, the identical change.
 func ApplyPatchPreview(edits []PatchEdit) (order []string, before, after map[string]string, err error) {
 	return planPatch(edits)
+}
+
+func hasPyJSSuffix(p string) bool {
+	for _, x := range []string{".py", ".js", ".mjs", ".cjs"} {
+		if strings.HasSuffix(p, x) {
+			return true
+		}
+	}
+	return false
+}
+
+func joinInts(ns []int) string {
+	parts := make([]string, len(ns))
+	for i, n := range ns {
+		parts[i] = fmt.Sprint(n)
+	}
+	return strings.Join(parts, ", ")
 }

@@ -19,7 +19,8 @@ const compactKeepRecent = 6
 const SummarizeSystemPrompt = "Summarize the following agent transcript into a compact, " +
 	"information-dense note that preserves all decisions, facts discovered, file paths, commands " +
 	"run and their outcomes, and any open threads. Start with the user's goal and what remains to do; " +
-	"list the files already read (with line ranges) so they are not read again. " +
+	"list the files read and the files edited (with line ranges and what changed), noting that their " +
+	"text is no longer in context: re-read the exact range before editing any of them again. " +
 	"Be concise but lossless on load-bearing detail."
 
 // summaryPrefix opens the message a compaction leaves in place of the turns

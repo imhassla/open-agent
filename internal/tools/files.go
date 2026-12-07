@@ -284,28 +284,49 @@ func ReadFile(path string, maxChars int) (string, error) {
 // declRe matches a top-level declaration line in common languages.
 var declRe = regexp.MustCompile(`^(func|type|var|const|class|def|async def|interface|struct|enum|impl|fn|pub |export |module|package|#{1,3} )`)
 
+// nestedDeclRe matches an indented method/class (Python classes, Rust impls):
+// without it a class-based module's outline was empty past the cut.
+var nestedDeclRe = regexp.MustCompile(`^[ \t]{1,8}(def|async def|class|fn|pub fn|pub\(crate\) fn) `)
+
 // outlineAfter lists the top-level declarations after line `after` (1-based)
 // with their line numbers — the map a truncated read gives the model instead
 // of the rest of the file.
 func outlineAfter(s string, after int) string {
+	// Top-level declarations get the budget first, nested methods fill the
+	// rest: a 100-method class must not crowd out the declarations after it.
+	lines := strings.Split(s, "\n")
+	var top, nested []int
+	for i := after; i < len(lines); i++ {
+		switch {
+		case declRe.MatchString(lines[i]):
+			top = append(top, i)
+		case nestedDeclRe.MatchString(lines[i]):
+			nested = append(nested, i)
+		}
+	}
+	const budget = 60
+	pick := top
+	if len(pick) > budget {
+		pick = pick[:budget]
+	}
+	if room := budget - len(pick); room > 0 {
+		pick = append(pick, nested[:min(room, len(nested))]...)
+	}
+	more := len(top) + len(nested) - len(pick)
+	if len(pick) == 0 {
+		return ""
+	}
+	sort.Ints(pick)
 	var b strings.Builder
-	n := 0
-	for i, l := range strings.Split(s, "\n") {
-		if i < after || !declRe.MatchString(l) {
-			continue
-		}
-		if n == 60 {
-			b.WriteString("\n  …")
-			break
-		}
+	for _, i := range pick {
+		l := lines[i]
 		if len(l) > 120 {
 			l = l[:120] + "…"
 		}
 		fmt.Fprintf(&b, "\n  %d: %s", i+1, strings.TrimRight(l, " {"))
-		n++
 	}
-	if n == 0 {
-		return ""
+	if more > 0 {
+		fmt.Fprintf(&b, "\n  … %d more — grep -n for the one you need", more)
 	}
 	return "\nDeclarations further down (line: declaration):" + b.String()
 }
@@ -412,7 +433,7 @@ func editPlan(path, oldStr, newStr string, replaceAll bool) (before, after strin
 }
 
 func EditFile(path, oldStr, newStr string, replaceAll bool) (string, error) {
-	_, after, n, note, err := editPlan(path, oldStr, newStr, replaceAll)
+	before, after, n, note, err := editPlan(path, oldStr, newStr, replaceAll)
 	if err != nil {
 		return "", err
 	}
@@ -420,10 +441,65 @@ func EditFile(path, oldStr, newStr string, replaceAll bool) (string, error) {
 		return "", err
 	}
 	if note != "" {
-		return fmt.Sprintf("edited %s (%d replacement(s); %s)", path, n, note), nil
+		note = "; " + note
 	}
-	return fmt.Sprintf("edited %s (%d replacement(s))", path, n), nil
+	return fmt.Sprintf("edited %s (%d replacement(s)%s)%s", path, n, note, whereChanged(before, after)), nil
 }
+
+// whereChanged tells the model where an edit landed in a large file and how
+// long the file is now — the line numbers it holds from earlier reads are
+// stale after any insert or delete. Small files say nothing (a few hundred
+// lines are read whole anyway).
+func whereChanged(before, after string) string {
+	total := lineCount(after)
+	if total < whereMinLines {
+		return ""
+	}
+	i := 0
+	for i < len(before) && i < len(after) && before[i] == after[i] {
+		i++
+	}
+	at := strings.Count(after[:i], "\n") + 1
+	return fmt.Sprintf(" — first change at line %d; the file now has %d lines (was %d)", at, total, lineCount(before))
+}
+
+// whereMinLines is the file size from which edit results report positions.
+const whereMinLines = 200
+
+func lineCount(s string) int {
+	n := strings.Count(s, "\n")
+	if s != "" && !strings.HasSuffix(s, "\n") {
+		n++
+	}
+	return n
+}
+
+// CheckShrink refuses to overwrite a large existing file with content a
+// fraction of its size: a model that saw only the 12k-char head of a
+// 5000-line file and "rewrites" it, or starts a "write it in parts" recipe on
+// an existing file, silently destroys the rest. Valid-but-short content
+// passes every parse check, so this is the only place it is caught. An
+// intentional rewrite passes overwrite=true.
+func CheckShrink(path, content string) error {
+	if ConfineWrite(path) != nil {
+		return nil // WriteFile reports the guardrail itself
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil // new file (or unreadable: WriteFile reports that)
+	}
+	old, now := lineCount(string(data)), lineCount(content)
+	if old < shrinkMinLines || now*2 >= old {
+		return nil
+	}
+	// The bypass (overwrite=true) is deliberately not named here: cheap models
+	// act on the last clause, and would resend the same truncated content with it.
+	return fmt.Errorf("refusing to overwrite %s: it has %d lines and your content has %d, so most of the file would be lost (nothing was written). "+
+		"Change the existing file with edit_file or apply_patch instead: grep -n the spot, read_file that range, edit those lines", path, old, now)
+}
+
+// shrinkMinLines is the size from which CheckShrink guards a file.
+const shrinkMinLines = 300
 
 // EditFilePreview computes an edit's before/after with the SAME validation/errors as
 // EditFile but writes nothing — the diff-preview gate uses it to show, then faithfully

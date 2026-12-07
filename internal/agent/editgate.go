@@ -106,6 +106,11 @@ func previewEdit(name string, args map[string]any) (path, before, after string, 
 		if err == nil && argBool(args, "append") {
 			after = before + argStr(args, "content")
 		}
+		if err == nil && !argBool(args, "append") && !argBool(args, "overwrite") {
+			// The apply path would refuse it: never ask a person to approve a
+			// write that then fails.
+			err = tools.CheckShrink(path, argStr(args, "content"))
+		}
 	case "edit_file":
 		before, after, err = tools.EditFilePreview(path, argStr(args, "old_string"), argStr(args, "new_string"), argBool(args, "replace_all"))
 	case "go_fmt":
@@ -119,7 +124,11 @@ func previewEdit(name string, args map[string]any) (path, before, after string, 
 	return path, before, after, isNew, err
 }
 
+// rejectedPrefix opens rejectMsg; dispatch skips the post-edit check on it
+// (nothing was written, so a pre-existing error is not this step's doing).
+const rejectedPrefix = "The user REJECTED this edit"
+
 func rejectMsg(path string) string {
-	return "The user REJECTED this edit to " + path + "; it was NOT written to disk and the file is unchanged. " +
+	return rejectedPrefix + " to " + path + "; it was NOT written to disk and the file is unchanged. " +
 		"Do not re-apply the identical change — revise your approach or ask the user what they would prefer before editing again."
 }
