@@ -164,3 +164,32 @@ func TestLoopDetectionIsOptIn(t *testing.T) {
 		t.Fatalf("resp = %+v, %v: a call without DetectLoops was checked", resp, err)
 	}
 }
+
+// Provider routing is OpenRouter's own unless OPEN_AGENT_PROVIDER_MODE asks:
+// "pin" tries the last provider first (with fallbacks, never an ignored
+// one), "price" sorts by price.
+func TestProviderModes(t *testing.T) {
+	prov := func(c *Client) map[string]any {
+		b, _ := c.body(nil, ChatOptions{Model: "m", PreferProvider: "Crusoe"}, false)
+		var m map[string]any
+		json.Unmarshal(b, &m)
+		p, _ := m["provider"].(map[string]any)
+		return p
+	}
+	if p := prov(New("k")); p != nil {
+		t.Fatalf("default routing changed: %v", p)
+	}
+	t.Setenv("OPEN_AGENT_PROVIDER_MODE", "pin")
+	c := New("k")
+	if p := prov(c); fmt.Sprint(p["order"]) != "[Crusoe]" || p["allow_fallbacks"] != true {
+		t.Fatalf("pin: %v", p)
+	}
+	c.markBadProvider("Crusoe")
+	if p := prov(c); p["order"] != nil {
+		t.Fatalf("an ignored provider is still preferred: %v", p)
+	}
+	t.Setenv("OPEN_AGENT_PROVIDER_MODE", "price")
+	if p := prov(New("k")); p["sort"] != "price" || p["order"] != nil {
+		t.Fatalf("price: %v", p)
+	}
+}

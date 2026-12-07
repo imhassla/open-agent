@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -261,6 +262,13 @@ type ChatOptions struct {
 	// which drops such a reply and retries — callers that cannot handle an
 	// empty reply leave it off.
 	DetectLoops bool
+	// PreferProvider is the upstream that served the previous step, which
+	// holds its prompt cache. It is tried first only with
+	// OPEN_AGENT_PROVIDER_MODE=pin: an A/B (2026-12-07, 3 families × 5 runs)
+	// found pinning faster and steadier on cache but not cheaper (it can lock
+	// a run to an expensive provider), and "price" (sort by price) 3× slower
+	// on fp4-quantized providers. Default routing stays OpenRouter's.
+	PreferProvider string
 }
 
 // ReasoningEfforts are the accepted --effort / --plan-effort values.
@@ -315,8 +323,22 @@ func (c *Client) body(msgs []Message, opt ChatOptions, stream bool) ([]byte, err
 	if opt.JSONObject {
 		m["response_format"] = map[string]any{"type": "json_object"}
 	}
-	if ign := c.ignoredProviders(); len(ign) > 0 {
-		m["provider"] = map[string]any{"ignore": ign}
+	prov := map[string]any{}
+	ign := c.ignoredProviders()
+	if len(ign) > 0 {
+		prov["ignore"] = ign
+	}
+	switch os.Getenv("OPEN_AGENT_PROVIDER_MODE") {
+	case "pin":
+		if p := opt.PreferProvider; p != "" && !slices.Contains(ign, p) {
+			prov["order"] = []string{p}
+			prov["allow_fallbacks"] = true
+		}
+	case "price":
+		prov["sort"] = "price"
+	}
+	if len(prov) > 0 {
+		m["provider"] = prov
 	}
 	if stream {
 		m["stream"] = true

@@ -52,6 +52,10 @@ func guardRecoveryNote(reason string) string {
 		"different approach. If something outside your control blocks you, call final_answer and say what blocks you.)"
 }
 
+// ForgetCarriedApplied makes edits in a loaded transcript not count as this
+// worker's own applied change (a verify-retry must change something).
+func (a *Agent) ForgetCarriedApplied() { a.carriedApplied = false }
+
 // MaxCarryBytes bounds a carried-over transcript (see Transcript). Past this a
 // continuation falls back to the folded dialog: re-sending a huge transcript
 // costs more than re-reading the few files the next turn actually needs.

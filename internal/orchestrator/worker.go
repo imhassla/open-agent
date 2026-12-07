@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -72,6 +73,31 @@ type Options struct {
 // package main reference orchestrator.ApproveFunc without importing internal/agent).
 type ApproveFunc = agent.ApproveFunc
 
+// goTools only work on Go code.
+var goTools = []string{"go_symbols", "go_find_refs", "go_replace_func", "go_fmt", "go_eval"}
+
+// goProject reports whether the working directory is Go code: a go.mod here
+// or in a parent directory, or .go files here.
+func goProject() bool {
+	dir, err := os.Getwd()
+	if err != nil {
+		return true // unknown: keep the tools
+	}
+	if m, _ := filepath.Glob(filepath.Join(dir, "*.go")); len(m) > 0 {
+		return true
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return false
+		}
+		dir = parent
+	}
+}
+
 // RegistryFor builds the tool registry for a role. ask/cheap get plain chat
 // (no tools); code gets the core tools + shared memory, plus
 // code_consensus.
@@ -112,6 +138,11 @@ func RegistryFor(role Role, d *Deps, bud *budget.Budget, taskID string) *agent.R
 	// Upgrade web_search from the scraped-DDG default to grounded, cited
 	// OpenRouter (Sonar) search — far more relevant, and every source is returned.
 	agent.RegisterWebSearch(reg, d.Client, d.Search, bud, d.Emit, taskID)
+	if !goProject() {
+		// Their schemas went out with every step of every task — about 2.5 KB of
+		// prefix — and outside Go they can only fail (traces: <0.1% of calls).
+		reg.Remove(goTools...)
+	}
 	if role == RoleResearch {
 		// Read-only: research investigates and synthesizes, it must not mutate the
 		// tree. Remove EVERY mutating tool — go_replace_func and go_fmt (write=true)

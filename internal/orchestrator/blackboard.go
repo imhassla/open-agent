@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"encoding/json"
+	"github.com/imhassla/open-agent/internal/llm"
 	"os"
 	"sync"
 )
@@ -19,6 +20,9 @@ type Artifact struct {
 	Summary         string  `json:"summary,omitempty"`
 	Tokens          int     `json:"tokens"`
 	Cost            float64 `json:"cost"`
+	// Transcript is the worker's conversation (agent.Transcript), for a
+	// verify-retry to continue from. Never checkpointed.
+	Transcript []llm.Message `json:"-"`
 }
 
 // Blackboard is the concurrency-safe, run-scoped shared state through which

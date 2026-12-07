@@ -100,6 +100,9 @@ type Agent struct {
 	sendInput           string     // the current Send's user message (thisSend finds where the Send began)
 	lastPromptTokens    int        // prompt tokens of the last billed step (chargeCutOff's estimate base)
 	lastPromptCost      float64    // its prompt-side cost
+	lastWire            int        // wireBytes(a.msgs) when lastPromptTokens was billed (growth since = new context)
+	compactStep         int        // step of the last proactive compaction (spacing, see nearWindow)
+	provider            string     // upstream that served the last billed step (PreferProvider)
 	lengthRetries       int        // max_tokens-truncation retries this Send (bounded by maxLengthRetries)
 	loopRetries         int        // replies dropped for a repetition loop this Send (bounded by maxLoopRetries)
 	loopWarm            bool       // the step being retried after a loop samples at loopRetryTemp
@@ -327,6 +330,7 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 	a.guardRecoveries = 0
 	a.lengthRetries = 0
 	a.loopRetries = 0
+	a.compactStep = 0
 	a.loopWarm = false
 	a.narrationNudges = 0
 	a.editsApplied = 0
@@ -400,6 +404,17 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 		if a.loopWarm && callOpts.Temperature < loopRetryTemp {
 			callOpts.Temperature = loopRetryTemp
 		}
+		// Compact before the window is full, not after the provider rejects
+		// the request: some endpoints cut the middle out silently instead,
+		// and a 400 at step 200 of a long task costs a wasted call first.
+		if a.nearWindow(callOpts.MaxTokens) && (a.compactStep == 0 || step-a.compactStep >= 3) {
+			a.compactStep = step
+			if a.compact(ctx, bud) == nil {
+				a.lastPromptTokens = 0 // stale until the next step bills the smaller prompt
+				a.emit(event.Event{Kind: "task", TaskID: a.Label, Model: a.Model, Text: "proactive-compact"})
+			}
+		}
+		callOpts.PreferProvider = a.provider
 		resp, err := a.chat(ctx, callOpts)
 		if err != nil {
 			var ae *llm.APIError
@@ -465,6 +480,10 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 		// The prompt part of this step's real bill — the best estimate of the
 		// next step's prompt if that one is cut off mid-stream (chargeCutOff).
 		a.lastPromptTokens = resp.Usage.PromptTokens
+		a.lastWire = wireBytes(a.msgs)
+		if resp.Provider != "" {
+			a.provider = resp.Provider // where the freshest cache is (a fallback moves it)
+		}
 		a.lastPromptCost = max(stepCost-llm.CostUSD(a.Model, 0, resp.Usage.CompletionTokens), 0)
 		a.TotalCachedTokens += resp.Usage.CachedTokens()
 		bud.ChargeUsage(resp.Usage.PromptTokens, resp.Usage.CompletionTokens, resp.Usage.TotalTokens, stepCost)
@@ -671,6 +690,23 @@ func (a *Agent) chargeCutOff(resp *llm.Response, bud *budget.Budget, step int) {
 	bud.ChargeUsage(prompt, completion, prompt+completion, cost)
 	a.emit(event.Event{Kind: "step", TaskID: a.Label, Model: a.Model, Step: step, Tokens: prompt + completion,
 		PromptTokens: prompt, CompletionTokens: completion, Cost: cost, Text: "estimated: cut off mid-response"})
+}
+
+// compactAt is the share of the model's context window past which the next
+// request is compacted first (prompt plus the completion allowance).
+const compactAt = 0.8
+
+// nearWindow reports whether the next request would fill more than compactAt
+// of the model's context window: the last billed prompt (the provider's own
+// count) plus what the history grew by since, at ~3 bytes per token. False
+// when the window or the last count is unknown.
+func (a *Agent) nearWindow(maxTokens int) bool {
+	window := llm.ContextLength(a.Model)
+	if window <= 0 || a.lastPromptTokens <= 0 {
+		return false
+	}
+	est := a.lastPromptTokens + max(wireBytes(a.msgs)-a.lastWire, 0)/3 + maxTokens
+	return float64(est) > compactAt*float64(window)
 }
 
 // onLoop drops a reply that fell into a repetition loop and re-issues the

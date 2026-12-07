@@ -276,3 +276,44 @@ func TestOversizedTranscriptIsCarriedElided(t *testing.T) {
 		t.Fatalf("carry = %d bytes, first result %.60q", wireBytes(got), got[1].Content)
 	}
 }
+
+// A request about to pass 80% of the model's window is compacted first,
+// instead of waiting for the provider to reject it.
+func TestProactiveCompaction(t *testing.T) {
+	llm.SetContextLength("small/model", 20000)
+	big := strings.Repeat("port 22 open\n", 400)
+	var summarized int
+	d := &optsDoer{fn: func(call int) *llm.Response {
+		return nil
+	}}
+	d.fn = func(call int) *llm.Response {
+		last := d.got[call]
+		if last[0].Content == SummarizeSystemPrompt {
+			summarized++
+			return &llm.Response{Message: llm.Message{Role: "assistant", Content: "SUMMARY"}}
+		}
+		if call >= 12 {
+			return &llm.Response{Message: llm.Message{Role: "assistant", Content: "done"}, Usage: llm.Usage{PromptTokens: 2000}}
+		}
+		// The prompt grows ~1.7K tokens a step: crosses 80% of 20K by step ~8.
+		prompt := 2000 + 1700*call
+		return &llm.Response{Message: llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: fmt.Sprintf("c%d", call), Type: "function",
+			Function: llm.FunctionCall{Name: "scan", Arguments: fmt.Sprintf(`{"n":%d}`, call)}}}}, Usage: llm.Usage{PromptTokens: prompt}}
+	}
+	reg := NewRegistry()
+	reg.Register(Tool{Def: schema("scan", "s", obj(props{})), Handler: func(context.Context, map[string]any) (string, error) { return big, nil }})
+	a := &Agent{Client: d, Model: "small/model", Registry: reg, MaxSteps: 30}
+	res, err := a.Run(context.Background(), "scan everything")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summarized == 0 {
+		t.Fatal("no proactive compaction before the window filled")
+	}
+	if summarized > 4 {
+		t.Fatalf("compacted %d times: thrashing", summarized)
+	}
+	if res.Answer != "done" {
+		t.Fatalf("answer = %q", res.Answer)
+	}
+}

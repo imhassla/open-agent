@@ -112,6 +112,12 @@ func DefaultRunner(ctx context.Context, d *Deps, t Task, inputs map[string]Artif
 			return a.Content, ok
 		})
 	}
+	if len(t.Carry) > 0 {
+		ag.LoadHistory(t.Carry)
+		// The attempt's edits are on disk but failed verification: the retry
+		// must change something itself, so they do not satisfy the apply guard.
+		ag.ForgetCarriedApplied()
+	}
 	res, err := ag.Run(ctx, buildTaskPrompt(t, inputs))
 	if err != nil {
 		// Carry the worker identity + spend on the error path so runWithVerify can
@@ -133,6 +139,7 @@ func DefaultRunner(ctx context.Context, d *Deps, t Task, inputs map[string]Artif
 		Summary:         boundedSummary(res.Answer),
 		Tokens:          ag.TotalTokens,
 		Cost:            ag.TotalCost,
+		Transcript:      ag.Transcript(),
 	}, nil
 }
 

@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"fmt"
+	"github.com/imhassla/open-agent/internal/llm"
 	"github.com/imhassla/open-agent/internal/skills"
 	"strings"
 )
@@ -67,6 +68,10 @@ type Task struct {
 	// by runWithVerify to escalate a verify-retry onto a strictly stronger rung
 	// after the current model failed the gate. Ephemeral (json:"-").
 	ForceModel string `json:"-"`
+	// Carry is the failed attempt's transcript a verify-retry starts from, so
+	// it does not re-read what the attempt already read (traces: 44% of a
+	// retry's first steps were re-exploration). Ephemeral (json:"-").
+	Carry []llm.Message `json:"-"`
 }
 
 // Plan is a goal decomposed into a dependency-aware task graph.

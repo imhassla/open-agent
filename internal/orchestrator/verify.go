@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/imhassla/open-agent/internal/llm"
 	"regexp"
 	"strings"
 
@@ -328,6 +329,24 @@ func changedFilesHint() string {
 // Reflexion retry: on failure the concrete failure feedback is appended to the
 // task goal and the worker tries again, up to retries times.
 func runWithVerify(ctx context.Context, d *Deps, t Task, inputs map[string]Artifact, bud *budget.Budget, run Runner, v Verifier, retries int) (Artifact, error) {
+	art, err := verifyAttempts(ctx, d, t, inputs, bud, run, v, retries)
+	art.Transcript = nil // for the retries only: not kept on the blackboard
+	return art, err
+}
+
+// readsSkills reports whether a transcript loaded skill bodies: those reach
+// a retry as sources (taskWithSkillSources), never as carried text — a
+// carried body would bypass the skill eligibility rules.
+func readsSkills(msgs []llm.Message) bool {
+	for _, m := range msgs {
+		if m.Role == "tool" && (m.Name == "skill_view" || m.Name == "skills_list") {
+			return true
+		}
+	}
+	return false
+}
+
+func verifyAttempts(ctx context.Context, d *Deps, t Task, inputs map[string]Artifact, bud *budget.Budget, run Runner, v Verifier, retries int) (Artifact, error) {
 	// Classify ONCE from the original goal. UNCONDITIONAL (not gated on routing): the
 	// execution gate routes on Task.Class (D12), so it must be populated even when the
 	// rating router is off/pinned/storeless. Retry-stable — retryTask copies this
@@ -398,6 +417,9 @@ func runWithVerify(ctx context.Context, d *Deps, t Task, inputs map[string]Artif
 			d.Emit.Emit(event.Event{Kind: "task", TaskID: t.ID, Text: fmt.Sprintf("verify-failed; escalating %s -> %s and retrying", art.Model, up)})
 		} else {
 			d.Emit.Emit(event.Event{Kind: "task", TaskID: t.ID, Text: "verify-failed; retrying"})
+		}
+		if t.Role == RoleCode && !readsSkills(art.Transcript) {
+			retryTask.Carry = art.Transcript
 		}
 		retryTask.Goal = t.Goal +
 			retryFeedbackMarker + "\n" + verdict.Feedback +

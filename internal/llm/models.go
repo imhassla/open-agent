@@ -205,6 +205,17 @@ func ContextLength(slug string) int {
 	return contextLengths[slug]
 }
 
+// SetContextLength records a model's window (tests, and callers that know
+// it better than the catalog).
+func SetContextLength(slug string, tokens int) {
+	pricingMu.Lock()
+	defer pricingMu.Unlock()
+	if contextLengths == nil {
+		contextLengths = map[string]int{}
+	}
+	contextLengths[slug] = tokens
+}
+
 // Page sizes for web_fetch: one fetched part may take about a 32nd of the
 // model's window (at ~3.5 characters per token), between a floor that still
 // holds a typical README section and a ceiling that keeps a page from
