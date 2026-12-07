@@ -9,7 +9,7 @@ func TestFetchCharsFollowsTheWindow(t *testing.T) {
 	pricingMu.Unlock()
 	defer func() { pricingMu.Lock(); contextLengths = old; pricingMu.Unlock() }()
 
-	for slug, want := range map[string]int{"small": fetchCharsMin, "mid": 28672, "huge": fetchCharsMax, "unknown": FetchCharsDefault} {
+	for slug, want := range map[string]int{"small": fetchCharsMin, "mid": 14336, "huge": fetchCharsMax, "unknown": FetchCharsDefault} {
 		if got := FetchChars(slug); got != want {
 			t.Errorf("FetchChars(%s) = %d, want %d", slug, got, want)
 		}

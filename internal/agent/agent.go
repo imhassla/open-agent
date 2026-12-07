@@ -470,7 +470,7 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 		bud.ChargeUsage(resp.Usage.PromptTokens, resp.Usage.CompletionTokens, resp.Usage.TotalTokens, stepCost)
 		a.emit(event.Event{Kind: "step", TaskID: a.Label, Model: a.Model, Step: step, Tokens: stepTokens,
 			PromptTokens: resp.Usage.PromptTokens, CompletionTokens: resp.Usage.CompletionTokens,
-			CachedTokens: resp.Usage.CachedTokens(), Cost: stepCost})
+			CachedTokens: resp.Usage.CachedTokens(), Cost: stepCost, Provider: resp.Provider})
 
 		if looped {
 			if r := a.onLoop(step); r != nil {

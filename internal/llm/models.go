@@ -205,14 +205,16 @@ func ContextLength(slug string) int {
 	return contextLengths[slug]
 }
 
-// Page sizes for web_fetch: one fetched page may take about a sixteenth of
-// the model's window (at ~3.5 characters per token), between a floor that
-// still holds a typical README section and a ceiling that keeps one page
-// from crowding out the task on million-token models.
+// Page sizes for web_fetch: one fetched part may take about a 32nd of the
+// model's window (at ~3.5 characters per token), between a floor that still
+// holds a typical README section and a ceiling that keeps a page from
+// crowding out the task. Every later step re-sends it: traces showed two
+// 40 KB parts take a prompt from 6.5K to 32K tokens for a version lookup, so
+// the ceiling is 20 KB and a longer page is read on with start.
 const (
 	FetchCharsDefault = 12000 // window unknown
 	fetchCharsMin     = 6000
-	fetchCharsMax     = 40000
+	fetchCharsMax     = 20000
 )
 
 // FetchChars is how many characters of a page web_fetch returns per call
@@ -222,7 +224,7 @@ func FetchChars(slug string) int {
 	if n <= 0 {
 		return FetchCharsDefault
 	}
-	return min(max(n*7/32, fetchCharsMin), fetchCharsMax)
+	return min(max(n*7/64, fetchCharsMin), fetchCharsMax)
 }
 
 // ModelLive reports whether slug is servable per the last fetched catalog.

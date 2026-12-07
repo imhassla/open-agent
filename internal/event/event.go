@@ -23,6 +23,9 @@ type Event struct {
 	Phase            string `json:",omitempty"`
 	PromptTokens     int    `json:",omitempty"`
 	CompletionTokens int    `json:",omitempty"`
+	// Provider is the upstream OpenRouter routed a step to: prompt caches are
+	// per provider, so a cache miss mid-run shows up as a provider change.
+	Provider string `json:",omitempty"`
 	SkillName        string `json:",omitempty"` // skill load/read identity, never instruction contents
 	SkillSource      string `json:",omitempty"` // canonical SKILL.md path
 	// Tool carries the full detail of a tool call on "tool" (start: CallID,

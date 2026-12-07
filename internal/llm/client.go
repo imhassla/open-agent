@@ -226,6 +226,7 @@ type Response struct {
 	FinishReason string
 	Usage        Usage
 	Model        string
+	Provider     string // the upstream that served it, when OpenRouter says
 }
 
 // Citations flattens the message's web-search annotations into (url,title) pairs.
@@ -475,6 +476,7 @@ func (c *Client) doChat(ctx context.Context, body []byte, model string, detectLo
 		FinishReason: normalizeFinish(cr.Choices[0].FinishReason, cr.Choices[0].NativeFinish),
 		Usage:        cr.Usage,
 		Model:        cr.Model,
+		Provider:     cr.Provider,
 	}, false, nil
 }
 
@@ -760,6 +762,7 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 		FinishReason: normalizeFinish(finish, native),
 		Usage:        usage,
 		Model:        model,
+		Provider:     provider,
 	}
 	if captureReasoning {
 		rAcc.apply(&resp2.Message)
