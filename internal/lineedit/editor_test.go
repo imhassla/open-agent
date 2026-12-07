@@ -126,6 +126,21 @@ func TestClipboardImageCtrlV(t *testing.T) {
 	}
 }
 
+// runTimed is run with the chunks sent gap apart, as typed.
+func runTimed(t *testing.T, e *Editor, gap time.Duration, chunks ...string) (Result, error) {
+	t.Helper()
+	ch := make(chan []byte)
+	go func() {
+		for _, c := range chunks {
+			ch <- []byte(c)
+			time.Sleep(gap)
+		}
+		close(ch)
+	}()
+	e.In, e.Out, e.Fd = ch, io.Discard, -1
+	return e.ReadLine("")
+}
+
 func TestHistoryNavigation(t *testing.T) {
 	h := OpenHistory(filepath.Join(t.TempDir(), "h"), 10)
 	h.Add("first")
@@ -134,7 +149,9 @@ func TestHistoryNavigation(t *testing.T) {
 	if res.Text != "second\nline" {
 		t.Fatalf("up recalls the last entry: %q", res.Text)
 	}
-	res, _, _ = run(t, &Editor{History: h}, "draft", "\x1b[A", "\x1b[A", "\x1b[A", "\x1b[B", "\x1b[B", "\x1b[B", "\r")
+	// Key presses come tens of milliseconds apart; sent at once they would
+	// read as a mouse wheel (TestWheelBurstIsNotHistory).
+	res, _ = runTimed(t, &Editor{History: h}, 30*time.Millisecond, "draft", "\x1b[A", "\x1b[A", "\x1b[A", "\x1b[B", "\x1b[B", "\x1b[B", "\r")
 	if res.Text != "draft" {
 		t.Fatalf("down past the newest restores the draft: %q", res.Text)
 	}
@@ -226,4 +243,50 @@ func TestLiveModeHooks(t *testing.T) {
 	if !strings.HasPrefix(res.Display, "[Pasted text #1") || strings.Count(res.Text, "\n") < 29 {
 		t.Fatalf("Display %q / Text lines %d", res.Display, strings.Count(res.Text, "\n"))
 	}
+}
+
+// A terminal with nothing to scroll (tmux, screen, Konsole/QTerminal with an
+// empty scrollback) sends the mouse wheel as a burst of Up/Down keys: that
+// must not walk the input history. Single presses, and two bunched together
+// (a held key over SSH), still do.
+func TestWheelBurstIsNotHistory(t *testing.T) {
+	hist := func() *History { // fresh per case: a submitted line joins the history
+		h := OpenHistory(filepath.Join(t.TempDir(), "h"), 10)
+		h.Add("first")
+		h.Add("second")
+		return h
+	}
+	res, _ := runTimed(t, &Editor{History: hist()}, 30*time.Millisecond, "draft", "\x1b[A\x1b[A\x1b[A", "\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B", "\r")
+	if res.Text != "draft" {
+		t.Fatalf("wheel bursts in one read changed the input to %q", res.Text)
+	}
+	res, _ = runTimedThen(t, &Editor{History: hist()}, 2*time.Millisecond, []string{"draft", "\x1b[A", "\x1bOA", "\x1b[A"}, "\r")
+	if res.Text != "draft" {
+		t.Fatalf("a wheel burst over several reads changed the input to %q", res.Text)
+	}
+	res, _ = runTimed(t, &Editor{History: hist()}, 30*time.Millisecond, "draft", "\x1b[A\x1b[A", "\r")
+	if res.Text != "first" {
+		t.Fatalf("two bunched Up keys = %q, want two history steps", res.Text)
+	}
+	res, _ = runTimed(t, &Editor{History: hist()}, 30*time.Millisecond, "draft", "\x1b[A", "\r")
+	if res.Text != "second" {
+		t.Fatalf("one Up = %q", res.Text)
+	}
+}
+
+// runTimedThen sends burst gap apart, pauses as a person would, then sends last.
+func runTimedThen(t *testing.T, e *Editor, gap time.Duration, burst []string, last string) (Result, error) {
+	t.Helper()
+	ch := make(chan []byte)
+	go func() {
+		for _, c := range burst {
+			ch <- []byte(c)
+			time.Sleep(gap)
+		}
+		time.Sleep(50 * time.Millisecond)
+		ch <- []byte(last)
+		close(ch)
+	}()
+	e.In, e.Out, e.Fd = ch, io.Discard, -1
+	return e.ReadLine("")
 }

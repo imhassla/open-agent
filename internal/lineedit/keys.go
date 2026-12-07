@@ -33,6 +33,7 @@ const (
 	keyCtrl  // other control keys; letter in key.r ('a'..'z')
 	keyShiftLeft
 	keyAltUp
+	keyWheel // a burst of Up/Down that is a mouse wheel, not key presses (arrowOrWheel)
 )
 
 type key struct {

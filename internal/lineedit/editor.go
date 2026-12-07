@@ -206,6 +206,9 @@ func (e *Editor) nextKey() (key, error) {
 			k, n, more := parseKey(e.pending, false)
 			if !more {
 				e.pending = e.pending[n:]
+				if k.kind == keyUp || k.kind == keyDown {
+					return e.arrowOrWheel(k), nil
+				}
 				return k, nil
 			}
 			// An incomplete sequence: wait briefly for its rest, else take it as is.
@@ -239,6 +242,58 @@ func (e *Editor) nextKey() (key, error) {
 			return key{}, io.EOF
 		}
 		e.pending = append(e.pending, chunk...)
+	}
+}
+
+// A terminal that thinks there is nothing to scroll — tmux and screen (their
+// own alternate screen), Konsole/QTerminal before the scrollback has any
+// lines — turns the mouse wheel into Up/Down keys. Those come in bursts, a
+// few milliseconds apart; key presses, even a held key repeating, come tens
+// of milliseconds apart. A burst of at least wheelBurst Up/Down keys with
+// gaps under wheelGap is read as the wheel and ignored, so scrolling never
+// walks the input history. Two keys bunched together (a held key over a slow
+// SSH link) are still keys.
+const (
+	wheelGap   = 12 * time.Millisecond
+	wheelBurst = 3
+)
+
+// arrowOrWheel decides whether the Up/Down key k just read starts a wheel
+// burst: it looks at the Up/Down keys right behind it, waiting up to
+// wheelGap for each, and consumes them only when they make a burst.
+func (e *Editor) arrowOrWheel(k key) key {
+	count, off := 1, 0
+	for {
+		if off >= len(e.pending) {
+			chunk, ok := e.waitChunk(wheelGap)
+			if !ok {
+				break
+			}
+			e.pending = append(e.pending, chunk...)
+			continue
+		}
+		nk, n, more := parseKey(e.pending[off:], false)
+		if more || (nk.kind != keyUp && nk.kind != keyDown) {
+			break
+		}
+		off += n
+		count++
+	}
+	if count >= wheelBurst {
+		e.pending = e.pending[off:]
+		return key{kind: keyWheel}
+	}
+	return k
+}
+
+// waitChunk reads the next input chunk, giving up after d (or at end of
+// input, which the next read reports again).
+func (e *Editor) waitChunk(d time.Duration) ([]byte, bool) {
+	select {
+	case chunk, ok := <-e.In:
+		return chunk, ok
+	case <-time.After(d):
+		return nil, false
 	}
 }
 

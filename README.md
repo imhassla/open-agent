@@ -100,6 +100,11 @@ output scrolls above it, with the turn's plan and status line just over the inpu
 
 `OPEN_AGENT_LIVE=0` keeps the classic prompt (input only between turns).
 
+The mouse wheel scrolls the terminal, never the input history. Where the
+terminal has nothing to scroll it sends the wheel as ↑/↓ keys (tmux and screen,
+Konsole/QTerminal before any output has scrolled); those bursts are ignored. In
+tmux, `set -g mouse on` makes the wheel scroll tmux's own scrollback.
+
 ### Terminal output
 
 Work is shown as compact cells, not a raw stream — the command or edit, a status, and a
