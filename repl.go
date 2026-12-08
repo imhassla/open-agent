@@ -1631,6 +1631,7 @@ while a turn runs (the input stays open under the output):
   Tab                       queue the message for after the turn
   Shift+← / Alt+↑           (empty input) take the last queued message back to edit it
   Esc / Ctrl-C              stop the turn
+  Ctrl-O                    show the last collapsed output in full; then ↑/↓ earlier / later ones
   OPEN_AGENT_LIVE=0         environment switch back to the classic prompt
 `)
 }

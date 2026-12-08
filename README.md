@@ -123,10 +123,13 @@ short preview:
   └ 2 -    return a - b
     2 +    return a + b
 • Fixed add() in calc.py; t.py passes.
-─ Worked 8s · 4 tools · 27.1k tok · $0.0005 · deepseek-v4.1-flash · expand: /show <#>
+─ Worked 8s · 4 tools · 27.1k tok · $0.0005 · deepseek-v4.1-flash · expand: ctrl-o or /show <#>
 ```
 
-A cell with hidden lines ends in `#N`: `/show N` in a session (or
+A cell with hidden lines ends in `#N`: Ctrl-O in a session prints the newest
+such cell in full, then ↑/↓ print the earlier / later ones until another key
+(also while a turn runs);
+`/show N` in a session (or
 `open-agent show <run_id> N` after a one-shot run) prints it in full — the whole command,
 all output, the whole diff; `open-agent show <run_id>` expands every cell, and `/verbose`
 or `--verbose` prints cells expanded as they happen. On a terminal a live status line

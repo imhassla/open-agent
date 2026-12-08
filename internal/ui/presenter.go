@@ -58,6 +58,10 @@ type Presenter struct {
 	cells  map[int]string           // full expansion by cell id
 	nextID int
 	hidden bool // some printed cell was collapsed (→ footer hint)
+	// collapsed lists the ids of cells printed collapsed, oldest first;
+	// expandAt is the one ExpandPrev showed last (0: none since the newest).
+	collapsed []int
+	expandAt  int
 
 	// streamed assistant text
 	textOpen    bool
@@ -146,6 +150,52 @@ func (p *Presenter) Cell(id int) (string, bool) {
 	defer p.mu.Unlock()
 	s, ok := p.cells[id]
 	return s, ok
+}
+
+// Expand prints the full content of a collapsed cell and reports whether
+// there was one: dir -1 is the one before the cell it showed last (the newest
+// when it has shown none since the newest was printed), +1 the one after it.
+// With wrap, -1 past the oldest goes round to the newest.
+func (p *Presenter) Expand(dir int, wrap bool) bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var ids []int
+	for _, c := range p.collapsed {
+		if _, ok := p.cells[c]; ok {
+			ids = append(ids, c)
+		}
+	}
+	id := 0
+	switch {
+	case dir < 0:
+		for i := len(ids) - 1; i >= 0; i-- {
+			if p.expandAt == 0 || ids[i] < p.expandAt {
+				id = ids[i]
+				break
+			}
+		}
+		if id == 0 && wrap && len(ids) > 0 {
+			id = ids[len(ids)-1]
+		}
+	case p.expandAt != 0:
+		for _, c := range ids {
+			if c > p.expandAt {
+				id = c
+				break
+			}
+		}
+	}
+	if id == 0 {
+		return false
+	}
+	p.expandAt = id
+	ls := []string{p.st.dim(fmt.Sprintf("── #%d ──", id))}
+	ls = append(ls, strings.Split(p.cells[id], "\n")...)
+	p.printLines(append(ls, p.st.dim(fmt.Sprintf("── end of #%d ──", id)))...)
+	return true
 }
 
 // LastCell is the highest cell id printed so far (0 = none).
@@ -328,6 +378,11 @@ func (p *Presenter) emitCell(task string, o cellOut) {
 		last := len(pre) - 1
 		pre[last] += p.st.dim(fmt.Sprintf("  #%d", id))
 		p.hidden = true
+		p.collapsed = append(p.collapsed, id)
+		if len(p.collapsed) > maxKeptCells {
+			p.collapsed = p.collapsed[1:]
+		}
+		p.expandAt = 0
 	}
 	if tag := taskTag(task); tag != "" {
 		for i := range pre {

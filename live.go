@@ -91,11 +91,12 @@ func (s *session) startLive() error {
 		return false
 	}
 	ed.EditQueued = lv.takeBackQueued
+	ed.OnExpand = func(dir int, wrap bool) bool { return s.render.Expand(dir, wrap) }
 	s.editor = ed
 
 	out := lv.scr.Writer()
 	s.render = ui.New(ui.Options{Out: out, Err: out, TTY: true, Color: s.color,
-		Verbose: s.opts.verbose, Width: termWidth, Hint: "/show <#>",
+		Verbose: s.opts.verbose, Width: termWidth, Hint: "ctrl-o or /show <#>",
 		Live: lv.setStatus, InterruptHint: "esc to interrupt"})
 
 	winch := make(chan os.Signal, 1)

@@ -2,6 +2,7 @@ package lineedit
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -303,4 +304,21 @@ func runTimedThen(t *testing.T, e *Editor, gap time.Duration, burst []string, la
 	}()
 	e.In, e.Out, e.Fd = ch, io.Discard, -1
 	return e.ReadLine("")
+}
+
+func TestCtrlOExpandsWithoutTouchingInput(t *testing.T) {
+	var calls []string
+	e := &Editor{OnExpand: func(dir int, wrap bool) bool {
+		calls = append(calls, fmt.Sprintf("%d/%v", dir, wrap))
+		return true
+	}}
+	// Ctrl-O, ↑, ↓ walk the outputs; "x" leaves the mode and is typed; a
+	// later ↑ is an ordinary key again (no expand).
+	res, err, _ := run(t, e, "draft", "\x0f", "\x1b[A", "\x1b[B", "x", "\x1b[A", "\r")
+	if err != nil || res.Text != "draftx" {
+		t.Fatalf("text %q err %v, want draftx", res.Text, err)
+	}
+	if got := strings.Join(calls, " "); got != "-1/true -1/false 1/false" {
+		t.Fatalf("OnExpand calls %q", got)
+	}
 }

@@ -306,3 +306,48 @@ func TestStreamedTextWrapsAtWords(t *testing.T) {
 		}
 	}
 }
+
+func TestExpandPrevWalksCollapsedCells(t *testing.T) {
+	r := newRig(false, false)
+	if r.p.Expand(-1, true) {
+		t.Fatal("nothing collapsed yet, but ExpandPrev printed something")
+	}
+	r.p.BeginTurn()
+	r.tool("bash", map[string]any{"command": "seq 1 9\necho two-line command"}, event.ToolDetail{Output: "1\n2\n3\n4\n5\n6\n7\n8\n9"})
+	r.tool("bash", map[string]any{"command": "true"}, event.ToolDetail{Output: "ok"})
+	r.tool("bash", map[string]any{"command": "seq 10 19"}, event.ToolDetail{Output: "10\n11\n12\n13\n14\n15\n16\n17\n18\n19"})
+	expand := func() string {
+		r.err.Reset()
+		if !r.p.Expand(-1, true) {
+			t.Fatal("ExpandPrev found no collapsed cell")
+		}
+		return r.err.String()
+	}
+	if got := expand(); !strings.HasPrefix(got, "── #3 ──\n$ seq 10 19\n10\n") || !strings.Contains(got, "\n19\n") {
+		t.Fatalf("first Ctrl-O should show #3 in full, got:\n%s", got)
+	}
+	if got := expand(); !strings.Contains(got, "$ seq 1 9\n  echo two-line command\n1\n") || !strings.Contains(got, "\n9\n") {
+		t.Fatalf("second Ctrl-O should show #1 (whole command, all output), got:\n%s", got)
+	}
+	if got := expand(); !strings.HasPrefix(got, "── #3 ──") {
+		t.Fatalf("past the oldest it should wrap to the newest, got:\n%s", got)
+	}
+	r.tool("bash", map[string]any{"command": "seq 20 29"}, event.ToolDetail{Output: "20\n21\n22\n23\n24\n25\n26\n27\n28\n29"})
+	if got := expand(); !strings.HasPrefix(got, "── #4 ──") {
+		t.Fatalf("a new collapsed cell should be shown first, got:\n%s", got)
+	}
+	// ↑/↓ after Ctrl-O: step without wrapping.
+	if !r.p.Expand(-1, false) || !r.p.Expand(-1, false) {
+		t.Fatal("↑ should reach #3 and then #1")
+	}
+	if r.p.Expand(-1, false) {
+		t.Fatal("↑ past the oldest must not wrap")
+	}
+	r.err.Reset()
+	if !r.p.Expand(+1, false) || !strings.HasPrefix(r.err.String(), "── #3 ──") {
+		t.Fatalf("↓ after #1 should show #3, got:\n%s", r.err.String())
+	}
+	if !r.p.Expand(+1, false) || r.p.Expand(+1, false) {
+		t.Fatal("↓ should reach #4 and stop there")
+	}
+}

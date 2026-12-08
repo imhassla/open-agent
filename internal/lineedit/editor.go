@@ -105,6 +105,12 @@ type Editor struct {
 	OnTab func() bool
 	// OnEsc handles Esc; it returns true when it used the key.
 	OnEsc func() bool
+	// OnExpand, when set, shows a collapsed output in full and reports
+	// whether there was one: dir -1 the one before the last shown (the newest
+	// when none was), +1 the one after it; wrap lets -1 go round from the
+	// oldest to the newest. Ctrl-O calls it with -1 and wrap, then ↑/↓ step
+	// with -1/+1 until another key.
+	OnExpand func(dir int, wrap bool) bool
 	// EditQueued, on Shift-Left or Alt-Up with an empty input, takes back the
 	// most recently queued input to edit it again.
 	EditQueued func() (Result, bool)
@@ -117,6 +123,7 @@ type Editor struct {
 	images    int
 	cursorRow int
 	hint      string
+	expanding bool // after Ctrl-O: ↑/↓ walk collapsed outputs
 	kill      []rune
 	killTok   map[rune]*token // chips in the kill buffer (re-created on yank)
 	histIdx   int
@@ -315,6 +322,30 @@ func (e *Editor) escWait() time.Duration {
 
 func (e *Editor) handle(k key) (done bool, res Result, err error) {
 	e.hint = ""
+	if e.expanding {
+		if (k.kind == keyUp || k.kind == keyDown) && e.OnExpand != nil {
+			dir := -1
+			if k.kind == keyDown {
+				dir = +1
+			}
+			if !e.OnExpand(dir, false) {
+				if dir < 0 {
+					e.hint = "no earlier collapsed output"
+				} else {
+					e.hint = "no later collapsed output"
+				}
+			}
+			if e.hint == "" {
+				e.hint = expandHint
+			}
+			return false, Result{}, nil
+		}
+		if k.kind == keyWheel {
+			e.hint = expandHint
+			return false, Result{}, nil
+		}
+		e.expanding = false // any other key: back to editing, and it does its usual job
+	}
 	switch k.kind {
 	case keyRune:
 		e.insert(k.r)
@@ -400,6 +431,8 @@ func (e *Editor) handle(k key) (done bool, res Result, err error) {
 	return false, Result{}, nil
 }
 
+const expandHint = "↑/↓ earlier / later collapsed output · any other key to go back to typing"
+
 func (e *Editor) control(c rune) (bool, Result, error) {
 	switch c {
 	case 'a':
@@ -465,6 +498,14 @@ func (e *Editor) control(c rune) (bool, Result, error) {
 		}
 	case 'v':
 		e.pasteImageFromClipboard()
+	case 'o':
+		if e.OnExpand != nil {
+			if e.OnExpand(-1, true) {
+				e.expanding, e.hint = true, expandHint
+			} else {
+				e.hint = "no collapsed output yet"
+			}
+		}
 	}
 	return false, Result{}, nil
 }
