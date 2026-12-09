@@ -145,7 +145,12 @@ from the prompt cache):
 
 - in a session, a `code` turn that hits the step cap while making progress (it applied
   edits, or most of its tool calls succeeded) continues on its own, up to 4 more rounds (500 steps per message)
-  (`--auto-continue N`, `0` = always stop; `--max-cost` bounds the whole message). Otherwise,
+  (`--auto-continue N`, `0` = always stop; `--max-cost` bounds the whole message; each
+  round gets `--steps`, so `--auto-continue 80 --steps 500` allows up to 81 × 500 steps).
+  `--auto-continue nolim` has no round limit: the turn runs until the model finishes with
+  its answer, and it also resumes rounds the model cut short (a repetition loop,
+  announcing a step without taking it, a loop guard, an API error). It stops on
+  Esc/Ctrl-C, at `--max-cost`, or after 3 rounds in a row without progress. Otherwise,
   or after that, just type a follow-up (`continue`); it resumes on the same role;
 - a one-shot run prints `continue it with: open-agent code --resume <run_id>` (and
   `--json` reports `"resumable": true`); an optional prompt adds an instruction:

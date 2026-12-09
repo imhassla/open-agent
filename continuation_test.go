@@ -257,3 +257,61 @@ func TestSessionDoesNotAutoContinueFailingTurn(t *testing.T) {
 		t.Fatalf("unexpected extra round: last user line %q", got)
 	}
 }
+
+// stubbornModel never finishes: every reply reads a file that does not exist.
+type stubbornModel struct{ readerModel }
+
+func (m *stubbornModel) Chat(_ context.Context, msgs []llm.Message, _ llm.ChatOptions) (*llm.Response, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.n++
+	tc := llm.ToolCall{ID: fmt.Sprintf("c%d", m.n)}
+	tc.Function.Name = "read_file"
+	tc.Function.Arguments = fmt.Sprintf(`{"path":"missing%d.txt"}`, m.n)
+	return &llm.Response{Message: llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{tc}}}, nil
+}
+func (m *stubbornModel) ChatStream(ctx context.Context, msgs []llm.Message, o llm.ChatOptions, _ llm.StreamHandler) (*llm.Response, error) {
+	return m.Chat(ctx, msgs, o)
+}
+
+// nolim resumes even a round that mostly failed — the default waits — and
+// the chain ends when the model answers.
+func TestSessionNoLimitContinuesUntilAnswer(t *testing.T) {
+	root, home := t.TempDir(), t.TempDir()
+	t.Chdir(root)
+	t.Setenv("HOME", home)
+	deps := &orchestrator.Deps{Client: &readerModel{}, Tlog: telemetry.Open(home + "/t.jsonl")}
+	s := &session{deps: deps, opts: options{noStream: true, maxSteps: 3, autoCont: autoContinueNoLimit}}
+
+	s.converse(context.Background(), orchestrator.RoleCode, "survey the files")
+	if len(s.carry) != 0 {
+		t.Fatal("the nolim chain should have run to the answer and cleared the carry")
+	}
+	if got := s.history[len(s.history)-1].Content; got != "Finished." {
+		t.Fatalf("last answer = %q, want the final report", got)
+	}
+}
+
+// A nolim chain that makes no progress stops after maxIdleRounds rounds and
+// keeps its carry for the user.
+func TestSessionNoLimitStopsWhenIdle(t *testing.T) {
+	root, home := t.TempDir(), t.TempDir()
+	t.Chdir(root)
+	t.Setenv("HOME", home)
+	deps := &orchestrator.Deps{Client: &stubbornModel{}, Tlog: telemetry.Open(home + "/t.jsonl")}
+	s := &session{deps: deps, opts: options{noStream: true, maxSteps: 3, autoCont: autoContinueNoLimit}}
+
+	s.converse(context.Background(), orchestrator.RoleCode, "survey the files")
+	if len(s.carry) == 0 {
+		t.Fatal("an idle nolim chain must stop with its carry kept")
+	}
+	rounds := 0
+	for _, m := range s.history {
+		if m.Role == "user" && (m.Content == "survey the files" || m.Content == autoContinueLine) {
+			rounds++
+		}
+	}
+	if rounds != maxIdleRounds {
+		t.Fatalf("ran %d rounds, want %d", rounds, maxIdleRounds)
+	}
+}

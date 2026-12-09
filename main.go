@@ -725,7 +725,9 @@ func parseArgs(args []string) (options, []string, error) {
 		case "--auto-continue":
 			var v string
 			if v, err = next(&i, "--auto-continue"); err == nil {
-				if o.autoCont, err = strconv.Atoi(v); err != nil || o.autoCont < 0 {
+				if strings.EqualFold(v, "nolim") {
+					o.autoCont = autoContinueNoLimit
+				} else if o.autoCont, err = strconv.Atoi(v); err != nil || o.autoCont < 0 {
 					err = fmt.Errorf("invalid value %q for --auto-continue", v)
 				}
 			}
@@ -929,7 +931,8 @@ Flags:
   -v, --verbose        Show tool calls and token/cost summary
       --steps <n>      Max agent steps (default 50, code 100; for "do", global budget default 150)
       --auto-continue <n>  Session: rounds a code turn resumes by itself after hitting the step cap
-                       while it is making progress (default 4; 0 = always stop and wait)
+                       while it is making progress (default 4; 0 = always stop and wait;
+                       nolim = until the task is done and reported — see README)
       --max-tokens <n> Token ceiling (do/bench/one-shot; 0 = unbounded)
       --max-cost <usd> Cost ceiling in USD (do/bench/one-shot; 0 = unbounded)
       --deadline <dur> Wall-clock ceiling, e.g. 10m (do/bench/one-shot; 0 = none)
