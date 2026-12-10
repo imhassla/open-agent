@@ -971,19 +971,60 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 	s.idleRounds = 0
 	// A loop, not recursion: a --auto-continue nolim chain may run hundreds
 	// of rounds, and each recursive frame kept its round's worker alive.
-	for round := 0; s.converseRound(ctx, role, line, round, chainStart); round++ {
+	for round := 0; ; round++ {
+		if !s.converseRound(ctx, role, line, round, chainStart) {
+			if !s.offerMoreBudget(ctx, role, chainStart) {
+				return
+			}
+			chainStart, s.idleRounds = s.cost, 0
+		}
 		line = autoContinueLine
 	}
 }
 
-// defaultAutoContinue is how many rounds a code turn resumes by itself after
-// hitting its step cap (--auto-continue overrides). Each round is exactly what
-// the user typing "continue" did — a fresh step budget over the carried
-// transcript — so a long task runs to the end instead of stopping every 100
-// steps to wait for a keypress.
-const defaultAutoContinue = 4
+// offerMoreBudget asks, when a code message stopped at its cost cap with its
+// work carried, whether to go on with as much again; yes resumes it where it
+// stopped. Only with the terminal's line editor (s.tty): piped input would
+// answer it with the next request.
+func (s *session) offerMoreBudget(ctx context.Context, role orchestrator.Role, chainStart float64) bool {
+	limit := s.messageCap()
+	if role != orchestrator.RoleCode || limit <= 0 || ctx.Err() != nil || s.tty == nil ||
+		len(s.carry) == 0 || s.carryRole != role ||
+		(s.carryReason != "max_cost" && s.cost-chainStart < limit) {
+		return false
+	}
+	s.render.Pause()
+	defer s.render.Resume()
+	answers, done := s.approvalInput()
+	defer done()
+	fmt.Fprintf(os.Stderr, "cost limit reached: $%.2f spent on this message. Continue with another $%.2f? [y/N]: ", s.cost-chainStart, limit)
+	select {
+	case <-ctx.Done():
+		return false
+	case in, ok := <-answers:
+		if !ok || in.err != nil {
+			return false
+		}
+		switch strings.ToLower(strings.TrimSpace(in.text)) {
+		case "y", "yes", "д", "да":
+			s.render.Printf("%s", s.dim(fmt.Sprintf("(continuing where it stopped, with another $%.2f)", limit)))
+			return true
+		}
+	}
+	return false
+}
 
-// autoContinueNoLimit is --auto-continue nolim: no round limit — the chain
+// sessionCodeSteps is a session code turn's step cap per round when --steps
+// is not given: a round ends in an automatic continuation anyway, and a
+// larger round keeps more of the work in one prompt-cached transcript.
+const sessionCodeSteps = 500
+
+// sessionMaxCost is a session message's cost cap when --max-cost is not
+// given. At the cap the session offers to go on with as much again (see
+// converse); --max-cost 0 removes it.
+const sessionMaxCost = 2.0
+
+// autoContinueNoLimit is --auto-continue nolim, the default: no round limit — the chain
 // ends when the model finishes with its answer (the report), on Esc/Ctrl-C,
 // at --max-cost, or after maxIdleRounds rounds in a row without progress.
 // Besides the step cap it also resumes a round the model cut short (a
@@ -1002,7 +1043,16 @@ func (s *session) autoContinueRounds() int {
 	if s.opts.autoCont >= 0 {
 		return s.opts.autoCont
 	}
-	return defaultAutoContinue
+	return autoContinueNoLimit
+}
+
+// messageCap is the cost cap of one session message (all its rounds): the
+// --max-cost given, else sessionMaxCost. 0 = none.
+func (s *session) messageCap() float64 {
+	if s.opts.maxCostSet {
+		return s.opts.maxCostUSD
+	}
+	return sessionMaxCost
 }
 
 // shouldAutoContinue reports whether a round that just finished may be resumed
@@ -1017,7 +1067,7 @@ func (s *session) shouldAutoContinue(ctx context.Context, role orchestrator.Role
 	if role != orchestrator.RoleCode || ctx.Err() != nil || len(s.carry) == 0 || s.carryRole != role || round >= s.autoContinueRounds() {
 		return false
 	}
-	if s.opts.maxCostUSD > 0 && spent >= s.opts.maxCostUSD {
+	if c := s.messageCap(); c > 0 && spent >= c {
 		return false
 	}
 	productive := res != nil && (res.EditsApplied > 0 || toolErrors*2 < res.Steps)
@@ -1068,7 +1118,10 @@ func chainCap(maxCost, spent float64) float64 {
 func (s *session) converseRound(ctx context.Context, role orchestrator.Role, line string, round int, chainStart float64) (again bool) {
 	s.reconcileSkillMounts()
 	opts := s.opts
-	opts.maxCostUSD = chainCap(opts.maxCostUSD, s.cost-chainStart)
+	opts.maxCostUSD = chainCap(s.messageCap(), s.cost-chainStart)
+	if role == orchestrator.RoleCode && opts.maxSteps <= 0 {
+		opts.maxSteps = sessionCodeSteps
+	}
 	// The goal is the request the work started from. "continue" (typed, or
 	// an auto round) and a follow-up inside a carried turn keep it: recall,
 	// routing class and the continued prompt use it rather than the word
@@ -1091,7 +1144,7 @@ func (s *session) converseRound(ctx context.Context, role orchestrator.Role, lin
 		model = s.carryModel
 	}
 	w, err := orchestrator.BuildWorker(role, s.deps, orchestrator.Options{
-		ModelOverride: model, MaxSteps: s.opts.maxSteps,
+		ModelOverride: model, MaxSteps: opts.maxSteps,
 		Streaming: !s.opts.noStream, StreamOut: s.render.TextWriter(), Budget: oneShotBudgetFor(opts, role),
 		ApproveEdit:    s.editApprover(ctx, role), // P2 diff-preview gate (manual code-edit turns only)
 		ApproveCommand: s.commandApprover(ctx),    // manual mode: shell commands that may change things
@@ -1224,7 +1277,7 @@ func (s *session) converseRound(ctx context.Context, role orchestrator.Role, lin
 	// Re-check after the fold: compacting the history charges the session,
 	// and a round whose remaining cap is spent would run unbounded (a budget
 	// of <= 0 means no cap). Esc during the fold stops here too.
-	if auto && ctx.Err() == nil && (s.opts.maxCostUSD <= 0 || s.cost-chainStart < s.opts.maxCostUSD) {
+	if c := s.messageCap(); auto && ctx.Err() == nil && (c <= 0 || s.cost-chainStart < c) {
 		return true
 	}
 	return false

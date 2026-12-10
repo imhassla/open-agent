@@ -622,6 +622,7 @@ type options struct {
 	autoCont     int // session: extra rounds a code turn may take on its own after max_steps (-1 = default)
 	maxTokens    int
 	maxCostUSD   float64
+	maxCostSet   bool // --max-cost was given (a session's default cap applies otherwise; 0 = none)
 	deadline     time.Duration
 	noStream     bool
 	noRoute      bool
@@ -758,6 +759,7 @@ func parseArgs(args []string) (options, []string, error) {
 				if o.maxCostUSD, err = strconv.ParseFloat(v, 64); err != nil {
 					err = fmt.Errorf("invalid value %q for --max-cost", v)
 				}
+				o.maxCostSet = true
 			}
 		case "--deadline":
 			var v string
@@ -929,12 +931,14 @@ Flags:
                        route set under --no-route)
   -m, --model <slug>   Override the model for a single-role run
   -v, --verbose        Show tool calls and token/cost summary
-      --steps <n>      Max agent steps (default 50, code 100; for "do", global budget default 150)
+      --steps <n>      Max agent steps (default 50, code 100, a session's code turn 500 per round;
+                       for "do", global budget default 150)
       --auto-continue <n>  Session: rounds a code turn resumes by itself after hitting the step cap
-                       while it is making progress (default 4; 0 = always stop and wait;
-                       nolim = until the task is done and reported — see README)
+                       (default nolim: until the task is done and reported — see README;
+                       N = at most N rounds, only while making progress; 0 = always stop)
       --max-tokens <n> Token ceiling (do/bench/one-shot; 0 = unbounded)
-      --max-cost <usd> Cost ceiling in USD (do/bench/one-shot; 0 = unbounded)
+      --max-cost <usd> Cost ceiling in USD (do/bench/one-shot; 0 = unbounded); in a session
+                       per message, default 2 — at the cap it offers to go on with as much again
       --deadline <dur> Wall-clock ceiling, e.g. 10m (do/bench/one-shot; 0 = none)
       --dry-run        do: print the plan + a ladder-based cost estimate, don't run
       --candidates <n> code: best-of-N — run n (2..4) candidate workers in parallel,

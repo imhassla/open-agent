@@ -241,13 +241,14 @@ func TestSessionAutoContinuesProductiveTurn(t *testing.T) {
 	}
 }
 
+// With a round count (--auto-continue N) only a productive round resumes.
 func TestSessionDoesNotAutoContinueFailingTurn(t *testing.T) {
 	root, home := t.TempDir(), t.TempDir()
 	t.Chdir(root)
 	t.Setenv("HOME", home)
 	model := &readerModel{} // every read_file targets a missing file
 	deps := &orchestrator.Deps{Client: model, Tlog: telemetry.Open(home + "/t.jsonl")}
-	s := &session{deps: deps, opts: options{noStream: true, maxSteps: 3, autoCont: -1}}
+	s := &session{deps: deps, opts: options{noStream: true, maxSteps: 3, autoCont: 4}}
 
 	s.converse(context.Background(), orchestrator.RoleCode, "survey the files")
 	if len(s.carry) == 0 {
@@ -313,5 +314,32 @@ func TestSessionNoLimitStopsWhenIdle(t *testing.T) {
 	}
 	if rounds != maxIdleRounds {
 		t.Fatalf("ran %d rounds, want %d", rounds, maxIdleRounds)
+	}
+}
+
+// A plain `open-agent code` session: nolim rounds, a $2 cap per message;
+// --max-cost given (0 included) replaces the cap.
+func TestSessionDefaults(t *testing.T) {
+	s := &session{opts: options{autoCont: -1}}
+	if s.autoContinueRounds() != autoContinueNoLimit || s.messageCap() != sessionMaxCost {
+		t.Fatalf("defaults: rounds %d cap %v, want nolim and %v", s.autoContinueRounds(), s.messageCap(), sessionMaxCost)
+	}
+	s.opts.maxCostSet = true
+	if s.messageCap() != 0 {
+		t.Fatalf("--max-cost 0 should remove the cap, got %v", s.messageCap())
+	}
+	o, _, err := parseArgs([]string{"--auto-continue", "nolim", "--max-cost", "5"})
+	if err != nil || o.autoCont != autoContinueNoLimit || !o.maxCostSet || o.maxCostUSD != 5 {
+		t.Fatalf("parseArgs: %+v %v", o, err)
+	}
+}
+
+// Off a terminal the cost-cap question is never asked (piped input would
+// answer it with the next request).
+func TestOfferMoreBudgetNeedsTerminal(t *testing.T) {
+	s := &session{opts: options{autoCont: -1}, carry: []llm.Message{{Role: "user", Content: "x"}},
+		carryRole: orchestrator.RoleCode, carryReason: "max_cost", cost: 2.5}
+	if s.offerMoreBudget(context.Background(), orchestrator.RoleCode, 0) {
+		t.Fatal("offered more budget without a terminal")
 	}
 }
