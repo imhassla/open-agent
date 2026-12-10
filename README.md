@@ -45,8 +45,10 @@ sudo install -m 755 "/tmp/open-agent_${V}_${ARCH}/open-agent" /usr/local/bin/ope
 ```sh
 # or build from source (needs git and Go 1.21+; make fetches the Go 1.25 toolchain if older)
 git clone https://github.com/imhassla/open-agent.git && cd open-agent
-make install                     # installs to $(go env GOPATH)/bin; under 2 GB of memory
-                                 # (a 512 MB Raspberry Pi) it builds in a slower low-memory mode
+make install                     # builds as you, installs /usr/local/bin/open-agent (sudo only
+                                 # for the copy); under 2 GB of memory (a 512 MB Raspberry Pi)
+                                 # it builds in a slower low-memory mode. Per user:
+                                 # make install PREFIX=~/.local
 # or: go install github.com/imhassla/open-agent@latest
 
 make install-treesitter          # optional: richer multi-language repo_map (CGo tree-sitter)
