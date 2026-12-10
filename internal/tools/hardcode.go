@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -29,11 +30,11 @@ func isAnyTestFile(path string) bool { return testFileRe.MatchString(path) }
 // It does NOT catch degenerate implementations (e.g. an always-equal object) —
 // those share no literal and remain the reviewer's job.
 func HardcodeCheck(root string) (hardcoded bool, evidence string, ran bool) {
-	repo, err := openRepo(root)
+	top, err := repoTop(root)
 	if err != nil {
 		return false, "", false
 	}
-	_, st, err := worktreeStatus(repo)
+	st, err := repoStatus(context.Background(), top)
 	if err != nil {
 		return false, "", false
 	}

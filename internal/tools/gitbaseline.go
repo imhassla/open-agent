@@ -3,83 +3,11 @@ package tools
 import (
 	"context"
 	"fmt"
-	"os"
 	"path"
-	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
-
-	"github.com/go-git/go-billy/v5/osfs"
-	git "github.com/go-git/go-git/v5"
-	"github.com/go-git/go-git/v5/plumbing/filemode"
-	"github.com/go-git/go-git/v5/plumbing/format/gitignore"
-	"github.com/go-git/go-git/v5/plumbing/object"
-	"github.com/go-git/go-git/v5/plumbing/storer"
 )
-
-func openRepo(root string) (*git.Repository, error) {
-	if root == "" {
-		root = "."
-	}
-	return git.PlainOpenWithOptions(root, &git.PlainOpenOptions{DetectDotGit: true})
-}
-
-// worktreeStatus returns the worktree and its status with .gitignore patterns respected —
-// bare wt.Status() counts ignored-but-present files (reports/, build outputs) as untracked,
-// which poisons every consumer from clean checks to the shadow-package gate.
-func worktreeStatus(repo *git.Repository) (*git.Worktree, git.Status, error) {
-	wt, err := repo.Worktree()
-	if err != nil {
-		return nil, nil, err
-	}
-	if ps, perr := gitignore.ReadPatterns(wt.Filesystem, nil); perr == nil {
-		wt.Excludes = append(wt.Excludes, ps...)
-	}
-	// Porcelain git honors more ignore sources than go-git loads by itself:
-	// core.excludesFile globals, the XDG default (~/.config/git/ignore) when
-	// that config is unset, and .git/info/exclude. Load them all (best-effort)
-	// or phantom dirt (editor state, local settings) keeps diverging from git.
-	if ps, perr := gitignore.LoadGlobalPatterns(osfs.New("/")); perr == nil {
-		wt.Excludes = append(wt.Excludes, ps...)
-	}
-	if ps, perr := gitignore.LoadSystemPatterns(osfs.New("/")); perr == nil {
-		wt.Excludes = append(wt.Excludes, ps...)
-	}
-	wt.Excludes = append(wt.Excludes, extraIgnorePatterns(wt.Filesystem.Root())...)
-	st, err := wt.Status()
-	return wt, st, err
-}
-
-// extraIgnorePatterns reads the ignore sources go-git's loaders miss:
-// .git/info/exclude and the XDG-default global ignore file used when
-// core.excludesFile is not configured.
-func extraIgnorePatterns(root string) []gitignore.Pattern {
-	var files []string
-	files = append(files, filepath.Join(root, ".git", "info", "exclude"))
-	xdg := os.Getenv("XDG_CONFIG_HOME")
-	if xdg == "" {
-		if home, err := os.UserHomeDir(); err == nil {
-			xdg = filepath.Join(home, ".config")
-		}
-	}
-	if xdg != "" {
-		files = append(files, filepath.Join(xdg, "git", "ignore"))
-	}
-	var out []gitignore.Pattern
-	for _, f := range files {
-		data, err := os.ReadFile(f)
-		if err != nil {
-			continue
-		}
-		for _, line := range strings.Split(string(data), "\n") {
-			line = strings.TrimSpace(line)
-			if line == "" || strings.HasPrefix(line, "#") {
-				continue
-			}
-			out = append(out, gitignore.ParsePattern(line, nil))
-		}
-	}
-	return out
-}
 
 // RunWorktreeTestsOnBaselineCode implements TEST-DELTA FAIL_TO_PASS (the D12 gate):
 // it runs the WORKTREE's test files (and test fixtures) against HEAD's NON-test
@@ -108,11 +36,11 @@ func extraIgnorePatterns(root string) []gitignore.Pattern {
 // checkout (crash- and concurrency-safe), a clean tree is unestablished, and a flaky
 // baseline (fail→pass on rerun) reports established=false so the caller falls back.
 func RunWorktreeTestsOnBaselineCode(ctx context.Context, root, command string, timeoutSec int) (baselineFailed, established bool) {
-	repo, err := openRepo(root)
+	top, err := repoTop(root)
 	if err != nil {
 		return false, false
 	}
-	_, st, err := worktreeStatus(repo)
+	st, err := repoStatus(ctx, top)
 	if err != nil {
 		return false, false
 	}
@@ -145,126 +73,99 @@ func RunWorktreeTestsOnBaselineCode(ctx context.Context, root, command string, t
 	return true, true
 }
 
-// materializeTree writes every blob of a git tree into dest, preserving file
-// modes (executable bit) and reproducing symlinks as symlinks — so the baseline
-// checkout is structurally faithful to HEAD.
-func materializeTree(tree *object.Tree, dest string) error {
-	return tree.Files().ForEach(func(f *object.File) error {
-		abs := filepath.Join(dest, filepath.FromSlash(f.Name))
-		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-			return err
-		}
-		contents, err := f.Contents()
-		if err != nil {
-			return err
-		}
-		if f.Mode == filemode.Symlink {
-			_ = os.Remove(abs)
-			return os.Symlink(contents, abs) // blob contents == link target
-		}
-		osMode, err := f.Mode.ToOSFileMode()
-		if err != nil {
-			osMode = 0o644
-		}
-		mode := osMode.Perm()
-		if mode == 0 {
-			mode = 0o644
-		}
-		return os.WriteFile(abs, []byte(contents), mode)
-	})
-}
-
-func headTree(repo *git.Repository) *object.Tree {
-	head, err := repo.Head()
-	if err != nil {
-		return nil
-	}
-	commit, err := repo.CommitObject(head.Hash())
-	if err != nil {
-		return nil
-	}
-	tree, err := commit.Tree()
-	if err != nil {
-		return nil
-	}
-	return tree
-}
-
 // GitLog returns the most recent commits (hash, date, subject).
 func GitLog(root string, n int) (string, error) {
 	if n <= 0 {
 		n = 10
 	}
-	repo, err := openRepo(root)
-	if err != nil {
-		return "", err
+	if root == "" {
+		root = "."
 	}
-	iter, err := repo.Log(&git.LogOptions{})
+	out, err := gitRun(context.Background(), root, "log", "-z", "-n", strconv.Itoa(n),
+		"--date=short", "--format=%H %ad %B")
 	if err != nil {
 		return "", err
 	}
 	var b strings.Builder
-	count := 0
-	_ = iter.ForEach(func(c *object.Commit) error {
-		fmt.Fprintf(&b, "%s %s  %s\n", c.Hash.String()[:8], c.Author.When.Format("2006-01-02"), firstLine(c.Message))
-		count++
-		if count >= n {
-			return storer.ErrStop
+	for _, rec := range strings.Split(out, "\x00") {
+		// "<hash> <YYYY-MM-DD> <raw message>"
+		f := strings.SplitN(strings.TrimLeft(rec, "\n"), " ", 3)
+		if len(f) < 2 || len(f[0]) < 8 {
+			continue
 		}
-		return nil
-	})
+		msg := ""
+		if len(f) == 3 {
+			msg = firstLine(f[2])
+		}
+		fmt.Fprintf(&b, "%s %s  %s\n", f[0][:8], f[1], msg)
+	}
 	return strings.TrimRight(b.String(), "\n"), nil
 }
 
 // GitStatus lists changed files (staging+worktree status codes), or "clean".
 func GitStatus(root string) (string, error) {
-	repo, err := openRepo(root)
+	top, err := repoTop(root)
 	if err != nil {
 		return "", err
 	}
-	_, st, err := worktreeStatus(repo)
+	st, err := repoStatus(context.Background(), top)
 	if err != nil {
 		return "", err
 	}
 	if st.IsClean() {
 		return "clean", nil
 	}
+	paths := make([]string, 0, len(st))
+	for p := range st {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
 	var b strings.Builder
-	for path, s := range st {
-		fmt.Fprintf(&b, "%c%c %s\n", s.Staging, s.Worktree, path)
+	for _, p := range paths {
+		s := st[p]
+		fmt.Fprintf(&b, "%c%c %s\n", s.Staging, s.Worktree, p)
 	}
 	return strings.TrimRight(b.String(), "\n"), nil
 }
 
-// GitBlame returns per-line authorship for a file (optionally a line range).
+// GitBlame returns per-line authorship (commit, author email) of a file as
+// committed at HEAD (optionally a line range).
 func GitBlame(root, path string, start, end int) (string, error) {
-	repo, err := openRepo(root)
+	top, err := repoTop(root)
 	if err != nil {
 		return "", err
 	}
-	head, err := repo.Head()
-	if err != nil {
-		return "", err
-	}
-	commit, err := repo.CommitObject(head.Hash())
-	if err != nil {
-		return "", err
-	}
-	br, err := git.Blame(commit, path)
+	out, err := gitRun(context.Background(), top, "blame", "--line-porcelain", "HEAD", "--", path)
 	if err != nil {
 		return "", err
 	}
 	var b strings.Builder
-	for i, line := range br.Lines {
-		ln := i + 1
-		if (start > 0 && ln < start) || (end > 0 && ln > end) {
+	var hash, author string
+	ln := 0
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "\t") {
+			// Content line: closes the current entry.
+			if (start <= 0 || ln >= start) && (end <= 0 || ln <= end) {
+				h := hash
+				if len(h) > 8 {
+					h = h[:8]
+				}
+				fmt.Fprintf(&b, "%s %-16s %d: %s\n", h, clip(author, 16), ln, line[1:])
+			}
+			hash, author = "", ""
 			continue
 		}
-		h := line.Hash.String()
-		if len(h) > 8 {
-			h = h[:8]
+		if hash == "" {
+			// Entry header: "<hash> <orig-line> <final-line> [<group-size>]".
+			if f := strings.Fields(line); len(f) >= 3 {
+				hash = f[0]
+				ln, _ = strconv.Atoi(f[2])
+			}
+			continue
 		}
-		fmt.Fprintf(&b, "%s %-16s %d: %s\n", h, clip(line.Author, 16), ln, line.Text)
+		if m, ok := strings.CutPrefix(line, "author-mail "); ok {
+			author = strings.TrimSuffix(strings.TrimPrefix(m, "<"), ">")
+		}
 	}
 	return strings.TrimRight(b.String(), "\n"), nil
 }
@@ -286,16 +187,16 @@ func IsTestPath(p string) bool {
 // test file or fixture (ran=false for a non-repo or a clean tree). A tests-only
 // change has no production code delta, so FAIL_TO_PASS cannot apply to it.
 func OnlyTestsChanged(root string) (only, ran bool) {
-	repo, err := openRepo(root)
+	top, err := repoTop(root)
 	if err != nil {
 		return false, false
 	}
-	_, st, err := worktreeStatus(repo)
+	st, err := repoStatus(context.Background(), top)
 	if err != nil || st.IsClean() {
 		return false, false
 	}
 	for p, fs := range st {
-		if fs.Worktree == git.Unmodified && fs.Staging == git.Unmodified {
+		if fs.unmodified() {
 			continue
 		}
 		if !IsTestPath(p) {

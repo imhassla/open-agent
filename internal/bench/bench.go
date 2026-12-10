@@ -13,9 +13,6 @@ import (
 	"strings"
 	"time"
 
-	git "github.com/go-git/go-git/v5"
-	"github.com/go-git/go-git/v5/plumbing/object"
-
 	"github.com/imhassla/open-agent/internal/budget"
 	"github.com/imhassla/open-agent/internal/orchestrator"
 	"github.com/imhassla/open-agent/internal/tools"
@@ -158,14 +155,7 @@ func Run(ctx context.Context, deps *orchestrator.Deps, fix Fixture, lim Limits) 
 }
 
 func seedRepo(dir string, files map[string]string) error {
-	repo, err := git.PlainInit(dir, false)
-	if err != nil {
-		return err
-	}
-	wt, err := repo.Worktree()
-	if err != nil {
-		return err
-	}
+	names := make([]string, 0, len(files))
 	for name, content := range files {
 		p := filepath.Join(dir, name)
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -174,14 +164,9 @@ func seedRepo(dir string, files map[string]string) error {
 		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
 			return err
 		}
-		if _, err := wt.Add(name); err != nil {
-			return err
-		}
+		names = append(names, name)
 	}
-	_, err = wt.Commit("seed", &git.CommitOptions{
-		Author: &object.Signature{Name: "bench", Email: "bench@local", When: time.Unix(1, 0)},
-	})
-	return err
+	return tools.GitCommitFiles(dir, "seed", "bench", "bench@local", time.Unix(1, 0), names...)
 }
 
 // Builtins returns the seed fixtures. Each ships a FAILING test referencing a

@@ -116,11 +116,11 @@ func DegenerateCheck(ctx context.Context, root, command string, timeoutSec int) 
 // the tests that gate the current change (what a whole-suite metamorphic run
 // should perturb). Empty when there is no git repo or no changed test.
 func changedTestFiles(root string) []string {
-	repo, err := openRepo(root)
+	top, err := repoTop(root)
 	if err != nil {
 		return nil
 	}
-	_, st, err := worktreeStatus(repo)
+	st, err := repoStatus(context.Background(), top)
 	if err != nil {
 		return nil
 	}

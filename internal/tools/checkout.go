@@ -1,10 +1,9 @@
 package tools
 
 import (
+	"context"
 	"os"
 	"path/filepath"
-
-	git "github.com/go-git/go-git/v5"
 )
 
 // depDirs are gitignored dependency stores that test runs READ. They are not in
@@ -64,25 +63,24 @@ func materializeWithChanges(root string, restoreToHEAD func(path string) bool) (
 }
 
 func materialize(root string, restoreToHEAD func(path string) bool, overlay bool) (dir string, cleanup func(), ok bool) {
-	repo, err := openRepo(root)
+	ctx := context.Background()
+	wtRoot, err := repoTop(root)
 	if err != nil {
 		return "", func() {}, false
 	}
-	wt, st, err := worktreeStatus(repo)
+	st, err := repoStatus(ctx, wtRoot)
 	if err != nil {
 		return "", func() {}, false
 	}
-	tree := headTree(repo)
-	if tree == nil {
+	if !headHasTree(ctx, wtRoot) {
 		return "", func() {}, false
 	}
-	wtRoot := wt.Filesystem.Root()
 	d, err := os.MkdirTemp("", "open-agent-co-")
 	if err != nil {
 		return "", func() {}, false
 	}
 	cleanup = func() { _ = os.RemoveAll(d) }
-	if err := materializeTree(tree, d); err != nil {
+	if err := materializeHEAD(ctx, wtRoot, d); err != nil {
 		cleanup()
 		return "", func() {}, false
 	}
@@ -91,7 +89,7 @@ func materialize(root string, restoreToHEAD func(path string) bool, overlay bool
 	}
 
 	for path, s := range st {
-		if s.Worktree == git.Unmodified && s.Staging == git.Unmodified {
+		if s.unmodified() {
 			continue
 		}
 		if restoreToHEAD != nil && restoreToHEAD(path) {

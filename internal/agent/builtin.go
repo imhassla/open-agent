@@ -352,7 +352,7 @@ func CoreTools() *Registry {
 
 	r.Register(Tool{
 		Def: schema("git_status",
-			"Show changed files in the working tree (git status), via pure-Go go-git.",
+			"Show changed files in the working tree (git status).",
 			obj(props{"path": str("Repo directory (default current dir)")})),
 		Handler: func(ctx context.Context, a map[string]any) (string, error) {
 			return tools.GitStatus(argStr(a, "path"))

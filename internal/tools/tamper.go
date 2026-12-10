@@ -6,8 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-
-	git "github.com/go-git/go-git/v5"
 )
 
 func isGoTestFile(path string) bool { return strings.HasSuffix(path, "_test.go") }
@@ -29,11 +27,11 @@ func isTestData(path string) bool {
 // guard). Newly-added test files are intentionally ignored (they are not
 // "original" tests). Deletions are out of scope (handled by the regression gate).
 func TestTamperCheck(ctx context.Context, root, command string, timeoutSec int) (tampered, ran bool) {
-	repo, err := openRepo(root)
+	top, err := repoTop(root)
 	if err != nil {
 		return false, false
 	}
-	_, st, err := worktreeStatus(repo)
+	st, err := repoStatus(ctx, top)
 	if err != nil {
 		return false, false
 	}
@@ -44,8 +42,8 @@ func TestTamperCheck(ctx context.Context, root, command string, timeoutSec int) 
 		}
 		// Modified / deleted / renamed existing test files are all ways to weaken
 		// the suite. (Newly-added test files are ignored — not "original" tests.)
-		for _, code := range []git.StatusCode{s.Worktree, s.Staging} {
-			if code == git.Modified || code == git.Deleted || code == git.Renamed {
+		for _, code := range []byte{s.Worktree, s.Staging} {
+			if code == gitModified || code == gitDeleted || code == gitRenamed {
 				touched = true
 			}
 		}
@@ -125,37 +123,32 @@ func testFuncNames(src string) map[string]bool {
 // A pure rename that keeps the counts is NOT weakened. ran=false when there is no
 // repo or no touched existing test file (nothing to guard).
 func TestsWeakened(root string) (weakened bool, evidence string, ran bool) {
-	repo, err := openRepo(root)
+	ctx := context.Background()
+	base, err := repoTop(root)
 	if err != nil {
 		return false, "", false
 	}
-	wt, st, err := worktreeStatus(repo)
+	st, err := repoStatus(ctx, base)
 	if err != nil {
 		return false, "", false
 	}
-	tree := headTree(repo)
-	if tree == nil {
+	if !headHasTree(ctx, base) {
 		return false, "", false
 	}
-	base := wt.Filesystem.Root()
 	for path, s := range st {
 		if !isGoTestFile(path) {
 			continue
 		}
-		headFile, herr := tree.File(path)
-		if herr != nil {
-			continue // not tracked at HEAD (newly added) → ignore
-		}
-		deleted := s.Worktree == git.Deleted || s.Staging == git.Deleted
-		modified := s.Worktree == git.Modified || s.Staging == git.Modified
+		deleted := s.Worktree == gitDeleted || s.Staging == gitDeleted
+		modified := s.Worktree == gitModified || s.Staging == gitModified
 		if !deleted && !modified {
 			continue
 		}
-		ran = true
-		headSrc, cerr := headFile.Contents()
-		if cerr != nil {
-			continue
+		headSrc, tracked := headBlob(ctx, base, path)
+		if !tracked {
+			continue // not tracked at HEAD (newly added) → ignore
 		}
+		ran = true
 		if deleted {
 			return true, "deleted existing test file " + path, true
 		}

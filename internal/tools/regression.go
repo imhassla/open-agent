@@ -7,8 +7,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-
-	git "github.com/go-git/go-git/v5"
 )
 
 // RegressionCheck implements the PASS_TO_PASS half of the gate for Go repos: it
@@ -27,15 +25,14 @@ import (
 // packages to this verify (so a concurrent sibling task's edits can bleed in),
 // and skips when only non-.go files (testdata) or go.mod/go.sum changed.
 func RegressionCheck(ctx context.Context, root string, timeoutSec int) (regressed []string, ran bool) {
-	repo, err := openRepo(root)
+	wtRoot, err := repoTop(root)
 	if err != nil {
 		return nil, false
 	}
-	wt, st, err := worktreeStatus(repo)
+	st, err := repoStatus(ctx, wtRoot)
 	if err != nil {
 		return nil, false
 	}
-	wtRoot := wt.Filesystem.Root()
 	if _, err := os.Stat(filepath.Join(wtRoot, "go.mod")); err != nil {
 		return nil, false // not a Go module at the worktree root
 	}
@@ -43,7 +40,7 @@ func RegressionCheck(ctx context.Context, root string, timeoutSec int) (regresse
 	pkgSet := map[string]bool{}
 	var seedRels []string
 	for path, s := range st {
-		if s.Worktree == git.Unmodified && s.Staging == git.Unmodified {
+		if s.unmodified() {
 			continue
 		}
 		if !strings.HasSuffix(path, ".go") {
@@ -78,8 +75,7 @@ func RegressionCheck(ctx context.Context, root string, timeoutSec int) (regresse
 		pkgs = append(pkgs, p)
 	}
 
-	tree := headTree(repo)
-	if tree == nil {
+	if !headHasTree(ctx, wtRoot) {
 		return nil, false
 	}
 	tmp, err := os.MkdirTemp("", "open-agent-regress-")
@@ -87,7 +83,7 @@ func RegressionCheck(ctx context.Context, root string, timeoutSec int) (regresse
 		return nil, false
 	}
 	defer os.RemoveAll(tmp)
-	if materializeTree(tree, tmp) != nil {
+	if materializeHEAD(ctx, wtRoot, tmp) != nil {
 		return nil, false
 	}
 	overlayDeps(wtRoot, tmp) // baseline build needs the same gitignored deps

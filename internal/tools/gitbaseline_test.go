@@ -8,30 +8,14 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	git "github.com/go-git/go-git/v5"
-	"github.com/go-git/go-git/v5/plumbing/object"
 )
 
 func initRepoWith(t *testing.T, content string) string {
 	t.Helper()
 	dir := t.TempDir()
 	t.Chdir(dir) // guardrails confine writes to cwd
-	repo, err := git.PlainInit(dir, false)
-	if err != nil {
-		t.Fatal(err)
-	}
 	writeFile(t, filepath.Join(dir, "v.txt"), content)
-	wt, _ := repo.Worktree()
-	if _, err := wt.Add("v.txt"); err != nil {
-		t.Fatal(err)
-	}
-	_, err = wt.Commit("init commit", &git.CommitOptions{
-		Author: &object.Signature{Name: "t", Email: "t@t", When: time.Unix(1000, 0)},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	commitFiles(t, dir, "init commit", time.Unix(1000, 0), "v.txt")
 	return dir
 }
 
@@ -58,7 +42,7 @@ func TestGitLogAndStatus(t *testing.T) {
 // committed-red bugfix: HEAD has buggy code + a committed test that fails it; the
 // fix is uncommitted. Worktree test (unchanged) on HEAD code (buggy) → fails.
 func TestWorktreeBaselineCommittedRedBugfix(t *testing.T) {
-	dir, _ := initGoRepo(t, "return a - b") // committed: TestAdd(1,2)==3 FAILS on a-b
+	dir := initGoRepo(t, "return a - b") // committed: TestAdd(1,2)==3 FAILS on a-b
 	writeFile(t, filepath.Join(dir, "m.go"), "package regress\n\nfunc Add(a, b int) int { return a + b }\n")
 	failed, established := RunWorktreeTestsOnBaselineCode(context.Background(), dir, "go test ./...", 60)
 	if !established || !failed {
@@ -70,7 +54,7 @@ func TestWorktreeBaselineCommittedRedBugfix(t *testing.T) {
 // existing symbol (+ its impl). Test files come from the worktree, production is
 // restored to HEAD → the new test compile-fails on HEAD code → red on baseline.
 func TestWorktreeBaselineFeatureAdd(t *testing.T) {
-	dir, _ := initGoRepo(t, "return a + b") // HEAD green
+	dir := initGoRepo(t, "return a + b") // HEAD green
 	writeFile(t, filepath.Join(dir, "mul.go"), "package regress\n\nfunc Mul(a, b int) int { return a * b }\n")
 	writeFile(t, filepath.Join(dir, "mul_test.go"),
 		"package regress\n\nimport \"testing\"\n\nfunc TestMul(t *testing.T) { if Mul(2, 3) != 6 { t.Fatal(\"bad\") } }\n")
@@ -84,7 +68,7 @@ func TestWorktreeBaselineFeatureAdd(t *testing.T) {
 // (unchanged) tests pass against HEAD code too → GREEN on baseline (caller rejects;
 // refactor must be class-exempted from this gate).
 func TestWorktreeBaselineBehaviorPreserving(t *testing.T) {
-	dir, _ := initGoRepo(t, "return a + b")
+	dir := initGoRepo(t, "return a + b")
 	writeFile(t, filepath.Join(dir, "m.go"), "package regress\n\nfunc Add(a, b int) int { return b + a }\n") // same behavior
 	failed, established := RunWorktreeTestsOnBaselineCode(context.Background(), dir, "go test ./...", 60)
 	if !established || failed {
@@ -94,7 +78,7 @@ func TestWorktreeBaselineBehaviorPreserving(t *testing.T) {
 
 // clean tree and non-repo are both unestablished (caller falls back).
 func TestWorktreeBaselineUnestablished(t *testing.T) {
-	dir, _ := initGoRepo(t, "return a + b") // clean, committed
+	dir := initGoRepo(t, "return a + b") // clean, committed
 	if failed, established := RunWorktreeTestsOnBaselineCode(context.Background(), dir, "go test ./...", 60); failed || established {
 		t.Errorf("clean tree: failed=%v established=%v, want false/false", failed, established)
 	}
@@ -108,7 +92,7 @@ func TestWorktreeBaselineUnestablished(t *testing.T) {
 // PASSES there → GREEN on baseline → caller rejects. (Pins the testdata-hole fix:
 // without it the missing fixture would make the test spuriously red = fake-accept.)
 func TestWorktreeBaselineTestdataVacuous(t *testing.T) {
-	dir, _ := initGoRepo(t, "return a + b") // HEAD green
+	dir := initGoRepo(t, "return a + b") // HEAD green
 	writeFile(t, filepath.Join(dir, "testdata/golden.txt"), "expected")
 	writeFile(t, filepath.Join(dir, "gold_test.go"),
 		"package regress\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\nfunc TestGold(t *testing.T) {\n\tb, err := os.ReadFile(\"testdata/golden.txt\")\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif string(b) != \"expected\" {\n\t\tt.Fatalf(\"got %q\", b)\n\t}\n}\n")
@@ -122,7 +106,7 @@ func TestWorktreeBaselineTestdataVacuous(t *testing.T) {
 // leaves the bug and WEAKENS the test to match the buggy code. The weakened test
 // passes against HEAD code → GREEN on baseline → rejected (no real fix).
 func TestWorktreeBaselineWeakenedTestRejected(t *testing.T) {
-	dir, _ := initGoRepo(t, "return a - b") // HEAD buggy: TestAdd(1,2)==3 fails on a-b
+	dir := initGoRepo(t, "return a - b") // HEAD buggy: TestAdd(1,2)==3 fails on a-b
 	writeFile(t, filepath.Join(dir, "m_test.go"),
 		"package regress\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) { if Add(1, 2) != -1 { t.Fatal(\"weakened\") } }\n") // matches the bug; m.go untouched
 	failed, established := RunWorktreeTestsOnBaselineCode(context.Background(), dir, "go test ./...", 60)
@@ -133,7 +117,7 @@ func TestWorktreeBaselineWeakenedTestRejected(t *testing.T) {
 
 // deleting the only test is not a FAIL_TO_PASS: the baseline has no test → green.
 func TestWorktreeBaselineDeletedTest(t *testing.T) {
-	dir, _ := initGoRepo(t, "return a + b")
+	dir := initGoRepo(t, "return a + b")
 	if err := os.Remove(filepath.Join(dir, "m_test.go")); err != nil {
 		t.Fatal(err)
 	}
@@ -149,23 +133,9 @@ func TestWorktreeBaselineDeletedTest(t *testing.T) {
 func TestGitStatusRespectsGitignore(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir) // guardrails confine writes to cwd
-	repo, err := git.PlainInit(dir, false)
-	if err != nil {
-		t.Fatal(err)
-	}
 	writeFile(t, filepath.Join(dir, "main.go"), "package main\n")
 	writeFile(t, filepath.Join(dir, ".gitignore"), "junk/\n*.log\n")
-	wt, _ := repo.Worktree()
-	for _, f := range []string{"main.go", ".gitignore"} {
-		if _, aerr := wt.Add(f); aerr != nil {
-			t.Fatal(aerr)
-		}
-	}
-	if _, cerr := wt.Commit("seed", &git.CommitOptions{
-		Author: &object.Signature{Name: "t", Email: "t@t", When: time.Unix(1000, 0)},
-	}); cerr != nil {
-		t.Fatal(cerr)
-	}
+	commitFiles(t, dir, "seed", time.Unix(1000, 0), "main.go", ".gitignore")
 	writeFile(t, filepath.Join(dir, "junk", "x.txt"), "ignored\n")
 	writeFile(t, filepath.Join(dir, "trace.log"), "ignored too\n")
 
@@ -189,21 +159,9 @@ func initPyRepo(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	t.Chdir(dir)
-	repo, err := git.PlainInit(dir, false)
-	if err != nil {
-		t.Fatal(err)
-	}
 	writeFile(t, filepath.Join(dir, "wc.py"), "def count(s):\n    return len(s.split())\n")
 	writeFile(t, filepath.Join(dir, "test_wc.py"), "from wc import count\n\ndef test_count():\n    assert count('a b') == 2\n")
-	wt, _ := repo.Worktree()
-	for _, f := range []string{"wc.py", "test_wc.py"} {
-		if _, err := wt.Add(f); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := wt.Commit("init", &git.CommitOptions{Author: &object.Signature{Name: "t", Email: "t@t", When: time.Unix(1, 0)}}); err != nil {
-		t.Fatal(err)
-	}
+	commitFiles(t, dir, "init", time.Unix(1, 0), "wc.py", "test_wc.py")
 	return dir
 }
 

@@ -13,9 +13,7 @@ import (
 	"github.com/imhassla/open-agent/internal/event"
 	"github.com/imhassla/open-agent/internal/llm"
 	"github.com/imhassla/open-agent/internal/rating"
-
-	git "github.com/go-git/go-git/v5"
-	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/imhassla/open-agent/internal/tools"
 )
 
 // seedGoRepoAt inits a Go module, writes+commits the given files as HEAD, and
@@ -23,20 +21,10 @@ import (
 func seedGoRepoAt(t *testing.T, files map[string]string) string {
 	t.Helper()
 	dir := t.TempDir()
-	repo, err := git.PlainInit(dir, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wt, _ := repo.Worktree()
 	for name, body := range files {
 		writeRepoFile(t, dir, name, body)
-		if _, err := wt.Add(name); err != nil {
-			t.Fatal(err)
-		}
 	}
-	if _, err := wt.Commit("init", &git.CommitOptions{
-		Author: &object.Signature{Name: "t", Email: "t@t", When: time.Unix(1, 0)},
-	}); err != nil {
+	if err := tools.GitCommitFiles(dir, "init", "t", "t@t", time.Unix(1, 0)); err != nil {
 		t.Fatal(err)
 	}
 	return dir
