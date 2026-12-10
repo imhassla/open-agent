@@ -483,9 +483,10 @@ The `code` role is not routed: it stays on the family's coder (lean:
 providers of its model: OpenRouter serves one model from dozens of upstreams at
 prices up to 30× apart, so open-agent ranks them by their price for an agent step
 (mostly cached prompt) from `/models/<id>/endpoints`, cached a day, and names the
-three cheapest live ones in a fixed order. A run stays on one upstream (its prompt
-cache stays warm); on the test stand that cost a third less per session than
-OpenRouter's own routing, at about a third of the speed.
+three cheapest live ones that serve full-precision weights (fp8 or wider; fp4/int
+quantizations are skipped) in a fixed order. A run stays on one upstream (its prompt
+cache stays warm); on the test stand that cost a quarter less per session than
+OpenRouter's own routing ($0.020 vs $0.027), at about half the speed.
 `OPEN_AGENT_PROVIDER_MODE=openrouter` switches back to OpenRouter's routing.
 
 ## Commands & roles

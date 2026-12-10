@@ -42,6 +42,7 @@ const endpointsTTL = 24 * time.Hour
 
 type endpointInfo struct {
 	Tag     string   `json:"tag"`
+	Quant   string   `json:"quantization"`
 	Status  int      `json:"status"`
 	Uptime  *float64 `json:"uptime_last_30m"`
 	Params  []string `json:"supported_parameters"`
@@ -92,8 +93,8 @@ func (c *Client) cheapOrder(model string, tools bool) []string {
 
 // rankEndpoints orders the endpoints that are up (and take tool calls, when
 // tools is set) by their price for an agent step's token mix and returns the
-// first cheapProviders tags. Spot and flex capacity is skipped: it can be
-// preempted mid-run.
+// first cheapProviders tags. Spot and flex capacity is skipped (it can be
+// preempted mid-run), and so are quantized weights (fullPrecision).
 func rankEndpoints(eps []endpointInfo, tools bool) []string {
 	type scored struct {
 		tag   string
@@ -104,7 +105,7 @@ func rankEndpoints(eps []endpointInfo, tools bool) []string {
 		if e.Tag == "" || e.Status < 0 || (e.Uptime != nil && *e.Uptime < 95) {
 			continue
 		}
-		if strings.Contains(e.Tag, "/spot") || strings.Contains(e.Tag, "/flex") {
+		if strings.Contains(e.Tag, "/spot") || strings.Contains(e.Tag, "/flex") || !fullPrecision(e.Quant) {
 			continue
 		}
 		if tools && !contains(e.Params, "tools") {
@@ -130,6 +131,18 @@ func rankEndpoints(eps []endpointInfo, tools bool) []string {
 		tags = append(tags, s.tag)
 	}
 	return tags
+}
+
+// fullPrecision reports whether an endpoint serves the model's weights
+// uncompressed: fp8 and wider (fp8 is DeepSeek's native format), or a format
+// the provider does not state. fp4/mxfp4/fp6 and int4/int8 are quantized —
+// the cheapest deepseek providers were fp4.
+func fullPrecision(q string) bool {
+	switch strings.ToLower(q) {
+	case "", "unknown", "fp8", "fp16", "bf16", "fp32":
+		return true
+	}
+	return false
 }
 
 func contains(xs []string, x string) bool {
