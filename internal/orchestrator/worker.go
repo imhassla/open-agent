@@ -74,7 +74,7 @@ type Options struct {
 type ApproveFunc = agent.ApproveFunc
 
 // goTools only work on Go code.
-var goTools = []string{"go_symbols", "go_find_refs", "go_replace_func", "go_fmt", "go_eval"}
+var goTools = []string{"go_symbols", "go_find_refs", "go_replace_func", "go_fmt"}
 
 // goProject reports whether the working directory is Go code: a go.mod here
 // or in a parent directory, or .go files here.

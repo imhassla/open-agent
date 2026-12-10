@@ -1424,7 +1424,7 @@ func planningSkillHistory(plan *orchestrator.Plan, prior []llm.Message) []llm.Me
 }
 
 // commandApprover returns the manual mode's gate for bash commands that are
-// not plainly read-only (agent.ReadOnlyCommand), go_eval and go_replace_func
+// not plainly read-only (agent.ReadOnlyCommand), and go_replace_func
 // (agent.GateCommands): what would run is shown and
 // [a]pply/[r]eject/a[l]l asked, like an edit. nil outside manual mode. "all"
 // (here or at an edit prompt) goes hands-off for both for the rest of the

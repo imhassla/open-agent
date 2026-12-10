@@ -315,20 +315,6 @@ func CoreTools() *Registry {
 	}
 
 	r.Register(Tool{
-		Def: schema("go_eval",
-			"Run a Go snippet in-process (yaegi interpreter — no compilation). REPL-style: include any "+
-				"imports the snippet needs, e.g. `import \"fmt\"; fmt.Println(2+3)`. Returns captured output. "+
-				"Use for quick Go calculations/checks; for untrusted code prefer the sandbox.",
-			obj(props{
-				"code":        str("Go source to evaluate (with its imports)"),
-				"timeout_sec": integer("Timeout (default 10)"),
-			}, "code")),
-		Handler: func(ctx context.Context, a map[string]any) (string, error) {
-			return tools.GoEval(argStr(a, "code"), argInt(a, "timeout_sec"))
-		},
-	})
-
-	r.Register(Tool{
 		Def: schema("run_tests",
 			"Detect the project (Go/Python/Node) and run its test suite, returning a structured "+
 				"per-test pass/fail summary (Go via `go test -json`). Use to verify your changes.",

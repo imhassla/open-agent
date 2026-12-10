@@ -29,20 +29,22 @@ you the whole thing in a built-in dashboard.
 ## Install
 
 ```sh
-# Homebrew (macOS arm64 / Linux amd64) — recommended
+# Homebrew (macOS arm64 / Linux amd64 / Linux arm64) — recommended
 brew install imhassla/tap/open-agent   # updated on each tagged release
 ```
 
 ```sh
-# or: GitHub Release binaries (darwin_arm64, linux_amd64)
-ARCH=darwin_arm64   # or: linux_amd64
-gh release download -R imhassla/open-agent -p "*${ARCH}*" -D /tmp/oa
+# or: GitHub Release binaries (darwin_arm64, linux_amd64, linux_arm64, linux_armv7)
+ARCH=darwin_arm64   # or: linux_amd64; Raspberry Pi: linux_arm64 (64-bit OS) / linux_armv7 (32-bit)
+gh release download -R imhassla/open-agent -p "*${ARCH}.tar.gz" -D /tmp/oa
 tar -xzf /tmp/oa/open-agent_*_${ARCH}.tar.gz -C /tmp/oa
 sudo install -m 755 /tmp/oa/open-agent_*/open-agent /usr/local/bin/open-agent
 
 # or build from source
 make install                     # builds + installs (single binary)
 # or: go install github.com/imhassla/open-agent@latest
+# a board with ~1 GB RAM (Raspberry Pi): compile one package at a time —
+#   go build -p 1 -o open-agent .   (or use the release binary above)
 
 make install-treesitter          # optional: richer multi-language repo_map (CGo tree-sitter)
 ```

@@ -30,10 +30,7 @@ func GateCommands(reg *Registry, approve CommandApproveFunc) {
 			}
 			return ""
 		},
-		// go_eval runs arbitrary Go in-process (the whole stdlib: os.WriteFile,
-		// os/exec); go_replace_func rewrites a file. Both escaped the manual
-		// mode's edit gate.
-		"go_eval": func(a map[string]any) string { return "go_eval (runs Go code in-process):\n" + argStr(a, "code") },
+		// go_replace_func rewrites a file; it escaped the manual mode's edit gate.
 		"go_replace_func": func(a map[string]any) string {
 			return "go_replace_func " + argStr(a, "name") + " in " + argPath(a, "path", "file", "filename", "filepath") + ":\n" + argStr(a, "new_source")
 		},

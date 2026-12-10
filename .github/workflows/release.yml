@@ -91,10 +91,10 @@ jobs:
           : > dist/checksums.txt
 
           build() {
-            local goos="$1" goarch="$2"
-            local stage="open-agent_${VERSION}_${goos}_${goarch}"
+            local goos="$1" goarch="$2" goarm="${3:-}"
+            local stage="open-agent_${VERSION}_${goos}_${goarch}${goarm:+v$goarm}"
 
-            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" GOARM="$goarm" \
               go build -trimpath -ldflags="-s -w" -o open-agent .
 
             mkdir -p "dist/${stage}"
@@ -106,6 +106,8 @@ jobs:
 
           build darwin arm64
           build linux amd64
+          build linux arm64   # Raspberry Pi 3/4/5 with a 64-bit OS
+          build linux arm 7   # 32-bit Raspberry Pi OS (manual install; no Homebrew there)
           cat dist/checksums.txt
 
       - name: Publish GitHub Release
@@ -140,7 +142,8 @@ jobs:
           fi
           darwin_sha="$(awk '/darwin_arm64/ {print $1}' dist/checksums.txt)"
           linux_sha="$(awk '/linux_amd64/ {print $1}' dist/checksums.txt)"
-          if [[ -z "${darwin_sha}" || -z "${linux_sha}" ]]; then
+          linux_arm_sha="$(awk '/linux_arm64/ {print $1}' dist/checksums.txt)"
+          if [[ -z "${darwin_sha}" || -z "${linux_sha}" || -z "${linux_arm_sha}" ]]; then
             echo "::error::could not read checksums" && exit 1
           fi
 
@@ -163,6 +166,10 @@ jobs:
               on_intel do
                 url "https://github.com/imhassla/open-agent/releases/download/v${VERSION}/open-agent_${VERSION}_linux_amd64.tar.gz"
                 sha256 "${linux_sha}"
+              end
+              on_arm do
+                url "https://github.com/imhassla/open-agent/releases/download/v${VERSION}/open-agent_${VERSION}_linux_arm64.tar.gz"
+                sha256 "${linux_arm_sha}"
               end
             end
 
