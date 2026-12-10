@@ -466,7 +466,7 @@ func TestLadderOrdersByObservedTaskCost(t *testing.T) {
 func TestBudgetDownshiftTrimsUnaffordableRungs(t *testing.T) {
 	d := testDeps(t, &fakeDoer{})
 	d.Rating = rating.Open("")
-	d.Routing = true
+	d.Routing, d.RouteCode = true, true
 	// Warm store: kimi coder reliable at ~$0.05/task, so the normal pick is kimi;
 	// the cheapest paid rung is much cheaper per task.
 	cands := d.candidateModelsForRole(RoleCode)
@@ -543,5 +543,29 @@ func TestEstimateStoredPlan(t *testing.T) {
 	}
 	if _, err := EstimateStoredPlan(rs, []byte("not json")); err == nil {
 		t.Error("malformed plan JSON must return an error")
+	}
+}
+
+// Code stays on the family's coder however the ratings lean, unless
+// RouteCode; other roles are still routed.
+func TestCodeRoleIsPinnedToFamilyCoder(t *testing.T) {
+	d := testDeps(t, &fakeDoer{})
+	d.Rating = rating.Open("")
+	d.Routing = true
+	cands := d.candidateModelsForRole(RoleCode)
+	other := cands[0]
+	if other == llm.ModelCoder {
+		other = cands[1]
+	}
+	for i := 0; i < 5; i++ {
+		d.Rating.Update("code", other, true, 0.0001)
+		d.Rating.Update("code", llm.ModelCoder, false, 0.05)
+	}
+	if got := d.pickModel(RoleCode, ClassAny, llm.ModelCoder, ""); got != llm.ModelCoder {
+		t.Fatalf("code picked %q, want the family coder %q", got, llm.ModelCoder)
+	}
+	d.RouteCode = true
+	if got := d.pickModel(RoleCode, ClassAny, llm.ModelCoder, ""); got != other {
+		t.Fatalf("with RouteCode the router should pick %q, got %q", other, got)
 	}
 }

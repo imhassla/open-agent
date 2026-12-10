@@ -37,6 +37,9 @@ type Client struct {
 	// another upstream instead of handing the same dead one back on each retry.
 	badMu sync.Mutex
 	bad   map[string]time.Time
+
+	priceRouting bool       // WithPriceRouting
+	prices       priceCache // provider prices per model (providers.go)
 }
 
 // badProviderTTL bounds how long a failed upstream is avoided; capacity comes
@@ -56,6 +59,18 @@ func (c *Client) markBadProvider(name string) {
 }
 
 // ignoredProviders returns the live ignore list (sorted, expired entries pruned).
+// ignoredTag reports whether endpoint tag t ("relace/fp4") belongs to an
+// ignored provider (ignore lists hold provider names, "Relace").
+func ignoredTag(ign []string, t string) bool {
+	slug, _, _ := strings.Cut(t, "/")
+	for _, p := range ign {
+		if strings.EqualFold(strings.ReplaceAll(p, " ", "-"), slug) || strings.EqualFold(p, slug) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Client) ignoredProviders() []string {
 	c.badMu.Lock()
 	defer c.badMu.Unlock()
@@ -84,6 +99,11 @@ func WithConcurrency(n int) Option {
 		}
 	}
 }
+
+// WithPriceRouting sends each request to the cheapest providers of its model
+// (providers.go). The program turns it on; a bare client (tests) never reads
+// provider prices.
+func WithPriceRouting() Option { return func(c *Client) { c.priceRouting = true } }
 
 // WithBaseURL overrides the API endpoint (used by tests to point at httptest).
 func WithBaseURL(u string) Option { return func(c *Client) { c.BaseURL = u } }
@@ -329,6 +349,17 @@ func (c *Client) body(msgs []Message, opt ChatOptions, stream bool) ([]byte, err
 		prov["ignore"] = ign
 	}
 	switch os.Getenv("OPEN_AGENT_PROVIDER_MODE") {
+	case "", "cheap":
+		var order []string
+		for _, t := range c.cheapOrder(opt.Model, len(opt.Tools) > 0) {
+			if !ignoredTag(ign, t) {
+				order = append(order, t)
+			}
+		}
+		if len(order) > 0 {
+			prov["order"] = order
+			prov["allow_fallbacks"] = true
+		}
 	case "pin":
 		if p := opt.PreferProvider; p != "" && !slices.Contains(ign, p) {
 			prov["order"] = []string{p}

@@ -39,6 +39,9 @@ type Deps struct {
 	// using the active family's model as the cold-start prior. Mutually ignored
 	// under PinFamily or an explicit ModelOverride.
 	Routing bool
+	// RouteCode lets the router pick the code role's model too; off, code
+	// always runs on the family's coder.
+	RouteCode bool
 
 	// PlanModel, when set, pins the ORCHESTRATOR (planner) model without touching
 	// worker selection — so a cheap reasoning model can decompose the goal while
@@ -195,7 +198,10 @@ func (d *Deps) pickModelWithBudget(role Role, class TaskClass, prior, override s
 	if override != "" {
 		return override
 	}
-	if !d.routingActive() {
+	// Code stays on the family's coder (lean: deepseek-v4.1-flash) unless
+	// RouteCode: the ratings were learned on small tasks and moved code turns
+	// to pricier models (tencent hy4, luna) that did no better on real work.
+	if !d.routingActive() || (role == RoleCode && !d.RouteCode) {
 		return prior
 	}
 	cands := d.candidateModelsForRole(role)

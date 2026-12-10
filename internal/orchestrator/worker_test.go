@@ -180,7 +180,7 @@ func TestPickModelPerClassBucket(t *testing.T) {
 	d.Family = FamilyKimi
 	d.Routes = RoutesFor(FamilyKimi)
 	d.Rating = rating.Open("")
-	d.Routing = true
+	d.Routing, d.RouteCode = true, true
 
 	cands := d.candidateModelsForRole(RoleCode)
 	bugBest, genBest := llm.GrokCode, llm.DeepSeekCoder
@@ -235,7 +235,7 @@ func TestBuildWorkerRoutingExploitsBestModel(t *testing.T) {
 	d.Family = FamilyKimi // prior would be kimi's coder
 	d.Routes = RoutesFor(FamilyKimi)
 	d.Rating = rating.Open("")
-	d.Routing = true
+	d.Routing, d.RouteCode = true, true
 
 	// Seed every candidate past warm-up; make GrokCode clearly best (high pass-rate,
 	// low cost) so the exploit phase must pick it over the kimi prior.

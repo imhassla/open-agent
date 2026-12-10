@@ -1,0 +1,40 @@
+package llm
+
+import "testing"
+
+func TestRankEndpoints(t *testing.T) {
+	up, down := 100.0, 50.0
+	ep := func(tag, in, out, cached string, uptime *float64, tools bool) endpointInfo {
+		e := endpointInfo{Tag: tag, Uptime: uptime}
+		e.Pricing.Prompt, e.Pricing.Completion, e.Pricing.CacheRead = in, out, cached
+		if tools {
+			e.Params = []string{"tools"}
+		}
+		return e
+	}
+	eps := []endpointInfo{
+		ep("dear/fp8", "0.0000003", "0.0000012", "0.000000006", &up, true),
+		ep("cheap/fp4", "0.00000002", "0.0000002", "0.000000001", &up, true),
+		ep("nocache", "0.00000004", "0.0000002", "", &up, true),            // cached tokens at full price: 0.88*0.04 beats only dear
+		ep("flaky", "0.00000001", "0.0000001", "0.000000001", &down, true), // uptime 50%
+		ep("spare/spot", "0.00000001", "0.0000001", "0.000000001", &up, true),
+		ep("notools", "0.00000001", "0.0000001", "0.000000001", &up, false),
+		ep("mid/fp8", "0.00000008", "0.00000033", "0.000000002", nil, true),
+	}
+	got := rankEndpoints(eps, true)
+	want := []string{"cheap/fp4", "mid/fp8", "nocache"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+	if any := rankEndpoints(eps, false); any[0] != "notools" {
+		t.Fatalf("without tools the tool-less endpoint is eligible: %v", any)
+	}
+	if !ignoredTag([]string{"Sail Research"}, "sail-research/fp4") || ignoredTag([]string{"Relace"}, "sail-research/fp4") {
+		t.Fatal("ignoredTag maps provider names to tag slugs")
+	}
+}

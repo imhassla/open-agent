@@ -159,7 +159,7 @@ func main() {
 		}
 	}
 
-	client := llm.New(cfg.OpenRouterKey, llm.WithConcurrency(8))
+	client := llm.New(cfg.OpenRouterKey, llm.WithConcurrency(8), llm.WithPriceRouting())
 	// Best-effort: refresh pricing from the live OpenRouter catalog so cost
 	// accounting is accurate for any routed model (not just the static table).
 	prCtx, prCancel := context.WithTimeout(context.Background(), 5*time.Second)

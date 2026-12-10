@@ -474,6 +474,16 @@ per-task cost_ (list price for cold rungs). For each
 
 Watch it live in `open-agent dashboard` → Router ladder.
 
+The `code` role is not routed: it stays on the family's coder (lean:
+`deepseek-v4.1-flash`). And every request, in every role, goes to the cheapest
+providers of its model: OpenRouter serves one model from dozens of upstreams at
+prices up to 30× apart, so open-agent ranks them by their price for an agent step
+(mostly cached prompt) from `/models/<id>/endpoints`, cached a day, and names the
+three cheapest live ones in a fixed order. A run stays on one upstream (its prompt
+cache stays warm); on the test stand that cost a third less per session than
+OpenRouter's own routing, at about a third of the speed.
+`OPEN_AGENT_PROVIDER_MODE=openrouter` switches back to OpenRouter's routing.
+
 ## Commands & roles
 
 | Command                                | Purpose                                                                                                                                        |
@@ -541,8 +551,9 @@ Do not point the agent at untrusted repositories or prompts without the sandbox.
 
 ## Dependencies & license
 
-Not zero-dependency: the default build uses `go-git` (Apache-2.0), `yaegi` (Apache-2.0),
-and `go-diff` (MIT); the optional `treesitter` build adds `go-tree-sitter` (MIT). All
+Not zero-dependency: the default build uses `go-diff` (MIT), `yaml.v3` (MIT/Apache-2.0)
+and `golang.org/x/sys` (BSD), and runs the `git` command for its git tools; the
+optional `treesitter` build adds `go-tree-sitter` (MIT). All
 permissive and compatible with this project's **MIT** license (see `LICENSE`).
 
 ## Architecture

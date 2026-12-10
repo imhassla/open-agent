@@ -332,7 +332,7 @@ func TestRunWithVerifyPickRecordSeam(t *testing.T) {
 	d.Family = FamilyKimi
 	d.Routes = RoutesFor(FamilyKimi)
 	d.Rating = rating.Open("")
-	d.Routing = true
+	d.Routing, d.RouteCode = true, true
 
 	winner := llm.DeepSeekCoder // distinct from the kimi prior (rt.Model)
 	for _, m := range d.candidateModelsForRole(RoleCode) {
@@ -366,7 +366,7 @@ func TestRatingPickCoarseFallback(t *testing.T) {
 	d.Family = FamilyKimi
 	d.Routes = RoutesFor(FamilyKimi)
 	d.Rating = rating.Open("")
-	d.Routing = true
+	d.Routing, d.RouteCode = true, true
 
 	cands := d.candidateModelsForRole(RoleCode)
 	coarseBest, prior := llm.GrokCode, cands[0] // prior is the kimi coder (cands[0]), not the coarse best
