@@ -34,14 +34,18 @@ brew install imhassla/tap/open-agent   # updated on each tagged release
 ```
 
 ```sh
-# or: GitHub Release binaries (darwin_arm64, linux_amd64, linux_arm64, linux_armv7)
-ARCH=darwin_arm64   # or: linux_amd64; Raspberry Pi: linux_arm64 (64-bit OS) / linux_armv7 (32-bit)
-gh release download -R imhassla/open-agent -p "*${ARCH}.tar.gz" -D /tmp/oa
-tar -xzf /tmp/oa/open-agent_*_${ARCH}.tar.gz -C /tmp/oa
-sudo install -m 755 /tmp/oa/open-agent_*/open-agent /usr/local/bin/open-agent
+# or: a release binary (no Go, no build) — darwin_arm64, linux_amd64,
+# Raspberry Pi: linux_arm64 (64-bit OS) or linux_armv7 (32-bit Raspberry Pi OS)
+ARCH=linux_arm64
+V=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/imhassla/open-agent/releases/latest | sed 's#.*/tag/v##')
+curl -fsSL "https://github.com/imhassla/open-agent/releases/download/v${V}/open-agent_${V}_${ARCH}.tar.gz" | tar -xz -C /tmp
+sudo install -m 755 "/tmp/open-agent_${V}_${ARCH}/open-agent" /usr/local/bin/open-agent
+```
 
-# or build from source
-make install                     # builds + installs (single binary); under 2 GB of memory
+```sh
+# or build from source (needs git and Go 1.21+; make fetches the Go 1.25 toolchain if older)
+git clone https://github.com/imhassla/open-agent.git && cd open-agent
+make install                     # installs to $(go env GOPATH)/bin; under 2 GB of memory
                                  # (a 512 MB Raspberry Pi) it builds in a slower low-memory mode
 # or: go install github.com/imhassla/open-agent@latest
 

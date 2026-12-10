@@ -32,6 +32,11 @@ else
 GOBUILD := go build
 endif
 
+# go.mod needs Go 1.25; any Go from 1.21 fetches that toolchain itself under
+# GOTOOLCHAIN=auto (a newer local Go is used as is). Debian-style installs and
+# the official Docker images set it to local, which fails instead.
+export GOTOOLCHAIN := auto
+
 .PHONY: build install dev dev-build test race preflight build-treesitter install-treesitter test-treesitter
 
 build:
