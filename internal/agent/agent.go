@@ -50,6 +50,12 @@ type Agent struct {
 	// ("Let me read the file.") without a tool call, instead of taking it as
 	// the answer (maxNarrationNudges; then a "no_action" partial). Code role.
 	NudgeNarration bool
+	// WrapUp makes a gathering role finish with a report instead of running
+	// out of budget mid-search: at wrapUpPressure of the budget it is told to
+	// stop gathering and write it, and a run whose steps, cost or tokens ran
+	// out anyway gets one last call that writes it from what was gathered
+	// (finalReport). Research and ask roles.
+	WrapUp bool
 	// VerifyEdits runs the post-edit checks (parse check, LSP advisory) after
 	// every file mutation, like RequireApply does — for code workers that are
 	// not apply-gated: the interactive session, where nothing else would
@@ -112,6 +118,7 @@ type Agent struct {
 	loopRetries         int        // replies dropped for a repetition loop this Send (bounded by maxLoopRetries)
 	loopWarm            bool       // the step being retried after a loop samples at loopRetryTemp
 	narrationNudges     int        // "you said it but did not do it" re-prompts this Send (bounded by maxNarrationNudges)
+	wrapNoted           bool       // WrapUp's "stop gathering" note was sent this Send
 	editsApplied        int        // successful mutating tool calls this Send (envelope observability)
 
 	skillMu        sync.Mutex
@@ -338,6 +345,7 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 	a.compactStep = 0
 	a.loopWarm = false
 	a.narrationNudges = 0
+	a.wrapNoted = false
 	a.editsApplied = 0
 	a.StepsTaken = 0
 	// Loop-guard state is per-Send too: a guard that fired on an earlier turn
@@ -371,6 +379,11 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 		// Budget gate: on exhaustion return the best partial result, never (nil,error).
 		if !bud.Step() {
 			_, reason := bud.Exhausted()
+			if reason == "max_steps" { // never past a money cap: that report is written within reportReserve
+				if r := a.finalReport(ctx, opts, reason, step); r != nil {
+					return r, nil
+				}
+			}
 			return a.partial(reason, step), nil
 		}
 		step++
@@ -380,6 +393,22 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 				a.msgs = append(a.msgs, llm.Message{Role: "user", Content: SteerNote + m})
 				a.emit(event.Event{Kind: "user", TaskID: a.Label, Text: m})
 			}
+		}
+		if a.WrapUp && step > 1 {
+			if rem, bounded := bud.CostHeadroom(); bounded && rem < reportReserve*(rem+bud.CostUSD()) {
+				o := opts
+				if price := llm.OutputPricePerToken(a.Model); price > 0 {
+					o.MaxTokens = min(o.MaxTokens, int(max(rem/price, 16)))
+				}
+				if r := a.finalReport(ctx, o, "max_cost", step); r != nil {
+					return r, nil
+				}
+			}
+		}
+		if a.WrapUp && !a.wrapNoted && bud.Pressure() >= wrapUpPressure {
+			a.wrapNoted = true
+			a.msgs = append(a.msgs, llm.Message{Role: "user", Content: wrapUpNote})
+			a.emit(event.Event{Kind: "task", TaskID: a.Label, Model: a.Model, Text: "wrap-up"})
 		}
 
 		// Clamp the completion cap to the remaining token budget so one in-flight
@@ -519,6 +548,15 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 			continue
 		}
 
+		if len(msg.ToolCalls) == 0 && strings.Contains(msg.Content, dsmlMark) {
+			if text, calls, ok := dsmlCalls(msg.Content, a.Registry.soleRequiredParam); ok {
+				for i := range calls {
+					calls[i].ID = fmt.Sprintf("dsml_%d_%d", step, i+1)
+				}
+				msg.Content, msg.ToolCalls = text, calls
+				a.emit(event.Event{Kind: "task", TaskID: a.Label, Model: a.Model, Text: "dsml-tool-calls"})
+			}
+		}
 		sanitizeToolCallArgs(&msg)
 		a.msgs = append(a.msgs, msg)
 		if strings.TrimSpace(msg.Content) != "" {

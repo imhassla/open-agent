@@ -319,6 +319,7 @@ func BuildWorker(role Role, d *Deps, o Options) (*agent.Agent, error) {
 		// RoleCode too, so a non-code role (which lacks write tools) is never trapped.
 		RequireApply:    o.RequireApply && role == RoleCode,
 		NudgeNarration:  role == RoleCode,
+		WrapUp:          role == RoleResearch || role == RoleAsk,
 		VerifyEdits:     role == RoleCode,
 		GuardRecovery:   o.GuardRecovery,
 		Steer:           o.Steer,
