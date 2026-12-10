@@ -1,5 +1,5 @@
 # open-agent — a single-binary multi-model agentic CLI.
-# The default build is pure Go (permissive-licensed deps: go-git, yaegi, go-diff).
+# The default build is pure Go (permissive-licensed deps: go-diff, yaml.v3).
 # The `treesitter` variant adds CGo tree-sitter for richer multi-language repo maps
 # (requires a C toolchain).
 
@@ -14,13 +14,31 @@ BIN ?= $(GOBIN)/open-agent
 # `open-agent-dev`; its `version` output is tagged `open-agent-dev` too.
 DEVBIN ?= $(GOBIN)/open-agent-dev
 
+# A machine with less than 2 GB of memory (a 512 MB Raspberry Pi) builds one
+# package at a time under a tight heap: slower, but a clean build fits where a
+# 512 MB board leaves room after its OS. In a container capped at 300 MB the
+# old build was OOM-killed; this mode builds at 180 MB (arm64) and 250 MB
+# (armv7, emulated). Override with LOWMEM=0 or LOWMEM=1.
+# The smaller of the RAM and a container's cgroup limit (/proc/meminfo shows
+# the host's RAM inside a container).
+MEM_KB := $(shell m=$$(awk '/^MemTotal:/ {print $$2}' /proc/meminfo 2>/dev/null); \
+	c=$$(cat /sys/fs/cgroup/memory.max 2>/dev/null); \
+	if [ -n "$$c" ] && [ "$$c" != max ]; then c=$$((c / 1024)); if [ -z "$$m" ] || [ "$$c" -lt "$$m" ]; then m=$$c; fi; fi; \
+	echo $$m)
+LOWMEM ?= $(shell [ -n "$(MEM_KB)" ] && [ "$(MEM_KB)" -lt 2097152 ] && echo 1 || echo 0)
+ifeq ($(LOWMEM),1)
+GOBUILD := GOMEMLIMIT=80MiB GOGC=25 go build -p 1
+else
+GOBUILD := go build
+endif
+
 .PHONY: build install dev dev-build test race preflight build-treesitter install-treesitter test-treesitter
 
 build:
-	go build -o open-agent .
+	$(GOBUILD) -o open-agent .
 
 install:
-	go build -o $(BIN) .
+	$(GOBUILD) -trimpath -ldflags "-s -w" -o $(BIN) .
 
 # dev — build + install the dev binary as `open-agent-dev` (own name, own version
 # label). Use this to test local changes WITHOUT touching the brew-managed

@@ -41,10 +41,9 @@ tar -xzf /tmp/oa/open-agent_*_${ARCH}.tar.gz -C /tmp/oa
 sudo install -m 755 /tmp/oa/open-agent_*/open-agent /usr/local/bin/open-agent
 
 # or build from source
-make install                     # builds + installs (single binary)
+make install                     # builds + installs (single binary); under 2 GB of memory
+                                 # (a 512 MB Raspberry Pi) it builds in a slower low-memory mode
 # or: go install github.com/imhassla/open-agent@latest
-# a board with ~1 GB RAM (Raspberry Pi): compile one package at a time —
-#   go build -p 1 -o open-agent .   (or use the release binary above)
 
 make install-treesitter          # optional: richer multi-language repo_map (CGo tree-sitter)
 ```
