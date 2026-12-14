@@ -308,6 +308,10 @@ func (lv *live) route(res lineedit.Result) {
 	switch {
 	case !s.isBusy():
 		lv.enqueue(liveRequest{res: res})
+	case strings.HasPrefix(text, "/ask ") && len(res.Images) == 0:
+		// A side question does not wait for the turn (nor steer it).
+		lv.echo(res.Display)
+		go s.sideAsk(strings.TrimSpace(strings.TrimPrefix(text, "/ask")), true)
 	case res.Queued || s.orchestrating.Load() || strings.HasPrefix(text, "/") || len(res.Images) > 0:
 		lv.enqueue(liveRequest{res: res})
 	default:

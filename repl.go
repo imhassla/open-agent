@@ -85,6 +85,12 @@ type session struct {
 	traceID       string            // run id of this session's events.jsonl trace
 	lastRole      orchestrator.Role // role of the last conversational turn ("continue" resumes it)
 	orchestrating atomic.Bool       // an orchestrated run is in progress (its cost is traced in its own run)
+
+	// Spend of /ask side questions answered while a turn ran: added to
+	// tokens/cost at the prompt, so a running chain's cost cap ignores it.
+	sideMu     sync.Mutex
+	sideTokens int
+	sideCost   float64
 }
 
 // dim wraps s with the ANSI dim sequence only when color is enabled (interactive
@@ -512,7 +518,7 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 	// Chrome (banner, status prompt, announce, bye) goes to STDERR so stdout carries
 	// only the answer — a piped `open-agent "<prose>"` is then a clean one-shot.
 	fmt.Fprintf(os.Stderr, "open-agent — interactive session (family: %s, router: %s)\n", deps.Family, onOff(deps.Routing))
-	fmt.Fprintln(os.Stderr, "Type a request; intent is auto-detected. /help for commands, /exit (or Ctrl-D) to quit.")
+	fmt.Fprintln(os.Stderr, "Type a task for the code agent. /ask <q> side question · /research <q> · /help · /exit (or Ctrl-D)")
 
 	if strings.TrimSpace(seed) != "" {
 		s.setBusy(true)
@@ -521,6 +527,7 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 	}
 	for {
 		s.setBusy(false)
+		s.collectSideSpend()
 		if s.live != nil {
 			// After busy is off, so nothing typed from here on becomes a
 			// steer: messages no turn read (sent during a slash command, or
@@ -578,7 +585,7 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 				break
 			}
 			switch strings.Fields(line)[0] {
-			case "/auto", "/manual", "/route", "/model", "/family", "/code", "/ask", "/research", "/verbose":
+			case "/auto", "/manual", "/route", "/model", "/family", "/code", "/verbose":
 				_ = saveSession(s) // --continue restores settings, not just the dialog
 			}
 			continue
@@ -926,6 +933,11 @@ func (s *session) turn(line string) {
 		return
 	}
 	defer s.beginTurn()()
+	// "continue" after a cut-short /research resumes the research, not a code turn.
+	if len(s.carry) > 0 && s.carryRole != s.pin && reContinue.MatchString(line) {
+		s.converse(ctx, s.carryRole, line)
+		return
+	}
 	if s.pin != "" {
 		s.converse(ctx, s.pin, line)
 		return
@@ -1571,6 +1583,63 @@ func askApproval(ctx context.Context, lines <-chan inputLine) approval {
 	}
 }
 
+// sideAskMaxCost caps one /ask answer.
+const sideAskMaxCost = 0.05
+
+// sideAsk answers a side question (/ask) outside the project's dialog: a
+// fresh ask worker without the transcript, whose exchange is not folded into
+// it and leaves a carried turn as it was. concurrent = a turn is running: the
+// worker's events stay out of that turn's cells and its spend is collected at
+// the next prompt (collectSideSpend).
+func (s *session) sideAsk(question string, concurrent bool) {
+	d := *s.deps
+	d.Emit = event.NopEmitter{}
+	opts := s.opts
+	opts.maxCostUSD = sideAskMaxCost
+	w, err := orchestrator.BuildWorker(orchestrator.RoleAsk, &d, orchestrator.Options{
+		ModelOverride: s.model, Budget: oneShotBudgetFor(opts, orchestrator.RoleAsk),
+	})
+	if err != nil {
+		s.render.Printf("/ask: %v", err)
+		return
+	}
+	var ctx context.Context
+	var done func()
+	if concurrent {
+		ctx, done = context.WithTimeout(context.Background(), 5*time.Minute)
+	} else {
+		ctx, done = s.turnContext()
+		defer s.beginTurn()()
+		s.lastModel = w.Model
+	}
+	defer done()
+	res, err := w.Send(ctx, question)
+	s.sideMu.Lock()
+	s.sideTokens += w.TotalTokens
+	s.sideCost += w.TotalCost
+	s.sideMu.Unlock()
+	if !concurrent {
+		s.collectSideSpend()
+	}
+	switch {
+	case err != nil:
+		s.render.Printf("/ask: %v", err)
+	case concurrent:
+		s.render.Printf("%s\n%s", s.dim("btw › "+truncate(question, 80)), strings.TrimRight(res.Answer, "\n"))
+	default:
+		s.render.Printf("%s", strings.TrimRight(res.Answer, "\n"))
+	}
+}
+
+// collectSideSpend adds the /ask spend gathered so far to the session's.
+func (s *session) collectSideSpend() {
+	s.sideMu.Lock()
+	s.tokens += s.sideTokens
+	s.cost += s.sideCost
+	s.sideTokens, s.sideCost = 0, 0
+	s.sideMu.Unlock()
+}
+
 // slash handles a /command; returns true if the session should quit.
 func (s *session) slash(line string) bool {
 	fields := strings.Fields(line)
@@ -1650,14 +1719,33 @@ func (s *session) slash(line string) bool {
 			s.deps.UseFamily(orchestrator.Family(arg))
 			fmt.Printf("switched to family %s\n", s.deps.Family)
 		}
-	case "/code", "/research", "/ask":
-		role := orchestrator.Role(strings.TrimPrefix(cmd, "/"))
-		if s.pin == role {
-			s.pin = "" // re-issuing the active pin → back to auto-classify
-			fmt.Println("intent: auto-classify")
+	case "/code":
+		if arg != "" {
+			s.checkpointTurn()
+			s.turn(arg)
+		} else if s.pin != orchestrator.RoleCode {
+			s.pin = orchestrator.RoleCode
+			fmt.Println("intent: code")
 		} else {
-			s.pin = role
-			fmt.Printf("intent pinned: %s\n", role)
+			fmt.Println("intent: code (the session's default)")
+		}
+	case "/ask":
+		if arg == "" {
+			fmt.Println("usage: /ask <question> — a side question outside the project: no dialog context, not added to it")
+		} else {
+			s.sideAsk(arg, false)
+		}
+	case "/research":
+		if arg == "" {
+			fmt.Println("usage: /research <question> — research in this directory; the report is saved to ./reports")
+		} else {
+			s.traceUser(line)
+			s.checkpointTurn()
+			ctx, done := s.turnContext()
+			end := s.beginTurn()
+			s.converse(ctx, orchestrator.RoleResearch, arg)
+			end()
+			done()
 		}
 	case "/do", "/orchestrate":
 		if arg == "" {
@@ -1690,8 +1778,10 @@ func (s *session) slash(line string) bool {
 
 func printSessionHelp(editor, live bool) {
 	fmt.Print(`commands:
-  (just type)               intent is auto-detected: ask · code-edit · orchestrate
-  /ask | /code | /research  pin intent to a role (re-issue to return to auto)
+  (just type)               a code turn: the agent works in this directory
+  /ask <question>           side question outside the project: no dialog context, not added to it;
+                            works while a turn runs (the answer prints when ready)
+  /research <question>      research (web + this directory, read-only); report saved to ./reports
   /do <goal>                force an orchestrated multi-task run
   /auto | /manual           hands-off, or require approval — plans [y/n/a] and (manual)
                             each code edit shows a diff to [a]pply/[r]eject/a[l]l (default)

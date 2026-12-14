@@ -309,11 +309,11 @@ func main() {
 			fmt.Fprintln(os.Stderr, "--resume needs the run's verb: open-agent code --resume <run-id> (sessions resume with --continue)")
 			os.Exit(2)
 		}
-		runSession(deps, opts, "", "") // bare → auto-classify session
+		runSession(deps, opts, "", orchestrator.RoleCode) // bare → code session (/ask, /research inside)
 	default:
 		// Unrecognized first token → treat the whole positional as prose: seed the
 		// session (on a non-TTY the seed runs then EOF exits — effectively a one-shot).
-		runSession(deps, opts, strings.TrimSpace(cmd+" "+task), "")
+		runSession(deps, opts, strings.TrimSpace(cmd+" "+task), orchestrator.RoleCode)
 	}
 }
 

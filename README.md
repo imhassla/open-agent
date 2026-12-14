@@ -12,6 +12,11 @@ you the whole thing in a built-in dashboard.
 
 ## What it does
 
+- **Interactive coding session**: `open-agent` in a project directory — every message is a
+  code task worked in that directory. Inside it, `/ask <question>` is a side question
+  outside the project (no dialog context, not added to it; it answers even while a task
+  runs) and `/research <question>` researches the web and this directory read-only and
+  saves its report to `./reports`.
 - **One-shot** coding/chat: `open-agent code "add a --json flag and update the tests"`.
 - **Autonomous orchestration** — `open-agent do "<goal>"` decomposes a goal into a
   dependency-aware task DAG, runs the tasks across parallel multi-model workers, and gates
@@ -185,7 +190,8 @@ home/system dir or when a nested git repo is present.
 ## Usage
 
 ```sh
-open-agent                              # interactive session (intent auto-detected)
+open-agent                              # interactive code session in the cwd
+                                        #   inside: /ask <q> side question · /research <q> · /do <goal>
 open-agent code "…"                     # one-shot coding task in the cwd
 open-agent ask "…"                      # one-shot chat, no tools
 open-agent do "…"                       # plan a goal into a DAG and run it
