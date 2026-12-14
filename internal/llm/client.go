@@ -620,20 +620,36 @@ func (c *Client) ChatStream(ctx context.Context, msgs []Message, opt ChatOptions
 		if err := c.acquire(ctx); err != nil {
 			return nil, err
 		}
-		req, err := c.newRequest(ctx, body, true)
+		// A provider that takes the request and then sends nothing would hold
+		// the step until the 300 s client timeout, then get it again on the
+		// retry: the attempt is cut when no data arrives in time (stallWatch)
+		// and that provider is skipped for a while.
+		actx, acancel := context.WithCancel(ctx)
+		watch := newStallWatch(acancel)
+		req, err := c.newRequest(actx, body, true)
 		if err != nil {
+			watch.stop()
+			acancel()
 			c.release()
 			return nil, err
 		}
 		r, err := c.HTTP.Do(req)
 		if err != nil {
+			watch.stop()
+			acancel()
 			c.release()
-			lastErr = err
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			c.markBadProvider(c.firstProvider(opt))
+			lastErr = watch.explain(err)
 			continue
 		}
 		if r.StatusCode != http.StatusOK {
 			data, _ := io.ReadAll(r.Body)
 			r.Body.Close()
+			watch.stop()
+			acancel()
 			c.release()
 			ae := classify(r.StatusCode, r.Header, data)
 			ae.Model = opt.Model
@@ -648,10 +664,20 @@ func (c *Client) ChatStream(ctx context.Context, msgs []Message, opt ChatOptions
 		// blocks only until the FIRST byte, so live streaming latency is
 		// untouched (a whole-body read here would silently turn streaming into
 		// buffered replay).
-		br := bufio.NewReader(r.Body)
+		br := bufio.NewReader(watch.reader(r.Body))
 		if _, perr := br.Peek(1); perr != nil {
 			r.Body.Close()
+			watch.stop()
+			acancel()
 			c.release()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if watch.stalled.Load() {
+				c.markBadProvider(c.firstProvider(opt))
+				lastErr = watch.explain(perr)
+				continue
+			}
 			lastErr = &APIError{Kind: ErrServer, Status: 200, Model: opt.Model, Body: "empty response body"}
 			continue
 		}
@@ -663,10 +689,24 @@ func (c *Client) ChatStream(ctx context.Context, msgs []Message, opt ChatOptions
 		// print the answer twice, so that case surfaces as the error.
 		out, emitted, rerr := c.readStream(stream, body, opt, onText)
 		r.Body.Close()
+		watch.stop()
+		acancel()
 		c.release()
 		if ae, ok := rerr.(*APIError); ok && ae.Retryable() && !emitted {
 			lastErr = ae
 			continue
+		}
+		if rerr != nil && watch.stalled.Load() && ctx.Err() == nil {
+			p := c.firstProvider(opt)
+			if out != nil && out.Provider != "" {
+				p = out.Provider
+			}
+			c.markBadProvider(p)
+			if !emitted {
+				lastErr = watch.explain(rerr)
+				continue
+			}
+			return out, watch.explain(rerr)
 		}
 		return out, rerr
 	}
