@@ -54,10 +54,10 @@ const (
 	// alias ($1.04/$2.09) is now the cheaper of the two. Worker-tier coding
 	// moved to v4-flash-0731 (~17× cheaper, re-post-trained for coding/agents);
 	// v4-pro serves the reasoning-grade roles. 2026-12: the worker tier moved on
-	// to its successor v4.1-flash-1017 (cheaper again).
-	DeepSeekCoder  = "deepseek/deepseek-v4.1-flash-1017" // worker-tier coding/agents
+	// to its successor v4.1-flash-1214. Pin the snapshot for reproducible routing.
+	DeepSeekCoder  = "deepseek/deepseek-v4.1-flash-1214" // worker-tier coding/agents
 	DeepSeekReason = "deepseek/deepseek-v4-pro"          // reasoning-grade (alias; repoint risk accepted)
-	DeepSeekCheap  = "deepseek/deepseek-v4.1-flash-1017" // cheap bulk
+	DeepSeekCheap  = DeepSeekCoder                       // cheap bulk
 
 	// Qwen (long context; refreshed to the 3.7/3.8 generation 2026-08-15)
 	QwenCoder    = "qwen/qwen3-coder-next" // newest coder line, 262K ctx, cheaper than qwen3-coder
@@ -134,7 +134,7 @@ var pricing = map[string][2]float64{
 	GrokFlagship: {0.00000125, 0.0000025}, // also GrokCode — same slug
 	GrokReason:   {0.00000125, 0.0000025},
 
-	DeepSeekCoder:  {0.00000002, 0.0000002}, // v4.1-flash (also DeepSeekCheap — same slug)
+	DeepSeekCoder:  {0.000000035, 0.00000022}, // v4.1-flash (also DeepSeekCheap — same slug)
 	DeepSeekReason: {0.000000888188, 0.0000015082},
 
 	QwenCoder:    {0.00000012, 0.0000008},

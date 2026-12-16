@@ -316,7 +316,7 @@ func TestCutOffGenerationIsCharged(t *testing.T) {
 	r := NewRegistry()
 	r.Register(Tool{Def: llm.Tool{Type: "function", Function: llm.ToolFunction{Name: "noop", Parameters: obj(props{})}},
 		Handler: func(context.Context, map[string]any) (string, error) { return "ok", nil }})
-	a := &Agent{Model: "deepseek/deepseek-v4.1-flash-1017", Client: &scriptDoer{fn: func(n int) (*llm.Response, error) {
+	a := &Agent{Model: llm.DeepSeekCoder, Client: &scriptDoer{fn: func(n int) (*llm.Response, error) {
 		if n == 0 { // scriptDoer counts calls from 0
 			return &llm.Response{Message: llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "c", Type: "function",
 				Function: llm.FunctionCall{Name: "noop", Arguments: `{}`}}}},

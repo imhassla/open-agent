@@ -487,7 +487,7 @@ per-task cost_ (list price for cold rungs). For each
 Watch it live in `open-agent dashboard` → Router ladder.
 
 The `code` role is not routed: it stays on the family's coder (lean:
-`deepseek-v4.1-flash`). And every request, in every role, goes to the cheapest
+`deepseek-v4.1-flash-1214`). And every request, in every role, goes to the cheapest
 providers of its model: OpenRouter serves one model from dozens of upstreams at
 prices up to 30× apart, so open-agent ranks them by their price for an agent step
 (mostly cached prompt) from `/models/<id>/endpoints`, cached a day, and names the
@@ -512,7 +512,7 @@ OpenRouter's own routing ($0.020 vs $0.027), at about half the speed.
 | `models` / `runs` / `replay` / `bench` | introspection & self-eval                                                                                                                      |
 
 Model families: `lean` (default: openai/gpt-6-luna plans/orchestrates at high effort,
-deepseek-v4.1-flash executes at low), `kimi`, `glm`, `google`, `grok`, `deepseek`, `qwen`,
+deepseek-v4.1-flash-1214 executes at low), `kimi`, `glm`, `google`, `grok`, `deepseek`, `qwen`,
 `minimax`, `mistral`, `openai`, `tencent` (single-slug cheap family: hy4-flash), `xiaomi`
 (single-slug cheap family: mimo-v2.6-flash)
 (the family is the router's cold-start prior; the ladder learns from there). `:free`

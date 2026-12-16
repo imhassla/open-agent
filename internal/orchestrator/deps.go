@@ -198,7 +198,7 @@ func (d *Deps) pickModelWithBudget(role Role, class TaskClass, prior, override s
 	if override != "" {
 		return override
 	}
-	// Code stays on the family's coder (lean: deepseek-v4.1-flash) unless
+	// Code stays on the family's coder (lean: deepseek-v4.1-flash-1214) unless
 	// RouteCode: the ratings were learned on small tasks and moved code turns
 	// to pricier models (tencent hy4, luna) that did no better on real work.
 	if !d.routingActive() || (role == RoleCode && !d.RouteCode) {

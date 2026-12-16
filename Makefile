@@ -94,7 +94,7 @@ race:
 
 # preflight — the pre-publication regression ritual: full test suite, then the
 # execution-grounded bench on the default worker only — lean pins code to
-# deepseek-v4.1-flash at low effort, the model the project runs on (live
+# deepseek-v4.1-flash-1214 at low effort, the model the project runs on (live
 # OpenRouter calls, a few cents). Other families are not benched before a
 # release. Publish only on a green preflight.
 preflight: build

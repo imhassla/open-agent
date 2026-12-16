@@ -44,7 +44,7 @@ const (
 
 // DefaultFamily is used when none is specified. lean (2026-12-03) won a
 // controlled bake-off on open-agent's own code: gpt-6-luna orchestrating at high
-// effort, deepseek-v4.1-flash executing at low — see familyModels[FamilyLean].
+// effort, deepseek-v4.1-flash-1214 executing at low — see familyModels[FamilyLean].
 const DefaultFamily = FamilyLean
 
 // Route is the resolved configuration for a role.

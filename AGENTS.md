@@ -4,7 +4,7 @@ Guidance for a supervising agent (an LLM, a CI script, another tool) that drives
 open-agent to delegate coding/automation subtasks and review the results.
 
 open-agent is a single-binary agentic CLI over OpenRouter models. The DEFAULT family is
-lean (gpt-6-luna plans/orchestrates at high reasoning effort, deepseek-v4.1-flash
+lean (gpt-6-luna plans/orchestrates at high reasoning effort, deepseek-v4.1-flash-1214
 executes at low), followed by the kimi / glm / google / grok / deepseek / qwen / minimax /
 mistral / openai / tencent / xiaomi families. Its router climbs a COST LADDER
 per task class, ordered by OBSERVED per-task cost (warm buckets; list price for cold
@@ -250,8 +250,8 @@ the worker's diff before accepting it**.
   strings are hard for ALL cheap models — prefer tasks phrased as "replace whole
   function/section" over character-precise edits.
 - **google/gemini-3.8-flash** — when reliability/latency matter.
-- **lean (default)** — gpt-6-luna @high plans, deepseek-v4.1-flash @low executes; 7/7
-  fixtures at ~$0.01/matrix in the 2026-12 bench; tencent (hy4-flash) and xiaomi
+- **lean (default)** — gpt-6-luna @high plans, deepseek-v4.1-flash-1214 @low executes.
+  On 2026-12-17, lean passed 7/7 fixtures in 166 s for ~$0.006. Tencent (hy4-flash) and xiaomi
   (mimo-v2.6-flash) are the other single-slug cheap families.
 - **kimi-k3, -m pin** — occasional frontier reasoning.
 

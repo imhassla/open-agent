@@ -90,11 +90,9 @@ gh release view --repo imhassla/open-agent     # the new vX.Y.Z
 ## Pre-publication regression ritual
 
 Run `make preflight` before every public sync: it executes the full test suite
-and the execution-grounded bench matrix across the three main worker families
-(`qwen,glm,minimax` — live OpenRouter calls, ~$0.15, a few minutes). Publish
-only on a green preflight. A single family regressing means the change is
-family-specific or broke routing — diagnose with the printed `replay <run-id>`
-before shipping.
+and the execution-grounded bench on the default lean worker (live OpenRouter
+calls, capped at $0.08 per fixture). Publish only on a green preflight. Diagnose
+failures with the printed `replay <run-id>` before shipping.
 
 Keep doing everyday work on `main`; touch `public` only to publish.
 

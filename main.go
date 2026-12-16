@@ -925,7 +925,7 @@ Commands:
 
 Flags:
   -f, --family <name>  Model family: lean (default — gpt-6-luna orchestrates at high
-                       effort, deepseek-v4.1-flash executes at low), kimi, glm, google,
+                       effort, deepseek-v4.1-flash-1214 executes at low), kimi, glm, google,
                        grok, deepseek, qwen, minimax, mistral, openai, tencent, xiaomi
                        (the family is the router's cold-start prior and the static
                        route set under --no-route)
