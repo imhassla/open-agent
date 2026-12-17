@@ -59,6 +59,10 @@ func (a *Agent) ForgetCarriedApplied() { a.carriedApplied = false }
 // MaxCarryBytes bounds the JSON message array carried into a new worker.
 const MaxCarryBytes = 512 * 1024
 
+// HasToolResults distinguishes a failed first request from a completed
+// tool batch whose transcript is too large to carry into another turn.
+func (a *Agent) HasToolResults() bool { return a.toolResultsThisSend > 0 }
+
 // Transcript copies completed exchanges without the system prompt or preamble.
 // If stubbing old tool output is insufficient, preserve user messages and
 // a recent suffix containing the latest complete tool batch. Return nil when
@@ -72,7 +76,7 @@ func (a *Agent) Transcript() []llm.Message {
 			skip = 2
 		}
 	}
-	if a.toolResultsThisSend == 0 {
+	if !a.HasToolResults() {
 		// The turn failed or stopped before any tool ran (provider error at step
 		// 1, an answer cut at max_tokens): there is no gathered context to carry,
 		// and "your earlier tool calls are above" would be false.

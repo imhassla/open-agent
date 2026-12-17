@@ -106,8 +106,10 @@ func looseReplace(content, old, repl string) (out, note string, ok bool, hint st
 	// one's ending; a replacement without one deletes that ending too.
 	eatEnding := strings.HasSuffix(old, "\n") && !strings.HasSuffix(repl, "\n")
 	oldBody, replBody := strings.TrimSuffix(old, "\n"), repl
-	if strings.HasSuffix(old, "\n") {
-		replBody = strings.TrimSuffix(repl, "\n")
+	if strings.HasSuffix(old, "\n") && strings.HasSuffix(repl, "\n") {
+		// lineMatch leaves the file's ending in place. Drop the entire
+		// replacement ending so a CRLF does not become CR CR LF.
+		replBody = strings.TrimSuffix(repl[:len(repl)-1], "\r")
 	}
 	if strings.TrimSpace(oldBody) == "" {
 		return "", "", false, ""
@@ -124,8 +126,10 @@ func looseReplace(content, old, repl string) (out, note string, ok bool, hint st
 				end++
 			}
 		}
-		if crlf && !strings.Contains(replBody, "\r\n") {
-			replBody = strings.ReplaceAll(replBody, "\n", "\r\n") // keep a CRLF file CRLF
+		if crlf {
+			// A replacement can mix copied CRLF lines and newly typed LF lines.
+			replBody = strings.ReplaceAll(replBody, "\r\n", "\n")
+			replBody = strings.ReplaceAll(replBody, "\n", "\r\n")
 		}
 		if len(notes) == 0 {
 			notes = append(notes, "matched ignoring trailing whitespace")

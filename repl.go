@@ -769,6 +769,10 @@ func (s *session) summarize(msgs []llm.Message) (summary string, tokens int, cos
 	if c == 0 {
 		c = llm.CostUSD(model, resp.Usage.PromptTokens, resp.Usage.CompletionTokens)
 	}
+	if resp.FinishReason == "length" {
+		// Keep recent complete turns via compactHistory's bounded fallback.
+		return "", resp.Usage.EffectiveTotal(), c, fmt.Errorf("session summary hit the output limit")
+	}
 	return strings.TrimSpace(resp.Message.Content), resp.Usage.EffectiveTotal(), c, nil
 }
 
@@ -1239,7 +1243,7 @@ func (s *session) converseRound(ctx context.Context, role orchestrator.Role, lin
 	s.lastModel = w.Model
 	s.lastRole = role
 	prompt := line
-	prevCarry, prevRole, prevReason, prevModel := s.carry, s.carryRole, s.carryReason, s.carryModel
+	prevCarry := s.carry
 	continuing := len(s.carry) > 0 && s.carryRole == role
 	if continuing {
 		w.LoadHistory(s.carry)
@@ -1268,6 +1272,7 @@ func (s *session) converseRound(ctx context.Context, role orchestrator.Role, lin
 			w.Emit = event.NewBus(s.lastCode.observeEdit)
 		}
 	}
+	images := w.Attach
 	res, rerr := w.Send(ctx, prompt)
 	if role == orchestrator.RoleCode {
 		s.warmModel, s.warmProvider = w.Model, w.PreferProvider
@@ -1280,19 +1285,27 @@ func (s *session) converseRound(ctx context.Context, role orchestrator.Role, lin
 	// Only tool-using roles carry: an ask turn gathers nothing to resume, and a
 	// carried ask role would capture a follow-up the classifier sends to code.
 	if role != orchestrator.RoleAsk && (rerr != nil || (res != nil && res.Stopped)) {
-		if t := w.Transcript(); len(t) > 0 {
+		t := w.Transcript()
+		if len(t) == 0 && continuing && !w.HasToolResults() {
+			// A failed first request can still contain a user correction.
+			// The next worker reads carry instead of the folded history.
+			t = prevCarry
+			if len(images) > 0 || (line != autoContinueLine && !reContinue.MatchString(line)) {
+				t = append(t, llm.Message{Role: "user", Content: line, Images: images})
+				t = append(t, w.SkillHistory()...)
+				t = agent.WithSkillReminder(t, agent.WorkflowContext(t))
+				if data, err := json.Marshal(t); err != nil || len(data) > agent.MaxCarryBytes {
+					t = nil
+				}
+			}
+		}
+		if len(t) > 0 {
 			s.carry, s.carryRole, s.carryModel = t, role, w.Model
 			if rerr != nil {
 				s.carryReason = "error: " + truncate(rerr.Error(), 160)
 			} else {
 				s.carryReason = res.StopReason
 			}
-		} else if continuing {
-			// Stopped again before a tool ran (Ctrl-C while the model was
-			// still thinking): nothing new to carry, but the context being
-			// continued is still the right one — dropping it here made the
-			// next "continue" start over from the folded dialog.
-			s.carry, s.carryRole, s.carryReason, s.carryModel = prevCarry, prevRole, prevReason, prevModel
 		}
 	}
 	if rerr != nil {

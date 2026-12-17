@@ -775,20 +775,22 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 	sc := bufio.NewScanner(stream)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	for sc.Scan() {
-		line := sc.Text()
-		if !strings.HasPrefix(line, "data:") {
+		// Decode before the next Scan reuses its buffer. Unmarshal owns
+		// the decoded strings and copies retained RawMessage fields.
+		payload, ok := bytes.CutPrefix(sc.Bytes(), []byte("data:"))
+		if !ok {
 			continue
 		}
-		payload := strings.TrimSpace(line[len("data:"):])
-		if payload == "" || payload == "[DONE]" {
-			if payload == "[DONE]" {
-				done = true
-				break
-			}
+		payload = bytes.TrimSpace(payload)
+		if len(payload) == 0 {
 			continue
+		}
+		if bytes.Equal(payload, []byte("[DONE]")) {
+			done = true
+			break
 		}
 		var chunk streamChunk
-		if json.Unmarshal([]byte(payload), &chunk) != nil {
+		if json.Unmarshal(payload, &chunk) != nil {
 			// Dropping even one delta can leave valid but wrong tool arguments.
 			malformed = true
 			break

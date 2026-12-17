@@ -99,10 +99,14 @@ func (a *Agent) compact(ctx context.Context, bud *budget.Budget) error {
 		fmt.Fprintf(&sb, "%s: %s\n", m.Role, truncate(content, limit))
 	}
 
+	limit, stop := completionBudget(bud, a.compactModel(), 2048)
+	if stop != "" {
+		return fmt.Errorf("compaction budget exhausted: %s", stop)
+	}
 	resp, err := a.Client.Chat(ctx, []llm.Message{
 		{Role: "system", Content: SummarizeSystemPrompt},
 		{Role: "user", Content: sb.String()},
-	}, llm.ChatOptions{Model: a.compactModel(), MaxTokens: 2048})
+	}, llm.ChatOptions{Model: a.compactModel(), MaxTokens: limit})
 	if err != nil {
 		return err
 	}
@@ -123,6 +127,11 @@ func (a *Agent) compact(ctx context.Context, bud *budget.Budget) error {
 		Tokens: total, PromptTokens: resp.Usage.PromptTokens,
 		CompletionTokens: resp.Usage.CompletionTokens, CachedTokens: resp.Usage.CachedTokens(), Cost: cost})
 
+	// A nonempty prefix can still omit crucial instructions. Charge the
+	// generation above but keep the original messages on truncation.
+	if resp.FinishReason == "length" {
+		return fmt.Errorf("compaction produced a truncated summary")
+	}
 	summary := strings.TrimSpace(resp.Message.Content)
 	if summary == "" {
 		return fmt.Errorf("compaction produced an empty summary")

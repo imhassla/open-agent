@@ -437,28 +437,11 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 			a.emit(event.Event{Kind: "task", TaskID: a.Label, Model: a.Model, Text: "wrap-up"})
 		}
 
-		// Clamp the completion cap to the remaining token budget so one in-flight
-		// generation can't massively overshoot --max-tokens (the between-step gate
-		// above only catches it after the fact). Even at 0 headroom the floor
-		// applies — the post-charge gate stops the run right after.
 		callOpts := opts
-		if hr, bounded := bud.TokenHeadroom(); bounded && hr < int64(callOpts.MaxTokens) {
-			// Floor of 16, not 1: several providers reject max_tokens below a small
-			// minimum with a 400 that pattern-matches context-length markers —
-			// which would trigger a pointless compaction cycle.
-			callOpts.MaxTokens = int(max(hr, 16))
-		}
-		// Same idea for --max-cost: convert the remaining USD headroom into a
-		// completion-token allowance at this model's output price, so a verbose
-		// model can't overshoot the cost ceiling by a whole 8k completion (the
-		// dashboard round saw $0.10 on a $0.08 cap). Prompt-side cost still lands
-		// after the fact — a mitigation, not an exact bound.
-		if usd, bounded := bud.CostHeadroom(); bounded {
-			if price := llm.OutputPricePerToken(a.Model); price > 0 {
-				if allow := int64(usd / price); allow < int64(callOpts.MaxTokens) {
-					callOpts.MaxTokens = int(max(allow, 16)) // same floor rationale as above
-				}
-			}
+		var stop string
+		callOpts.MaxTokens, stop = completionBudget(bud, a.Model, opts.MaxTokens)
+		if stop != "" {
+			return a.partial(stop, step), nil
 		}
 
 		if a.loopWarm && callOpts.Temperature < loopRetryTemp {
@@ -473,6 +456,11 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 				a.lastPromptTokens = 0 // stale until the next step bills the smaller prompt
 				a.emit(event.Event{Kind: "task", TaskID: a.Label, Model: a.Model, Text: "proactive-compact"})
 			}
+			// Even a rejected summary can consume the remaining allowance.
+			callOpts.MaxTokens, stop = completionBudget(bud, a.Model, opts.MaxTokens)
+			if stop != "" {
+				return a.partial(stop, step), nil
+			}
 		}
 		callOpts.PreferProvider = a.PreferProvider
 		resp, elapsed, err := a.chat(ctx, callOpts)
@@ -484,7 +472,12 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 				// Context overflow: compact older turns and retry once. If it still
 				// overflows (or compaction fails), salvage the best partial answer
 				// rather than discarding all work.
-				if cerr := a.compact(ctx, bud); cerr != nil {
+				cerr := a.compact(ctx, bud)
+				callOpts.MaxTokens, stop = completionBudget(bud, a.Model, opts.MaxTokens)
+				if stop != "" {
+					return a.partial(stop, step), nil
+				}
+				if cerr != nil {
 					return a.partial("context_length", step), nil
 				}
 				resp, elapsed, err = a.chat(ctx, callOpts)
@@ -720,6 +713,34 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 			return a.partial(abort, step), nil
 		}
 	}
+}
+
+// completionBudget bounds a single request, including summaries and retries
+// within the same step. Input spend is only known after the call. Keep a
+// 16-token floor while headroom remains: smaller values can cause provider
+// 400s that look like context overflow and trigger unnecessary compaction.
+func completionBudget(bud *budget.Budget, model string, limit int) (int, string) {
+	if bud == nil {
+		return limit, ""
+	}
+	if over, reason := bud.Exhausted(); over {
+		return 0, reason
+	}
+	if tokens, bounded := bud.TokenHeadroom(); bounded {
+		if tokens == 0 {
+			return 0, "max_tokens"
+		}
+		limit = int(min(int64(limit), max(tokens, 16)))
+	}
+	if usd, bounded := bud.CostHeadroom(); bounded {
+		if usd == 0 {
+			return 0, "max_cost"
+		}
+		if price := llm.OutputPricePerToken(model); price > 0 {
+			limit = int(min(float64(limit), max(usd/price, 16)))
+		}
+	}
+	return limit, ""
 }
 
 // chargeUsage records the provider's bill even if the stream subsequently failed.
