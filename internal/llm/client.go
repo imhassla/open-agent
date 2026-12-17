@@ -59,18 +59,6 @@ func (c *Client) markBadProvider(name string) {
 }
 
 // ignoredProviders returns the live ignore list (sorted, expired entries pruned).
-// ignoredTag reports whether endpoint tag t ("relace/fp4") belongs to an
-// ignored provider (ignore lists hold provider names, "Relace").
-func ignoredTag(ign []string, t string) bool {
-	slug, _, _ := strings.Cut(t, "/")
-	for _, p := range ign {
-		if strings.EqualFold(strings.ReplaceAll(p, " ", "-"), slug) || strings.EqualFold(p, slug) {
-			return true
-		}
-	}
-	return false
-}
-
 func (c *Client) ignoredProviders() []string {
 	c.badMu.Lock()
 	defer c.badMu.Unlock()
@@ -282,12 +270,9 @@ type ChatOptions struct {
 	// which drops such a reply and retries — callers that cannot handle an
 	// empty reply leave it off.
 	DetectLoops bool
-	// PreferProvider is the upstream that served the previous step, which
-	// holds its prompt cache. It is tried first only with
-	// OPEN_AGENT_PROVIDER_MODE=pin: an A/B (2026-12-07, 3 families × 5 runs)
-	// found pinning faster and steadier on cache but not cheaper (it can lock
-	// a run to an expensive provider), and "price" (sort by price) 3× slower
-	// on fp4-quantized providers. Default routing stays OpenRouter's.
+	// PreferProvider holds the previous step's upstream. Default Flash
+	// routing can reuse it within a bounded premium. Explicit pin mode
+	// prefers it even outside the price-ranked shortlist.
 	PreferProvider string
 }
 
@@ -306,6 +291,12 @@ func EffortMaxTokens(base int, effort string) int {
 type StreamHandler func(textDelta string)
 
 func (c *Client) body(msgs []Message, opt ChatOptions, stream bool) ([]byte, error) {
+	return c.requestBody(msgs, opt, stream, nil)
+}
+
+// Save the requested first provider for this exact attempt. A concurrent
+// failure can change the ignore list before a stream stalls.
+func (c *Client) requestBody(msgs []Message, opt ChatOptions, stream bool, first *string) ([]byte, error) {
 	if opt.MaxTokens == 0 {
 		opt.MaxTokens = 4096
 	}
@@ -350,13 +341,17 @@ func (c *Client) body(msgs []Message, opt ChatOptions, stream bool) ([]byte, err
 	}
 	switch os.Getenv("OPEN_AGENT_PROVIDER_MODE") {
 	case "", "cheap":
-		var order []string
-		for _, t := range c.cheapOrder(opt.Model, len(opt.Tools) > 0) {
-			if !ignoredTag(ign, t) {
-				order = append(order, t)
+		if ranked := c.providerOrder(opt, ign); len(ranked) > 0 {
+			if first != nil {
+				*first = ranked[0].provider
+				if *first == "" {
+					*first, _, _ = strings.Cut(ranked[0].tag, "/")
+				}
 			}
-		}
-		if len(order) > 0 {
+			order := make([]string, len(ranked))
+			for i, r := range ranked {
+				order[i] = r.tag
+			}
 			prov["order"] = order
 			prov["allow_fallbacks"] = true
 		}
@@ -612,7 +607,8 @@ func (c *Client) ChatStream(ctx context.Context, msgs []Message, opt ChatOptions
 				return nil, ctx.Err()
 			}
 		}
-		body, err := c.body(msgs, opt, true) // per attempt: see Chat
+		var first string
+		body, err := c.requestBody(msgs, opt, true, &first)
 		if err != nil {
 			return nil, err
 		}
@@ -641,7 +637,7 @@ func (c *Client) ChatStream(ctx context.Context, msgs []Message, opt ChatOptions
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			c.markBadProvider(c.firstProvider(opt))
+			c.markBadProvider(first)
 			lastErr = watch.explain(err)
 			continue
 		}
@@ -664,7 +660,7 @@ func (c *Client) ChatStream(ctx context.Context, msgs []Message, opt ChatOptions
 		// blocks only until the FIRST byte, so live streaming latency is
 		// untouched (a whole-body read here would silently turn streaming into
 		// buffered replay).
-		br := bufio.NewReader(watch.reader(r.Body))
+		br := bufio.NewReader(r.Body)
 		if _, perr := br.Peek(1); perr != nil {
 			r.Body.Close()
 			watch.stop()
@@ -674,7 +670,7 @@ func (c *Client) ChatStream(ctx context.Context, msgs []Message, opt ChatOptions
 				return nil, ctx.Err()
 			}
 			if watch.stalled.Load() {
-				c.markBadProvider(c.firstProvider(opt))
+				c.markBadProvider(first)
 				lastErr = watch.explain(perr)
 				continue
 			}
@@ -687,7 +683,7 @@ func (c *Client) ChatStream(ctx context.Context, msgs []Message, opt ChatOptions
 		// retryable failure like a 5xx — but only while nothing has been shown
 		// to the user yet; once text has streamed out, a silent retry would
 		// print the answer twice, so that case surfaces as the error.
-		out, emitted, rerr := c.readStream(stream, body, opt, onText)
+		out, emitted, rerr := c.readStream(stream, body, opt, onText, watch)
 		r.Body.Close()
 		watch.stop()
 		acancel()
@@ -697,7 +693,7 @@ func (c *Client) ChatStream(ctx context.Context, msgs []Message, opt ChatOptions
 			continue
 		}
 		if rerr != nil && watch.stalled.Load() && ctx.Err() == nil {
-			p := c.firstProvider(opt)
+			p := first
 			if out != nil && out.Provider != "" {
 				p = out.Provider
 			}
@@ -715,7 +711,7 @@ func (c *Client) ChatStream(ctx context.Context, msgs []Message, opt ChatOptions
 
 // readStream assembles one SSE response. emitted reports whether any text
 // reached onText (the caller must not retry transparently after that).
-func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onText StreamHandler) (_ *Response, emitted bool, _ error) {
+func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onText StreamHandler, watch *stallWatch) (_ *Response, emitted bool, _ error) {
 	var rawStream bytes.Buffer
 	if dumpDir() != "" {
 		stream = io.TeeReader(stream, &rawStream)
@@ -723,7 +719,13 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 	}
 
 	var content strings.Builder
-	toolAcc := map[int]*ToolCall{}
+	// Parallel calls interleave. Build each argument once without copying
+	// the entire prefix for every small SSE fragment.
+	type partialCall struct {
+		ToolCall
+		args strings.Builder
+	}
+	toolAcc := map[int]*partialCall{}
 	var rAcc reasoningAcc
 	captureReasoning := !reasoningReplayDisabled() // kill-switch stops capture too
 	var usage Usage
@@ -792,6 +794,12 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 			}
 			return nil, emitted, ae
 		}
+		// Only actual model output extends the idle timer. TCP packet
+		// boundaries, SSE comments and empty heartbeat deltas are irrelevant.
+		d := ch.Delta
+		if d.Content != "" || d.Reasoning != "" || len(d.ReasoningDetails) > 0 || len(d.ToolCalls) > 0 || (ch.FinishReason != nil && *ch.FinishReason != "") {
+			watch.progress()
+		}
 		if ch.Delta.Content != "" {
 			content.WriteString(ch.Delta.Content)
 			if onText != nil {
@@ -821,7 +829,7 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 		for _, tc := range ch.Delta.ToolCalls {
 			acc, ok := toolAcc[tc.Index]
 			if !ok {
-				acc = &ToolCall{Type: "function"}
+				acc = &partialCall{ToolCall: ToolCall{Type: "function"}}
 				toolAcc[tc.Index] = acc
 			}
 			if tc.ID != "" {
@@ -833,7 +841,7 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 			if tc.Function.Name != "" {
 				acc.Function.Name = tc.Function.Name
 			}
-			acc.Function.Arguments += tc.Function.Arguments
+			acc.args.WriteString(tc.Function.Arguments)
 		}
 	}
 	if looped {
@@ -847,7 +855,9 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 	sort.Ints(indices)
 	var toolCalls []ToolCall
 	for _, idx := range indices {
-		toolCalls = append(toolCalls, *toolAcc[idx])
+		acc := toolAcc[idx]
+		acc.Function.Arguments = acc.args.String()
+		toolCalls = append(toolCalls, acc.ToolCall)
 	}
 
 	resp2 := &Response{

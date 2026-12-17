@@ -47,6 +47,20 @@ func contextBytes(msgs []llm.Message) int {
 	return total
 }
 
+// Keep the cached prefix stable on Flash 1214. Replacing earlier results
+// caused repeated reads on long coding tasks. Window compaction and the
+// separate size limit on saved transcripts still apply.
+func (a *Agent) keepToolResults() bool {
+	return a.Model == llm.DeepSeekCoder && os.Getenv("OPEN_AGENT_NO_ELIDE") != "0"
+}
+
+func (a *Agent) requestMessages() []llm.Message {
+	if a.keepToolResults() {
+		return a.msgs
+	}
+	return elideOldToolResults(a.msgs)
+}
+
 // elideDisabled is the runtime kill-switch check (read per call so tests can
 // flip it with t.Setenv and long-lived daemons honor a restart-free env change
 // from a wrapper script).

@@ -210,6 +210,10 @@ runs (every one-shot now returns its `run_id` in the envelope too). `open-agent 
 <run_id>` replays a step-by-step timeline: each tool call with an argument digest
 (`read_file(path=… start=…)`), each result size, and every tool ERROR verbatim — the
 first thing to check when a worker returns ok:false or burns more steps than expected.
+For one-shot `code`, check the steps and cost before the first explicit edit.
+Shell edits are outside this metric. If a worker keeps surveying unrelated
+files, give it the target function, one example of the actual input and the
+expected result, plus a focused test command.
 The full JSONL event trace lives at `~/.open-agent/runs/<run_id>/events.jsonl`.
 
 ## Delegation policy (what to send vs keep)

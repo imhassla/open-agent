@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/imhassla/open-agent/internal/llm"
+	"github.com/imhassla/open-agent/internal/orchestrator"
 )
 
 // checkpoint pairs a turn's shadow-git commit with a SNAPSHOT of the transcript
@@ -19,12 +20,14 @@ import (
 // trims the oldest pairs when the transcript grows — an absolute length would
 // point at the wrong boundary after any compaction.
 type checkpoint struct {
-	turn    int
-	sha     string
-	history []llm.Message
-	tokens  int
-	cost    float64
-	label   string
+	turn     int
+	sha      string
+	history  []llm.Message
+	goal     string
+	lastRole orchestrator.Role
+	tokens   int
+	cost     float64
+	label    string
 }
 
 // checkpointStore is a SHADOW git repo (its .git lives under ~/.open-agent,

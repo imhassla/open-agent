@@ -4,6 +4,7 @@ import (
 	"os"
 
 	"github.com/imhassla/open-agent/internal/llm"
+	"github.com/imhassla/open-agent/internal/orchestrator"
 	"os/exec"
 	"path/filepath"
 	"testing"
@@ -146,9 +147,13 @@ func TestSessionRewind(t *testing.T) {
 	s.history = append(s.history, mkMsg("user", "u1"), mkMsg("assistant", "a1"))
 
 	// Turn 2: snapshot before, then edits again.
+	s.goal, s.lastRole = "u1", orchestrator.RoleCode
 	s.checkpointTurn() // checkpoint 2 captures history=[u1,a1] and f.txt=v1
 	os.WriteFile(filepath.Join(work, "f.txt"), []byte("v2\n"), 0o644)
 	s.history = append(s.history, mkMsg("user", "u2"), mkMsg("assistant", "a2"))
+	s.goal, s.lastRole = "u2", orchestrator.RoleResearch
+	s.carry = []llm.Message{mkMsg("user", "in progress")}
+	s.carryRole, s.carryReason = s.lastRole, "interrupted"
 
 	if len(s.checkpoints) != 3 {
 		t.Fatalf("want 3 checkpoints (0,1,2), got %d", len(s.checkpoints))
@@ -160,8 +165,31 @@ func TestSessionRewind(t *testing.T) {
 		}
 	}
 
+	for _, arg := range []string{"1 cod", "1 code extra", "1 chat extra"} {
+		s.rewind(arg)
+		if got, err := os.ReadFile("f.txt"); err != nil || string(got) != "v2\n" {
+			t.Fatalf("invalid rewind %q changed files: %q, %v", arg, got, err)
+		}
+		if len(s.history) != 4 || len(s.carry) != 1 || s.goal != "u2" || s.lastRole != orchestrator.RoleResearch {
+			t.Fatalf("invalid rewind %q changed conversation", arg)
+		}
+		if _, err := os.Stat(sessionStatePath()); !os.IsNotExist(err) {
+			t.Fatalf("invalid rewind %q persisted a session: %v", arg, err)
+		}
+	}
+	s.rewind("2 chat")
+	if s.goal != "u1" || s.lastRole != orchestrator.RoleCode || len(s.carry) != 0 {
+		t.Fatalf("chat rewind restored goal %q, role %q, carry %d", s.goal, s.lastRole, len(s.carry))
+	}
+	if saved, ok := loadSession(); !ok || saved.Goal != "u1" || len(saved.History) != 2 {
+		t.Fatalf("chat rewind did not persist restored goal and dialog: %+v", saved)
+	}
+
 	// /rewind 1 (both): f.txt back to v0, history emptied to the turn-1 snapshot.
 	s.rewind("1")
+	if s.goal != "" || s.lastRole != "" {
+		t.Fatalf("rewound to empty history with goal %q, role %q", s.goal, s.lastRole)
+	}
 	if got, _ := os.ReadFile(filepath.Join(work, "f.txt")); string(got) != "v0\n" {
 		t.Fatalf("f.txt not restored to v0: %q", got)
 	}
@@ -205,7 +233,11 @@ func TestSessionRewindSingleAxisKeepsList(t *testing.T) {
 	s.checkpointTurn()
 
 	before := len(s.checkpoints)
+	s.goal, s.lastRole = "u1", orchestrator.RoleCode
 	s.rewind("1 code") // code-only
+	if s.goal != "u1" || s.lastRole != orchestrator.RoleCode {
+		t.Fatal("code-only rewind changed continuation target")
+	}
 	if len(s.checkpoints) != before {
 		t.Fatalf("single-axis rewind truncated the list: %d → %d", before, len(s.checkpoints))
 	}

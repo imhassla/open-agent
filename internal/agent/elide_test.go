@@ -27,6 +27,7 @@ func stubFor(name string, n int) string {
 }
 
 func TestElideFewerThanThresholdUnchanged(t *testing.T) {
+	t.Setenv("OPEN_AGENT_NO_ELIDE", "")
 	var msgs []llm.Message
 	msgs = append(msgs, llm.Message{Role: "system", Content: bigResult(5000)})
 	// elideKeepTurns+elideChunk-1 assistant turns -> untouched.
@@ -73,6 +74,7 @@ func buildTranscript(assistants int, toolBytes int) ([]llm.Message, []int) {
 }
 
 func TestElideLongTranscript(t *testing.T) {
+	t.Setenv("OPEN_AGENT_NO_ELIDE", "")
 	const assistants = 12
 	msgs, toolIdx := buildTranscript(assistants, 5000)
 
@@ -121,6 +123,7 @@ func TestElideLongTranscript(t *testing.T) {
 }
 
 func TestElideDoesNotMutateInput(t *testing.T) {
+	t.Setenv("OPEN_AGENT_NO_ELIDE", "")
 	msgs, toolIdx := buildTranscript(12, 5000)
 	before := make([]llm.Message, len(msgs))
 	copy(before, msgs)
@@ -143,6 +146,7 @@ func TestElideDoesNotMutateInput(t *testing.T) {
 }
 
 func TestElidePreservesPairing(t *testing.T) {
+	t.Setenv("OPEN_AGENT_NO_ELIDE", "")
 	msgs, _ := buildTranscript(12, 5000)
 	got := elideOldToolResults(msgs)
 
@@ -163,6 +167,7 @@ func TestElidePreservesPairing(t *testing.T) {
 }
 
 func TestElideMonotonicAndStable(t *testing.T) {
+	t.Setenv("OPEN_AGENT_NO_ELIDE", "")
 	// Grow the transcript one assistant turn at a time, A = 8..20.
 	var prevElided map[int]string
 	var prevCutGroup int = -1
@@ -206,6 +211,7 @@ func TestElideMonotonicAndStable(t *testing.T) {
 }
 
 func TestElideNeverTouchesNonToolMessages(t *testing.T) {
+	t.Setenv("OPEN_AGENT_NO_ELIDE", "")
 	msgs := []llm.Message{
 		{Role: "system", Content: bigResult(9000)},
 		{Role: "user", Content: bigResult(9000)},
@@ -230,6 +236,7 @@ func TestElideNeverTouchesNonToolMessages(t *testing.T) {
 }
 
 func TestElideGate(t *testing.T) {
+	t.Setenv("OPEN_AGENT_NO_ELIDE", "")
 	old := elideMinContext
 	t.Cleanup(func() { elideMinContext = old })
 	elideMinContext = 100 * 1024
@@ -250,6 +257,7 @@ func TestElideGate(t *testing.T) {
 }
 
 func TestElideConsecutiveRequestsSharePrefix(t *testing.T) {
+	t.Setenv("OPEN_AGENT_NO_ELIDE", "")
 	old := elideMinContext
 	t.Cleanup(func() { elideMinContext = old })
 	elideMinContext = 100 * 1024
@@ -325,5 +333,29 @@ func TestElideKillSwitch(t *testing.T) {
 	}
 	if got2[toolIdx2[0]].Content == msgs2[toolIdx2[0]].Content {
 		t.Fatalf("expected the oldest tool result to be elided when enabled")
+	}
+}
+
+func TestFlashToolResults(t *testing.T) {
+	msgs, idx := buildTranscript(30, 7000)
+	for _, tc := range []struct {
+		model, override string
+		stub            bool
+	}{
+		{llm.DeepSeekCoder, "", false},
+		{llm.DeepSeekCoder, "0", true},
+		{llm.DeepSeekCoder, "1", false},
+		{"other", "", true},
+		{"other", "1", false},
+	} {
+		t.Setenv("OPEN_AGENT_NO_ELIDE", tc.override)
+		a := &Agent{Model: tc.model, msgs: msgs}
+		got := a.requestMessages()[idx[0]].Content
+		if strings.HasPrefix(got, stubPrefix) != tc.stub {
+			t.Errorf("%+v: unexpected stubbing", tc)
+		}
+		if !tc.stub && got != msgs[idx[0]].Content {
+			t.Errorf("%+v: result modified", tc)
+		}
 	}
 }

@@ -157,6 +157,7 @@ func TestNarrationIsNudged(t *testing.T) {
 // Re-running a call whose earlier result was elided from the request is what
 // the stub asks for — not a repeat to warn about or suppress.
 func TestRepeatOfElidedResultIsNotALoop(t *testing.T) {
+	t.Setenv("OPEN_AGENT_NO_ELIDE", "")
 	big := strings.Repeat("x", elideMinBytes+100)
 	call := func(id, args string) llm.Message {
 		return llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: id, Function: llm.FunctionCall{Name: "read_file", Arguments: args}}}}
@@ -192,6 +193,29 @@ func TestRepeatOfElidedResultIsNotALoop(t *testing.T) {
 	}
 	if stub := elideOldToolResults(a.msgs)[3].Content; !strings.Contains(stub, `(it was called with {"path":"a"})`) {
 		t.Fatalf("stub = %q, want it to name the call", stub)
+	}
+
+	// Flash 1214 keeps old tool results visible by default (stable cached
+	// prefix), so a repeat of one is still a repeat, not a re-read of a stub.
+	t.Setenv("OPEN_AGENT_NO_ELIDE", "")
+	a = setup()
+	a.Model = llm.DeepSeekCoder
+	if _, repeated := a.noteRepeat("read_file", `{"path":"a"}`, big); !repeated {
+		t.Fatal("Flash 1214 default: a repeat of a visible result was not noted")
+	}
+	if got := a.requestMessages()[3].Content; got != big {
+		t.Fatalf("Flash 1214 default: old result was elided: %.60q", got)
+	}
+
+	// The explicit opt-out restores elision, so the repeat is a re-read again.
+	t.Setenv("OPEN_AGENT_NO_ELIDE", "0")
+	a = setup()
+	a.Model = llm.DeepSeekCoder
+	if res, repeated := a.noteRepeat("read_file", `{"path":"a"}`, big); repeated || res != big {
+		t.Fatal("Flash 1214 with OPEN_AGENT_NO_ELIDE=0: re-reading an elided result was treated as a loop")
+	}
+	if got := a.requestMessages()[3].Content; !strings.HasPrefix(got, stubPrefix) {
+		t.Fatalf("Flash 1214 with OPEN_AGENT_NO_ELIDE=0: old result was not elided: %.60q", got)
 	}
 }
 

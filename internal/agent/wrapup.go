@@ -44,7 +44,7 @@ func (a *Agent) finalReport(ctx context.Context, opts llm.ChatOptions, reason st
 	}
 	a.msgs = append(a.msgs, llm.Message{Role: "user", Content: finalReportNote})
 	a.emit(event.Event{Kind: "task", TaskID: a.Label, Model: a.Model, Text: "final-report"})
-	resp, err := a.chat(ctx, opts)
+	resp, elapsed, err := a.chat(ctx, opts)
 	if err != nil || resp == nil {
 		return nil
 	}
@@ -60,7 +60,8 @@ func (a *Agent) finalReport(ctx context.Context, opts llm.ChatOptions, reason st
 	}
 	a.emit(event.Event{Kind: "step", TaskID: a.Label, Model: a.Model, Step: step + 1, Tokens: resp.Usage.EffectiveTotal(),
 		PromptTokens: resp.Usage.PromptTokens, CompletionTokens: resp.Usage.CompletionTokens,
-		CachedTokens: resp.Usage.CachedTokens(), Cost: cost, Provider: resp.Provider})
+		CachedTokens: resp.Usage.CachedTokens(), Cost: cost, Provider: resp.Provider,
+		ElapsedMS: elapsed.Milliseconds()})
 
 	msg := resp.Message
 	msg.Role = "assistant"

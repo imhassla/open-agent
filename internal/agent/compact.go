@@ -158,6 +158,7 @@ func (a *Agent) compact(ctx context.Context, bud *budget.Budget) error {
 		}
 	}
 	compacted = append(compacted, tail...)
+	a.clearPromptEstimate()
 	a.msgs = WithSkillReminder(compacted, a.skillReminder())
 	// Results the repeat guard remembers are gone from the context now:
 	// reading them again is not a loop.

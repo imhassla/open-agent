@@ -87,3 +87,32 @@ func TestWorkerEffortReachesRequest(t *testing.T) {
 		t.Errorf("opts = %+v, want effort high with 16384 max_tokens", got)
 	}
 }
+
+// A length-limited batch can have syntactically complete arguments despite a
+// missing final call. None of its actions are safe to dispatch on exhaustion.
+func TestLengthExhaustionNeverDispatchesTools(t *testing.T) {
+	for _, format := range []string{"native", "dsml"} {
+		t.Run(format, func(t *testing.T) {
+			ran := 0
+			reg := NewRegistry()
+			reg.Register(Tool{Def: llm.Tool{Type: "function", Function: llm.ToolFunction{Name: "write_file", Parameters: obj(props{"path": str("")})}}, Applies: true,
+				Handler: func(context.Context, map[string]any) (string, error) { ran++; return "ok", nil }})
+			a := &Agent{Registry: reg, MaxSteps: 6, Client: optDoer{func(llm.ChatOptions) (*llm.Response, error) {
+				msg := llm.Message{Role: "assistant"}
+				if format == "native" {
+					msg.ToolCalls = []llm.ToolCall{{ID: "w", Type: "function", Function: llm.FunctionCall{Name: "write_file", Arguments: `{"path":"out.go"}`}}}
+				} else {
+					msg.Content = `<｜DSML｜invoke name="write_file"><｜DSML｜parameter name="path">out.go</｜DSML｜parameter>`
+				}
+				return &llm.Response{FinishReason: "length", Usage: llm.Usage{TotalTokens: 10, Cost: 0.001}, Message: msg}, nil
+			}}}
+			r, err := a.Run(context.Background(), "implement")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ran != 0 || r.EditsApplied != 0 || !r.Stopped || r.StopReason != "length" || r.Steps != maxLengthRetries+1 || r.TotalTokens != 10*r.Steps {
+				t.Fatalf("dispatched=%d result=%+v", ran, r)
+			}
+		})
+	}
+}

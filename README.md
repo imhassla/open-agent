@@ -150,16 +150,21 @@ bare answer; `NO_COLOR` turns styling off.
 
 ### Continue a turn cut short
 
-A turn that stops on the step cap (`code` defaults to 100 steps, other roles to 50),
-`--max-cost`, an error or Ctrl-C keeps its FULL context — files read, edits made, test
-output — so continuing does not re-read the tree (and the unchanged prefix is served
-from the prompt cache):
+A turn interrupted by a step or cost cap, an error or Ctrl-C can resume from
+its saved conversation after a tool has run. The message limit is 512 KiB of
+JSON. For longer histories, open-agent first shortens older tool output. If
+that still exceeds the limit, it keeps user instructions and recent complete
+exchanges, including the latest completed tool batch. A note tells the model
+when earlier exchanges have been omitted. If the minimum history cannot fit,
+or shortening is disabled with `OPEN_AGENT_NO_ELIDE=1` and the full history
+is too large, the turn has no saved continuation.
 
 - in a session, a `code` turn runs until the model finishes with its answer: each
   round has 500 steps (`--steps`), and a round that stops short — the step cap, a
   repetition loop, announcing a step without taking it, a loop guard, an API error —
   continues on its own (`--auto-continue nolim`, the default). It stops on Esc/Ctrl-C
-  or after 3 rounds in a row without progress. A message may spend $2 (`--max-cost`;
+  or after 3 rounds in a row without progress. Interactive `/do` shares the message
+  budget across planning and all workers. A message may spend $2 (`--max-cost`;
   `0` = no cap); at the cap the session asks whether to go on with as much again and,
   on `y`, resumes where it stopped. `--auto-continue N` instead resumes at most N times
   and only a round that hit the step cap while making progress (`0` = always stop).
@@ -467,8 +472,14 @@ invalid regex is warned to stderr and skipped, never fatal.
 Related switches: `OPEN_AGENT_ADAPTIVE=0` turns off the per-model lab-recommended
 prompting/sampling layer; `OPEN_AGENT_DUMP_REQUESTS=<dir>` writes every request body and
 raw provider response there (diagnostics for a malformed answer); `OPEN_AGENT_NO_REASONING_REPLAY=1` turns off MiniMax
-interleaved-thinking replay; `OPEN_AGENT_NO_ELIDE=1` turns off stubbing of old large tool
-results (which only engages once the transcript passes ~160 KB).
+interleaved-thinking replay.
+
+DeepSeek V4.1 Flash 1214 keeps old tool output in live requests by default to
+avoid repeated reads and preserve the cached prompt prefix. Other models replace
+large, older results with short reminders after about 160 KB. Set
+`OPEN_AGENT_NO_ELIDE=0` to restore that behavior for Flash or
+`OPEN_AGENT_NO_ELIDE=1` to disable these reminders for all models.
+Context-window compaction and saved transcript limits still apply.
 
 ## The cost-ladder router
 
@@ -486,16 +497,19 @@ per-task cost_ (list price for cold rungs). For each
 
 Watch it live in `open-agent dashboard` → Router ladder.
 
-The `code` role is not routed: it stays on the family's coder (lean:
-`deepseek-v4.1-flash-1214`). And every request, in every role, goes to the cheapest
-providers of its model: OpenRouter serves one model from dozens of upstreams at
-prices up to 30× apart, so open-agent ranks them by their price for an agent step
-(mostly cached prompt) from `/models/<id>/endpoints`, cached a day, and names the
-three cheapest live ones that serve full-precision weights (fp8 or wider; fp4/int
-quantizations are skipped) in a fixed order. A run stays on one upstream (its prompt
-cache stays warm); on the test stand that cost a quarter less per session than
-OpenRouter's own routing ($0.020 vs $0.027), at about half the speed.
-`OPEN_AGENT_PROVIDER_MODE=openrouter` switches back to OpenRouter's routing.
+The `code` role stays on the selected family’s coder by default. For `lean`
+this is `deepseek/deepseek-v4.1-flash-1214`. Open-agent ranks OpenRouter
+endpoints by the estimated cost of a typical step, including cached input
+and output. It caches prices for a day and requests up to three eligible
+endpoints, with fallbacks enabled. Concurrent lookups share one refresh
+per model. Other models can keep working during a refresh.
+
+For Flash 1214, the previous provider gets first priority if it remains
+on that shortlist and its estimated step cost is within 5% of the cheapest
+available choice. This helps reuse the prompt cache. Actual cost depends
+on token usage and the provider that serves the request.
+Set `OPEN_AGENT_PROVIDER_MODE=cheap` for strict price ordering or
+`OPEN_AGENT_PROVIDER_MODE=openrouter` for OpenRouter’s own routing.
 
 ## Commands & roles
 
@@ -510,6 +524,30 @@ OpenRouter's own routing ($0.020 vs $0.027), at about half the speed.
 | `sandbox`                              | run as root in a hardened box                                                                                                                  |
 | `dashboard`                            | local observability web UI                                                                                                                     |
 | `models` / `runs` / `replay` / `bench` | introspection & self-eval                                                                                                                      |
+
+`replay` shows the upstream provider, prompt cache hits and measured worker
+call times when available. The provider table sums call durations, so parallel
+work can exceed elapsed session time. A dash indicates missing data and an
+asterisk marks partial timing. Use `show` for full tool output.
+
+For one-shot `code` runs, `replay` also reports worker steps and spend before
+the first recorded successful `edit_file`, `write_file`, `apply_patch` or
+`go_replace_func` result. It excludes the step that made the edit. A script
+can change files through the shell without producing an explicit edit event.
+Check the working tree to confirm what changed. Older traces may label a
+declined edit as successful.
+
+Start `open-agent` without arguments. After an explicit edit, the turn footer
+shows its first edit step. Use `/cost` for the session total and the last
+code request’s worker steps, worker spend, prompt cache share (when reported)
+and spend before the first explicit edit. Automatic continuations and live
+corrections count toward the same request. New session traces include this
+breakdown in `open-agent replay <run_id>`. Within a session, successive code
+requests on the same model pass along a provider preference. Default Flash
+routing still checks availability and the 5% price threshold.
+
+`bench` runs the full selected matrix and exits with status 1 if any task
+fails or the run is incomplete. A filter matching no fixtures returns 2.
 
 Model families: `lean` (default: openai/gpt-6-luna plans/orchestrates at high effort,
 deepseek-v4.1-flash-1214 executes at low), `kimi`, `glm`, `google`, `grok`, `deepseek`, `qwen`,

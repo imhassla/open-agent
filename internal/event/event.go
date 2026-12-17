@@ -25,7 +25,12 @@ type Event struct {
 	CompletionTokens int    `json:",omitempty"`
 	// Provider is the upstream OpenRouter routed a step to: prompt caches are
 	// per provider, so a cache miss mid-run shows up as a provider change.
-	Provider    string `json:",omitempty"`
+	Provider string `json:",omitempty"`
+	// ElapsedMS is the measured wall-clock duration of the model call that
+	// produced this event (0 on legacy traces that predate timing, or when the
+	// call was never made). It measures only the provider round-trip, not tool
+	// work, so replay can separate slow model calls from slow tools.
+	ElapsedMS   int64  `json:",omitempty"`
 	SkillName   string `json:",omitempty"` // skill load/read identity, never instruction contents
 	SkillSource string `json:",omitempty"` // canonical SKILL.md path
 	// Tool carries the full detail of a tool call on "tool" (start: CallID,

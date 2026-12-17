@@ -293,7 +293,8 @@ func (lv *live) inputLoop() {
 func (lv *live) route(res lineedit.Result) {
 	text := strings.TrimSpace(res.Text)
 	lv.mu.Lock()
-	if ch := lv.answer; ch != nil && isAnswer(text) {
+	// Tab queues a request even when its text looks like an approval.
+	if ch := lv.answer; ch != nil && !res.Queued && len(res.Images) == 0 && isAnswer(text) {
 		lv.answer = nil
 		lv.mu.Unlock()
 		fmt.Fprintln(os.Stderr, res.Text) // ends the prompt's line

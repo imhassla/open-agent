@@ -29,7 +29,7 @@ func TestRankEndpoints(t *testing.T) {
 		ep("notools", "0.00000001", "0.0000001", "0.000000001", &up, false),
 		ep("mid/fp8", "0.00000008", "0.00000033", "0.000000002", nil, true),
 	}
-	got := rankEndpoints(eps, true)
+	got := orderTags(rankEndpoints(eps, true))
 	want := []string{"cheap/fp8", "mid/fp8", "nocache"}
 	if len(got) != len(want) {
 		t.Fatalf("got %v, want %v", got, want)
@@ -39,10 +39,10 @@ func TestRankEndpoints(t *testing.T) {
 			t.Fatalf("got %v, want %v", got, want)
 		}
 	}
-	if any := rankEndpoints(eps, false); any[0] != "notools" {
+	if any := rankEndpoints(eps, false); any[0].tag != "notools" {
 		t.Fatalf("without tools the tool-less endpoint is eligible: %v", any)
 	}
-	if !ignoredTag([]string{"Sail Research"}, "sail-research/fp4") || ignoredTag([]string{"Relace"}, "sail-research/fp4") {
-		t.Fatal("ignoredTag maps provider names to tag slugs")
+	if !ignoredEndpoint([]string{"Sail Research"}, rankedEndpoint{tag: "sail-research/fp4"}) || ignoredEndpoint([]string{"Relace"}, rankedEndpoint{tag: "sail-research/fp4"}) {
+		t.Fatal("ignoredEndpoint maps provider names to tag slugs")
 	}
 }

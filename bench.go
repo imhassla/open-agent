@@ -20,10 +20,19 @@ import (
 // matrix via --families), reporting an execution-grounded pass-rate and cost.
 // filter (the positional after the verb) narrows fixtures by substring — e.g.
 // `open-agent bench feature-clamp` re-runs one fixture for diagnosis.
-func runBench(deps *orchestrator.Deps, opts options, filter string) {
+//
+// It returns the process exit code: 0 when every cell passed, 1 when any cell
+// failed or the run was incomplete/canceled (after printing the summary), and 2
+// when the filter matched no fixture.
+func runBench(deps *orchestrator.Deps, opts options, filter string) int {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	return runBenchContext(ctx, deps, opts, filter)
+}
 
+// runBenchContext is runBench with an injectable context so exit decisions can
+// be exercised offline.
+func runBenchContext(ctx context.Context, deps *orchestrator.Deps, opts options, filter string) int {
 	fams := []orchestrator.Family{deps.Family}
 	if opts.families != "" {
 		fams = nil
@@ -58,7 +67,7 @@ func runBench(deps *orchestrator.Deps, opts options, filter string) {
 				fmt.Fprintf(os.Stderr, " %s", fx.Name)
 			}
 			fmt.Fprintln(os.Stderr, ")")
-			os.Exit(2)
+			return 2
 		}
 		fixtures = keep
 	}
@@ -70,6 +79,8 @@ func runBench(deps *orchestrator.Deps, opts options, filter string) {
 		cost        float64
 	}
 	lim := bench.Limits{Steps: opts.maxSteps, Tokens: opts.maxTokens, CostUSD: opts.maxCostUSD, Deadline: opts.deadline}
+	expected := len(fixtures) * len(fams)
+	passed := 0
 	byFam := map[orchestrator.Family]*agg{}
 	for _, fix := range fixtures {
 		if ctx.Err() != nil {
@@ -123,6 +134,7 @@ func runBench(deps *orchestrator.Deps, opts options, filter string) {
 			a.cost += r.Cost
 			if r.Passed {
 				a.pass++
+				passed++
 			}
 		}
 	}
@@ -133,4 +145,15 @@ func runBench(deps *orchestrator.Deps, opts options, filter string) {
 			fmt.Fprintf(os.Stderr, "  %-9s %d/%d passed · ~$%.4f\n", fam, a.pass, a.total, a.cost)
 		}
 	}
+	return benchExitCode(passed, expected, ctx.Err() != nil)
+}
+
+// benchExitCode maps a completed (or interrupted) bench run to its exit code:
+// 0 only when every expected cell ran and passed; 1 for any failure, incomplete
+// run, or cancellation.
+func benchExitCode(passed, expected int, canceled bool) int {
+	if canceled || passed != expected {
+		return 1
+	}
+	return 0
 }

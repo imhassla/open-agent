@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"io"
 	"strings"
 	"testing"
@@ -71,6 +72,50 @@ func TestLiveRouting(t *testing.T) {
 	}
 	if r := lv.next(); r.res.Text != "then deploy" {
 		t.Fatalf("queued message: %+v", r)
+	}
+}
+
+func TestLiveQueuedInputCannotApprove(t *testing.T) {
+	s, lv := newTestLive(t)
+	s.setBusy(true)
+	answers, done := s.approvalInput()
+	defer done()
+	for _, res := range []lineedit.Result{
+		{Text: "all", Queued: true},
+		{Text: "a", Queued: true},
+		{Images: []lineedit.Image{{}}},
+	} {
+		lv.route(res)
+		select {
+		case in := <-answers:
+			t.Fatalf("queued request answered the prompt with %q", in.text)
+		default:
+		}
+		if got, ok := lv.takeBackQueued(); !ok || got.Text != res.Text || len(got.Images) != len(res.Images) {
+			t.Fatalf("lost queued request: %+v", res)
+		}
+	}
+	lv.route(lineedit.Result{Text: "r"})
+	select {
+	case in := <-answers:
+		if in.text != "r" {
+			t.Fatalf("answer = %q", in.text)
+		}
+	default:
+		t.Fatal("the prompt stopped waiting for a real answer")
+	}
+}
+
+func TestCanceledApprovalLeavesBufferedInputUnread(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, ask := range []func(context.Context, <-chan inputLine) approval{askEditApproval, askApproval} {
+		for _, text := range []string{"", "a", "all"} {
+			answers := linesFrom(text)
+			if got := ask(ctx, answers); got != approveReject || len(answers) != 1 {
+				t.Fatalf("canceled prompt with %q returned %v, remaining answers %d", text, got, len(answers))
+			}
+		}
 	}
 }
 

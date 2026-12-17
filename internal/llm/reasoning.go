@@ -75,9 +75,15 @@ func stripReasoning(msgs []Message) []Message {
 // (signature, future additions) survive the round trip; only the streaming
 // path re-marshals — the non-streaming path stays byte-verbatim.
 type reasoningAcc struct {
-	text   strings.Builder
-	blocks []map[string]any
-	byIdx  map[int]map[string]any
+	text     strings.Builder
+	blocks   []map[string]any
+	byIdx    map[int]int // provider index -> arrival position in blocks
+	payloads map[reasoningField]*strings.Builder
+}
+
+type reasoningField struct {
+	block int
+	key   string
 }
 
 func (ra *reasoningAcc) addText(s string) { ra.text.WriteString(s) }
@@ -89,20 +95,20 @@ func (ra *reasoningAcc) add(raw json.RawMessage) {
 	}
 	if idx, ok := blockIndex(m); ok {
 		if ra.byIdx == nil {
-			ra.byIdx = map[int]map[string]any{}
+			ra.byIdx = map[int]int{}
 		}
-		if tgt, seen := ra.byIdx[idx]; seen {
-			mergeReasoningBlock(tgt, m)
+		if pos, seen := ra.byIdx[idx]; seen {
+			ra.merge(pos, m)
 			return
 		}
-		ra.byIdx[idx] = m
+		ra.byIdx[idx] = len(ra.blocks)
 		ra.blocks = append(ra.blocks, m)
 		return
 	}
 	// No index: treat as a continuation of the previous block when the type/id
 	// agree, otherwise as a new standalone block.
 	if n := len(ra.blocks); n > 0 && sameReasoningBlock(ra.blocks[n-1], m) {
-		mergeReasoningBlock(ra.blocks[n-1], m)
+		ra.merge(n-1, m)
 		return
 	}
 	ra.blocks = append(ra.blocks, m)
@@ -148,10 +154,11 @@ func sameReasoningBlock(a, b map[string]any) bool {
 	return aid != "" && aid == bid
 }
 
-// mergeReasoningBlock folds a continuation delta into an accumulated block:
+// merge folds a continuation delta into an accumulated block:
 // payload strings (text/summary/data) concatenate in order, everything else
 // (id, format, signature, …) is filled in when the delta carries a value.
-func mergeReasoningBlock(tgt, delta map[string]any) {
+func (ra *reasoningAcc) merge(pos int, delta map[string]any) {
+	tgt := ra.blocks[pos]
 	for k, v := range delta {
 		switch k {
 		case "text", "summary", "data":
@@ -159,8 +166,21 @@ func mergeReasoningBlock(tgt, delta map[string]any) {
 			if !isStr {
 				continue // never fabricate an empty payload key from null/non-string
 			}
-			prev, _ := tgt[k].(string)
-			tgt[k] = prev + s
+			// Allocate only for fields continued across chunks. String returns
+			// a view of the accumulated prefix without copying it each time.
+			if ra.payloads == nil {
+				ra.payloads = make(map[reasoningField]*strings.Builder)
+			}
+			field := reasoningField{pos, k}
+			b := ra.payloads[field]
+			if b == nil {
+				b = new(strings.Builder)
+				prev, _ := tgt[k].(string)
+				b.WriteString(prev)
+				ra.payloads[field] = b
+			}
+			b.WriteString(s)
+			tgt[k] = b.String()
 		case "index":
 			// keep the first-seen index
 			if _, ok := tgt[k]; !ok {

@@ -56,24 +56,14 @@ func guardRecoveryNote(reason string) string {
 // worker's own applied change (a verify-retry must change something).
 func (a *Agent) ForgetCarriedApplied() { a.carriedApplied = false }
 
-// MaxCarryBytes bounds a carried-over transcript (see Transcript). Past this a
-// continuation falls back to the folded dialog: re-sending a huge transcript
-// costs more than re-reading the few files the next turn actually needs.
+// MaxCarryBytes bounds the JSON message array carried into a new worker.
 const MaxCarryBytes = 512 * 1024
 
-// Transcript returns the worker's full conversation after its system prompt and
-// preamble — every user turn, assistant message and tool result — ready to be
-// fed to LoadHistory of a fresh worker of the same role. It is how a turn cut
-// short by the step/cost cap is CONTINUED instead of restarted: the next worker
-// sees the files it already read and the edits it already made, so it does not
-// re-read the tree, and the unchanged prefix hits the provider's prompt cache.
-//
-// The tail is trimmed to a well-formed point: an assistant tool call whose
-// results are not all present (an interrupt mid-tool) is dropped together with
-// its partial results, since providers reject unanswered tool calls. Returns
-// nil when the current Send ran no tool (nothing gathered worth carrying) or
-// the serialized transcript exceeds MaxCarryBytes even with old tool results
-// elided.
+// Transcript copies completed exchanges without the system prompt or preamble.
+// If stubbing old tool output is insufficient, preserve user messages and
+// a recent suffix containing the latest complete tool batch. Return nil when
+// no tool ran, the minimum context cannot fit, or shortening is disabled
+// and the original context exceeds the limit.
 func (a *Agent) Transcript() []llm.Message {
 	skip := 0
 	if len(a.msgs) > 0 && a.msgs[0].Role == "system" {
@@ -89,15 +79,17 @@ func (a *Agent) Transcript() []llm.Message {
 		return nil
 	}
 	msgs := wellFormedPrefix(a.msgs[skip:])
-	if len(msgs) > 0 && wireBytes(msgs) > MaxCarryBytes {
-		// Carry what the model last saw: old large tool results as the stubs
-		// the requests already sent in their place. Dropping the transcript
-		// instead ended the auto-continue chain and sent the next "continue"
-		// back to re-reading everything.
-		msgs = elideOldToolResults(msgs)
-	}
-	if len(msgs) == 0 || wireBytes(msgs) > MaxCarryBytes {
+	if len(msgs) == 0 {
 		return nil
+	}
+	if wireBytes(msgs) > MaxCarryBytes {
+		if elideDisabled() {
+			return nil
+		}
+		msgs = elideOldToolResults(msgs)
+		if wireBytes(msgs) > MaxCarryBytes {
+			return boundedTranscriptFallback(msgs)
+		}
 	}
 	out := make([]llm.Message, len(msgs))
 	copy(out, msgs)

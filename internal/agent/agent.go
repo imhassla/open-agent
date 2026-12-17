@@ -96,6 +96,7 @@ type Agent struct {
 	// whether the turn did any work worth carrying over (see Transcript).
 	toolResultsThisSend int
 	applied             bool // RequireApply: a mutating tool succeeded this Send (per-worker, unambiguous)
+	declinedEdit        bool // a manual refusal must not trigger a demand to write again
 	applyNudges         int  // RequireApply: nudges issued this Send (bounded by maxApplyNudges)
 	repeatMu            sync.Mutex
 	repeats             map[string]repeatRec // (tool+args) → last result fingerprint (loop-wander guard)
@@ -111,9 +112,10 @@ type Agent struct {
 	sendInput           string     // the current Send's user message (thisSend finds where the Send began)
 	lastPromptTokens    int        // prompt tokens of the last billed step (chargeCutOff's estimate base)
 	lastPromptCost      float64    // its prompt-side cost
-	lastWire            int        // wireBytes(a.msgs) when lastPromptTokens was billed (growth since = new context)
+	billedPrefix        int        // unchanged messages in the last billed request
+	lastWire            int        // lazy fallback when a rewrite breaks that prefix
 	compactStep         int        // step of the last proactive compaction (spacing, see nearWindow)
-	provider            string     // upstream that served the last billed step (PreferProvider)
+	PreferProvider      string     // Optional initial upstream hint. Updated on each billed step with a known provider.
 	lengthRetries       int        // max_tokens-truncation retries this Send (bounded by maxLengthRetries)
 	loopRetries         int        // replies dropped for a repetition loop this Send (bounded by maxLoopRetries)
 	loopWarm            bool       // the step being retried after a loop samples at loopRetryTemp
@@ -163,7 +165,7 @@ func truncatedUnusable(finish string, msg llm.Message) bool {
 	if finish != "length" {
 		return false
 	}
-	return len(msg.ToolCalls) > 0 || strings.TrimSpace(stripThink(msg.Content)) == ""
+	return len(msg.ToolCalls) > 0 || dsmlInvokeRe.MatchString(msg.Content) || strings.TrimSpace(stripThink(msg.Content)) == ""
 }
 
 // DefaultMaxSteps bounds a single-role run when neither --steps nor a shared
@@ -187,6 +189,7 @@ const DefaultCodeMaxSteps = 100
 // unified session (#18) owns one canonical transcript and uses this to carry context
 // across the ephemeral per-turn worker it builds for each turn's intent/role.
 func (a *Agent) LoadHistory(prior []llm.Message) {
+	a.clearPromptEstimate()
 	a.restoreSkillMemory(prior)
 	a.msgs = make([]llm.Message, 0, len(prior)+2)
 	a.msgs = append(a.msgs, llm.Message{Role: "system", Content: a.System})
@@ -206,12 +209,28 @@ func (a *Agent) LoadHistory(prior []llm.Message) {
 	}
 	a.todoMu.Unlock()
 	a.carriedApplied = false
+	var batch []llm.ToolCall
 	for _, m := range prior {
-		if m.Role != "tool" || a.Registry == nil || strings.HasPrefix(m.Content, "ERROR:") {
+		if m.Role != "tool" {
+			batch = m.ToolCalls
 			continue
 		}
-		if t, ok := a.Registry.Get(m.Name); ok && t.Applies {
-			a.carriedApplied = true
+		if a.Registry == nil || strings.HasPrefix(m.Content, "ERROR:") {
+			continue
+		}
+		if t, ok := a.Registry.Get(m.Name); ok && t.Applies && !declinedEditResult(m.Content) {
+			if t.AppliesWhen == nil {
+				a.carriedApplied = true
+				break
+			}
+			// Match by ID within this batch. Read-only go_fmt and MCP calls
+			// must stay read-only on resume, even with reordered results.
+			for _, tc := range batch {
+				if tc.ID == m.ToolCallID && tc.Function.Name == m.Name && t.AppliesWhen(toolArgs(tc)) {
+					a.carriedApplied = true
+					return
+				}
+			}
 		}
 	}
 }
@@ -263,10 +282,12 @@ func (a *Agent) Reset() {
 	a.skillTurn = nil
 	a.skillExecution = ""
 	a.skillMu.Unlock()
+	a.clearPromptEstimate()
 	a.msgs = nil
 	a.ToolErrors = nil
 	a.applied = false
 	a.carriedApplied = false
+	a.declinedEdit = false
 	a.applyNudges = 0
 	a.emptyNudges = 0
 	a.repeatMu.Lock()
@@ -312,6 +333,9 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 	// Reused workers replace transient mappings instead of retaining stale paths
 	// on every Send. PrepareInput still returns the complete current context.
 	for i := len(a.msgs) - 1; i >= 0; i-- {
+		if a.msgs[i].Name == "skill_execution" || a.msgs[i].Name == "skill_reminder" {
+			a.beforeHistoryEdit(i)
+		}
 		if a.msgs[i].Name == "skill_execution" {
 			a.msgs = append(a.msgs[:i], a.msgs[i+1:]...)
 		}
@@ -336,6 +360,7 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 	a.applied = a.carriedApplied
 	a.carriedApplied = false
 	a.toolResultsThisSend = 0
+	a.declinedEdit = false
 	a.applyNudges = 0
 	a.emptyNudges = 0
 	a.poisonNudges = 0
@@ -448,8 +473,8 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 				a.emit(event.Event{Kind: "task", TaskID: a.Label, Model: a.Model, Text: "proactive-compact"})
 			}
 		}
-		callOpts.PreferProvider = a.provider
-		resp, err := a.chat(ctx, callOpts)
+		callOpts.PreferProvider = a.PreferProvider
+		resp, elapsed, err := a.chat(ctx, callOpts)
 		if err != nil {
 			var ae *llm.APIError
 			switch {
@@ -460,7 +485,7 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 				if cerr := a.compact(ctx, bud); cerr != nil {
 					return a.partial("context_length", step), nil
 				}
-				resp, err = a.chat(ctx, callOpts)
+				resp, elapsed, err = a.chat(ctx, callOpts)
 				if err != nil {
 					return a.partial("context_length", step), nil
 				}
@@ -482,7 +507,7 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 				// to act on. Only the caller's context counts: the HTTP client's own
 				// timeout also unwraps to DeadlineExceeded, and a hung provider is a
 				// failure to report, not the user pressing Ctrl-C.
-				a.chargeCutOff(resp, bud, step)
+				a.chargeCutOff(resp, bud, step, elapsed)
 				if errors.Is(ctx.Err(), context.Canceled) {
 					return a.partial("interrupted", step), nil
 				}
@@ -497,7 +522,7 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 		looped := resp.FinishReason == llm.FinishRepetition
 		a.loopWarm = looped
 		if looped && resp.Usage == (llm.Usage{}) {
-			a.chargeCutOff(resp, bud, step)
+			a.chargeCutOff(resp, bud, step, elapsed)
 			if r := a.onLoop(step); r != nil {
 				return r, nil
 			}
@@ -514,16 +539,17 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 		// The prompt part of this step's real bill — the best estimate of the
 		// next step's prompt if that one is cut off mid-stream (chargeCutOff).
 		a.lastPromptTokens = resp.Usage.PromptTokens
-		a.lastWire = wireBytes(a.msgs)
+		a.billedPrefix = len(a.msgs)
 		if resp.Provider != "" {
-			a.provider = resp.Provider // where the freshest cache is (a fallback moves it)
+			a.PreferProvider = resp.Provider // where the freshest cache is (a fallback moves it)
 		}
 		a.lastPromptCost = max(stepCost-llm.CostUSD(a.Model, 0, resp.Usage.CompletionTokens), 0)
 		a.TotalCachedTokens += resp.Usage.CachedTokens()
 		bud.ChargeUsage(resp.Usage.PromptTokens, resp.Usage.CompletionTokens, resp.Usage.TotalTokens, stepCost)
 		a.emit(event.Event{Kind: "step", TaskID: a.Label, Model: a.Model, Step: step, Tokens: stepTokens,
 			PromptTokens: resp.Usage.PromptTokens, CompletionTokens: resp.Usage.CompletionTokens,
-			CachedTokens: resp.Usage.CachedTokens(), Cost: stepCost, Provider: resp.Provider})
+			CachedTokens: resp.Usage.CachedTokens(), Cost: stepCost, Provider: resp.Provider,
+			ElapsedMS: elapsed.Milliseconds()})
 
 		if looped {
 			if r := a.onLoop(step); r != nil {
@@ -541,7 +567,11 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 		// so drop the message and retry the step with a doubled allowance — it
 		// persists for the rest of the Send, since this model evidently needs it.
 		// The cost clamp above still bounds every call.
-		if truncatedUnusable(resp.FinishReason, msg) && a.lengthRetries < maxLengthRetries && opts.MaxTokens < maxCompletionTokens {
+		if truncatedUnusable(resp.FinishReason, msg) {
+			if a.lengthRetries >= maxLengthRetries || opts.MaxTokens >= maxCompletionTokens {
+				return a.partial("length", step), nil
+			}
+			a.emit(event.Event{Kind: "task", TaskID: a.Label, Model: a.Model, Text: "retrying after truncated completion"})
 			a.lengthRetries++
 			opts.MaxTokens = min(opts.MaxTokens*2, maxCompletionTokens)
 			a.msgs = append(a.msgs, llm.Message{Role: "user", Content: "(your previous reply was cut off at the output limit before it finished and has been discarded — keep your reasoning brief and write large files in parts, at most ~150 lines per tool call)"})
@@ -677,6 +707,10 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 			// against THIS call's args (results[i] ⟷ msg.ToolCalls[i] by construction),
 			// so a real reformat counts but a read-only format does not.
 			if t, ok := a.Registry.Get(res.Name); ok && t.Applies {
+				if declinedEditResult(res.Content) {
+					a.declinedEdit = true
+					continue
+				}
 				if t.AppliesWhen == nil || t.AppliesWhen(toolArgs(msg.ToolCalls[i])) {
 					a.applied = true
 					a.editsApplied++
@@ -712,7 +746,7 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 // ~4 chars/token. A cancel before any response arrived (resp == nil) books
 // nothing — the provider may not have started. The step event says it is an
 // estimate.
-func (a *Agent) chargeCutOff(resp *llm.Response, bud *budget.Budget, step int) {
+func (a *Agent) chargeCutOff(resp *llm.Response, bud *budget.Budget, step int, elapsed time.Duration) {
 	if resp == nil {
 		return
 	}
@@ -732,7 +766,34 @@ func (a *Agent) chargeCutOff(resp *llm.Response, bud *budget.Budget, step int) {
 	a.TotalTokens += prompt + completion
 	bud.ChargeUsage(prompt, completion, prompt+completion, cost)
 	a.emit(event.Event{Kind: "step", TaskID: a.Label, Model: a.Model, Step: step, Tokens: prompt + completion,
-		PromptTokens: prompt, CompletionTokens: completion, Cost: cost, Text: "estimated: cut off mid-response"})
+		PromptTokens: prompt, CompletionTokens: completion, Cost: cost, Text: "estimated: cut off mid-response", Provider: resp.Provider,
+		ElapsedMS: elapsed.Milliseconds()})
+}
+
+func (a *Agent) clearPromptEstimate() {
+	a.lastPromptTokens, a.lastPromptCost = 0, 0
+	a.billedPrefix, a.lastWire = 0, 0
+}
+
+// beforeHistoryEdit saves the original size only when removing or replacing
+// messages from the billed prefix. Appends need no bookkeeping.
+func (a *Agent) beforeHistoryEdit(i int) {
+	if i < a.billedPrefix {
+		a.lastWire = wireBytes(a.msgs[:a.billedPrefix])
+		a.billedPrefix = 0
+	}
+}
+
+func (a *Agent) promptGrowth() int {
+	n := a.billedPrefix
+	if n == 0 {
+		return max(wireBytes(a.msgs)-a.lastWire, 0)
+	}
+	if n == len(a.msgs) {
+		return 0
+	}
+	// The suffix replaces its two array brackets with a single leading comma.
+	return wireBytes(a.msgs[n:]) - 1
 }
 
 // compactAt is the share of the model's context window past which the next
@@ -748,7 +809,7 @@ func (a *Agent) nearWindow(maxTokens int) bool {
 	if window <= 0 || a.lastPromptTokens <= 0 {
 		return false
 	}
-	est := a.lastPromptTokens + max(wireBytes(a.msgs)-a.lastWire, 0)/3 + maxTokens
+	est := a.lastPromptTokens + a.promptGrowth()/3 + maxTokens
 	return float64(est) > compactAt*float64(window)
 }
 
@@ -840,20 +901,25 @@ func (a *Agent) thisSend() []llm.Message {
 	return nil
 }
 
-func (a *Agent) chat(ctx context.Context, opts llm.ChatOptions) (*llm.Response, error) {
+// chat performs one worker model call (streaming or non-streaming) and returns
+// how long the provider call took, so step events can separate model time from
+// tool time. The duration covers the whole call, including stream consumption.
+func (a *Agent) chat(ctx context.Context, opts llm.ChatOptions) (*llm.Response, time.Duration, error) {
+	start := time.Now()
 	if !a.Streaming {
-		return a.Client.Chat(ctx, elideOldToolResults(a.msgs), opts)
+		resp, err := a.Client.Chat(ctx, a.requestMessages(), opts)
+		return resp, time.Since(start), err
 	}
 	wrote := false
 	out := a.streamOut()
-	resp, err := a.Client.ChatStream(ctx, elideOldToolResults(a.msgs), opts, func(s string) {
+	resp, err := a.Client.ChatStream(ctx, a.requestMessages(), opts, func(s string) {
 		wrote = true
 		fmt.Fprint(out, s)
 	})
 	if wrote {
 		fmt.Fprintln(out)
 	}
-	return resp, err
+	return resp, time.Since(start), err
 }
 
 // toolArgs best-effort-parses a tool call's JSON arguments (nil on empty/garbage) so
@@ -1143,6 +1209,13 @@ func (a *Agent) dispatchCall(ctx context.Context, tc llm.ToolCall, run *toolRun)
 		}
 		return reply(out)
 	}
+	if tool.Applies && declinedEditResult(res) {
+		run.note, run.output = tc.Function.Name+" declined", res
+		// Keep counting repeated calls, but never replace a refusal with a
+		// generic duplicate stub. The apply guard and resumed history need it.
+		a.guardResult(tc.Function.Name, tc.Function.Arguments, res)
+		return reply(res)
+	}
 	// Result size feeds token-bloat diagnosis (an oversized read shows up here).
 	// Informational web tools also record a short PREVIEW: research-quality
 	// failures (stale/hallucinated facts) are undiagnosable from a byte count.
@@ -1155,7 +1228,7 @@ func (a *Agent) dispatchCall(ctx context.Context, tc llm.ToolCall, run *toolRun)
 	// append a fast gofmt-parse finding so a syntax-breaking edit is caught on
 	// this step. Best-effort and appended to res BEFORE noteRepeat so the note is
 	// part of the fingerprint (an identical edit+finding still de-dupes).
-	if note := a.postEditVerify(tc.Function.Name, tool, args); note != "" && !strings.HasPrefix(res, rejectedPrefix) {
+	if note := a.postEditVerify(tc.Function.Name, tool, args); note != "" {
 		res += note
 	}
 	if note := scriptEditVerify(scripted); note != "" {
@@ -1262,7 +1335,7 @@ func (a *Agent) noteRepeat(name, rawArgs, res string) (string, bool) {
 	// The earlier result is no longer in the request (elided to a stub that
 	// says "re-run the tool"): re-running it is what the model was told to
 	// do, not a loop.
-	if seen && len(res) > elideMinBytes && prev.turn <= elideCutTurns(a.msgs) {
+	if seen && !a.keepToolResults() && len(res) > elideMinBytes && prev.turn <= elideCutTurns(a.msgs) {
 		seen = false
 	}
 	if !seen || prev.sum != sum {
@@ -1409,7 +1482,7 @@ func argDigest(rawJSON string) string {
 // needApplyNudge reports whether the worker is trying to complete a code task
 // without having written any change, and still has a nudge left. Pure + bounded.
 func (a *Agent) needApplyNudge() bool {
-	if !a.RequireApply || a.applied || a.applyNudges >= maxApplyNudges {
+	if !a.RequireApply || a.applied || a.declinedEdit || a.applyNudges >= maxApplyNudges {
 		return false
 	}
 	if a.TreeChanged != nil && a.TreeChanged() {
@@ -1530,6 +1603,7 @@ func poisonedToolCall(ae *llm.APIError) bool {
 func (a *Agent) dropLastToolExchange() bool {
 	for i := len(a.msgs) - 1; i >= 0; i-- {
 		if a.msgs[i].Role == "assistant" && len(a.msgs[i].ToolCalls) > 0 {
+			a.beforeHistoryEdit(i)
 			kept := a.msgs[:i]
 			for j := i + 1; j < len(a.msgs); j++ {
 				if a.msgs[j].Role != "tool" {

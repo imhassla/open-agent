@@ -76,7 +76,11 @@ func TestOrchestratePersistsRunSpend(t *testing.T) {
 	deps := &orchestrator.Deps{Client: model, Tlog: telemetry.Open(home + "/t.jsonl")}
 	s := &session{deps: deps, opts: options{noStream: true, maxSteps: 20}, render: newTestUI(discardWriter{})}
 
+	s.goal = "previous task"
 	s.orchestrate(context.Background(), "Answer the question")
+	if s.goal != "Answer the question" {
+		t.Fatalf("stale goal after /do: %q", s.goal)
+	}
 
 	if s.tokens <= 0 || s.cost <= 0 {
 		t.Fatalf("run spend not charged: %d tok / %f", s.tokens, s.cost)
@@ -125,4 +129,31 @@ func TestResetKeepsSpendLoadable(t *testing.T) {
 // newTestUI is a non-TTY presenter writing everything to w.
 func newTestUI(w io.Writer) *ui.Presenter {
 	return ui.New(ui.Options{Out: w, Err: w})
+}
+
+func TestInteractivePlanBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts options
+		want float64
+	}{
+		{"default", options{}, 2},
+		{"override", options{maxCostSet: true, maxCostUSD: 5}, 5},
+		{"unlimited", options{maxCostSet: true}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			t.Setenv("HOME", t.TempDir())
+			s := session{opts: tc.opts}
+			deps := &orchestrator.Deps{Client: &spendModel{}, PlanModel: llm.DeepSeekCoder, Tlog: telemetry.Open("t.jsonl")}
+			_, _, _, _, bud, err := buildOrResumePlan(context.Background(), deps, "Answer the question", s.messageOptions(0))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rem, bounded := bud.CostHeadroom()
+			if bounded != (tc.want > 0) || (bounded && (rem+bud.CostUSD() != tc.want)) {
+				t.Fatalf("remaining %v, spent %v, bounded %v", rem, bud.CostUSD(), bounded)
+			}
+		})
+	}
 }

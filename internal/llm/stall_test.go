@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -83,7 +84,48 @@ func TestStreamWithSteadyDataIsNotCut(t *testing.T) {
 func TestStalledProviderIsIgnored(t *testing.T) {
 	c := New("k")
 	c.markBadProvider("tenstorrent")
-	if !ignoredTag(c.ignoredProviders(), "tenstorrent/fp8") {
+	if !ignoredEndpoint(c.ignoredProviders(), rankedEndpoint{tag: "tenstorrent/fp8"}) {
 		t.Fatal("stalled provider not ignored")
+	}
+}
+
+// An endpoint can send syntactically valid SSE frames without generating
+// any tokens. Those frames must not keep a stalled request alive forever.
+func TestStreamEmptyFramesDoNotExtendDeadline(t *testing.T) {
+	shortStall(t, 300*time.Millisecond, 300*time.Millisecond)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		if hits.Add(1) == 1 {
+			for range 15 {
+				io.WriteString(w, ": data: pending\n\ndata: {\"choices\":[{\"delta\":{}}]}\n\n")
+				w.(http.Flusher).Flush()
+				select {
+				case <-r.Context().Done():
+					return
+				case <-time.After(50 * time.Millisecond):
+				}
+			}
+		}
+		io.WriteString(w, okStream)
+	}))
+	defer srv.Close()
+	c := New("k", WithBaseURL(srv.URL))
+	resp, err := c.ChatStream(context.Background(), nil, ChatOptions{Model: "m"}, nil)
+	if err != nil || resp.Message.Content != "hi" || hits.Load() != 2 {
+		t.Fatalf("got %v after %d attempts, err %v", resp, hits.Load(), err)
+	}
+}
+
+func TestStreamProgressFromModelDeltas(t *testing.T) {
+	for _, delta := range []string{`{"reasoning":"thinking"}`, `{"reasoning_details":[{"text":"x"}]}`, `{"tool_calls":[{"index":0,"function":{"arguments":"x"}}]}`, `{"content":"hi"}`} {
+		watch := newStallWatch(func() {})
+		// Even a data prefix split across individual reads must count.
+		s := "data: {\"choices\":[{\"delta\":" + delta + "}]}\n\n"
+		_, _, err := new(Client).readStream(iotest.OneByteReader(strings.NewReader(s)), nil, ChatOptions{}, nil, watch)
+		watch.stop()
+		if err != nil || time.Duration(watch.waited.Load()) != stallIdle {
+			t.Errorf("missed %s: %v", delta, err)
+		}
 	}
 }

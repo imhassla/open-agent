@@ -1,12 +1,8 @@
 package llm
 
 import (
-	"bytes"
 	"context"
 	"fmt"
-	"io"
-	"os"
-	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -41,8 +37,12 @@ func newStallWatch(cancel context.CancelFunc) *stallWatch {
 
 func (w *stallWatch) stop() { w.timer.Stop() }
 
-// reader resets the watch whenever a read carries SSE data.
-func (w *stallWatch) reader(r io.Reader) io.Reader { return &stallReader{r: r, w: w} }
+func (w *stallWatch) progress() {
+	if w != nil && !w.stalled.Load() {
+		w.waited.Store(int64(stallIdle))
+		w.timer.Reset(stallIdle)
+	}
+}
 
 // explain turns the canceled attempt's error into the stall it was.
 func (w *stallWatch) explain(err error) error {
@@ -50,34 +50,4 @@ func (w *stallWatch) explain(err error) error {
 		return err
 	}
 	return &APIError{Kind: ErrServer, Body: fmt.Sprintf("provider sent no data for %s (stalled): %v", time.Duration(w.waited.Load()), err)}
-}
-
-type stallReader struct {
-	r io.Reader
-	w *stallWatch
-}
-
-func (s *stallReader) Read(p []byte) (int, error) {
-	n, err := s.r.Read(p)
-	if n > 0 && bytes.Contains(p[:n], []byte("data:")) && !s.w.stalled.Load() {
-		s.w.waited.Store(int64(stallIdle))
-		s.w.timer.Reset(stallIdle)
-	}
-	return n, err
-}
-
-// firstProvider names the upstream a request goes to first: the head of its
-// cheapest-provider order ("" without one).
-func (c *Client) firstProvider(opt ChatOptions) string {
-	if m := os.Getenv("OPEN_AGENT_PROVIDER_MODE"); m != "" && m != "cheap" {
-		return ""
-	}
-	ign := c.ignoredProviders()
-	for _, t := range c.cheapOrder(opt.Model, len(opt.Tools) > 0) {
-		if !ignoredTag(ign, t) {
-			slug, _, _ := strings.Cut(t, "/")
-			return slug
-		}
-	}
-	return ""
 }

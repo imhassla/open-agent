@@ -128,6 +128,10 @@ func previewEdit(name string, args map[string]any) (path, before, after string, 
 // (nothing was written, so a pre-existing error is not this step's doing).
 const rejectedPrefix = "The user REJECTED this edit"
 
+func declinedEditResult(result string) bool {
+	return strings.HasPrefix(result, rejectedPrefix) || strings.HasPrefix(result, commandRejectMsg)
+}
+
 func rejectMsg(path string) string {
 	return rejectedPrefix + " to " + path + "; it was NOT written to disk and the file is unchanged. " +
 		"Do not re-apply the identical change — revise your approach or ask the user what they would prefer before editing again."

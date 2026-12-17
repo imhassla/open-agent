@@ -82,9 +82,12 @@ type session struct {
 	busyFlag   atomic.Bool        // busy, readable without intMu
 	live       *live              // the pinned input pane (nil: classic prompt)
 
-	traceID       string            // run id of this session's events.jsonl trace
-	lastRole      orchestrator.Role // role of the last conversational turn ("continue" resumes it)
-	orchestrating atomic.Bool       // an orchestrated run is in progress (its cost is traced in its own run)
+	lastCode                editProgress // last interactive code request, including automatic continuations
+	turnNote                string
+	warmModel, warmProvider string            // in-memory cache hint for successive code workers
+	traceID                 string            // run id of this session's events.jsonl trace
+	lastRole                orchestrator.Role // role of the last conversational turn ("continue" resumes it)
+	orchestrating           atomic.Bool       // an orchestrated run is in progress (its cost is traced in its own run)
 
 	// Spend of /ask side questions answered while a turn ran: added to
 	// tokens/cost at the prompt, so a running chain's cost cap ignores it.
@@ -768,8 +771,15 @@ func (s *session) snapshotBaseline() {
 		return
 	}
 	if sha, err := s.cpStore.snapshot("baseline"); err == nil {
-		s.checkpoints = append(s.checkpoints, checkpoint{turn: 0, sha: sha, history: cloneHistory(s.history), tokens: s.tokens, cost: s.cost, label: "baseline"})
+		s.recordCheckpoint(0, sha, "baseline")
 	}
+}
+
+func (s *session) recordCheckpoint(turn int, sha, label string) {
+	s.checkpoints = append(s.checkpoints, checkpoint{
+		turn: turn, sha: sha, label: label, tokens: s.tokens, cost: s.cost,
+		history: cloneHistory(s.history), goal: s.goal, lastRole: s.lastRole,
+	})
 }
 
 // cloneHistory copies the transcript so a checkpoint's snapshot is immune to
@@ -795,7 +805,7 @@ func (s *session) checkpointTurn() {
 	// NOT front-trimmed: turn number must equal the slice index so /rewind <n>
 	// maps to s.checkpoints[n]. Each entry is tiny; the shadow repo is the real
 	// storage. (A trim would desync the turn→index mapping.)
-	s.checkpoints = append(s.checkpoints, checkpoint{turn: n, sha: sha, history: cloneHistory(s.history), tokens: s.tokens, cost: s.cost, label: fmt.Sprintf("turn %d", n)})
+	s.recordCheckpoint(n, sha, fmt.Sprintf("turn %d", n))
 }
 
 // rewind handles the /rewind command: list checkpoints, or restore to one.
@@ -836,6 +846,10 @@ func (s *session) rewind(arg string) {
 	if len(fields) > 1 {
 		axis = strings.ToLower(fields[1])
 	}
+	if len(fields) > 2 || (axis != "code" && axis != "chat" && axis != "both") {
+		fmt.Fprintln(os.Stderr, "usage: /rewind [N [code|chat|both]]")
+		return
+	}
 	cp := s.checkpoints[n]
 
 	if axis == "code" || axis == "both" {
@@ -848,14 +862,14 @@ func (s *session) rewind(arg string) {
 		// Restore the exact transcript snapshot — compaction-proof (a stored
 		// length would be wrong after foldHistory trims the oldest pairs).
 		s.history = cloneHistory(cp.history)
+		s.goal, s.lastRole = cp.goal, cp.lastRole
+		s.warmModel, s.warmProvider = "", ""
 		// Spend is NOT rewound: the tokens were paid for whatever is undone.
 	}
 	// A carried transcript describes files and dialog that were just rewound.
 	s.dropCarry()
 	_ = saveSession(s)
-	if axis == "code" || axis == "chat" || axis == "both" {
-		s.reconcileSkillMounts()
-	}
+	s.reconcileSkillMounts()
 	// A FULL rewind discards later turns (they're undone on both axes); a
 	// single-axis rewind leaves the checkpoint list intact so the other axis can
 	// still be rewound to a later turn.
@@ -915,10 +929,10 @@ func (s *session) dropCarry() { s.carry, s.carryRole, s.carryReason, s.carryMode
 // it with this turn's spend in the footer.
 func (s *session) beginTurn() func() {
 	tok0, cost0 := s.tokens, s.cost
-	s.lastModel = ""
+	s.lastModel, s.turnNote = "", ""
 	s.render.BeginTurn()
 	return func() {
-		s.render.EndTurn(ui.Stats{Tokens: s.tokens - tok0, Cost: s.cost - cost0, Model: s.lastModel})
+		s.render.EndTurn(ui.Stats{Tokens: s.tokens - tok0, Cost: s.cost - cost0, Model: s.lastModel, Note: s.turnNote})
 	}
 }
 
@@ -979,6 +993,10 @@ var reContinue = regexp.MustCompile(`(?i)^\s*(ok[,.]?\s*|ок[,.]?\s*|давай
 // converse runs a single conversational turn (ask or code-edit) on an ephemeral
 // worker seeded from the transcript, then folds the exchange back into history.
 func (s *session) converse(ctx context.Context, role orchestrator.Role, line string) {
+	if role == orchestrator.RoleCode {
+		s.lastCode = editProgress{}
+		defer s.finishCodeTurn()
+	}
 	chainStart := s.cost
 	s.idleRounds = 0
 	// A loop, not recursion: a --auto-continue nolim chain may run hundreds
@@ -991,6 +1009,21 @@ func (s *session) converse(ctx context.Context, role orchestrator.Role, line str
 			chainStart, s.idleRounds = s.cost, 0
 		}
 		line = autoContinueLine
+	}
+}
+
+// finishCodeTurn records one summary per request. A live correction also
+// emits a user event, so replay cannot infer boundaries from user lines.
+func (s *session) finishCodeTurn() {
+	p := s.lastCode
+	if p.total.calls == 0 {
+		return
+	}
+	if p.firstEditTool != "" {
+		s.turnNote = fmt.Sprintf("first edit at step %d", p.beforeEdit.calls+1)
+	}
+	if s.deps.Emit != nil {
+		s.deps.Emit.Emit(event.Event{Kind: "code_summary", Text: p.workerSummary()})
 	}
 }
 
@@ -1127,10 +1160,17 @@ func chainCap(maxCost, spent float64) float64 {
 	return max(maxCost-spent, 1e-9)
 }
 
+// messageOptions applies the same session cap to a conversation round
+// and to the shared planner/worker budget of an interactive /do.
+func (s *session) messageOptions(spent float64) options {
+	opts := s.opts
+	opts.maxCostUSD = chainCap(s.messageCap(), spent)
+	return opts
+}
+
 func (s *session) converseRound(ctx context.Context, role orchestrator.Role, line string, round int, chainStart float64) (again bool) {
 	s.reconcileSkillMounts()
-	opts := s.opts
-	opts.maxCostUSD = chainCap(s.messageCap(), s.cost-chainStart)
+	opts := s.messageOptions(s.cost - chainStart)
 	if role == orchestrator.RoleCode && opts.maxSteps <= 0 {
 		opts.maxSteps = sessionCodeSteps
 	}
@@ -1184,7 +1224,7 @@ func (s *session) converseRound(ctx context.Context, role orchestrator.Role, lin
 		if s.goal != "" && s.goal != line {
 			prompt = agent.ContinuationNoteFor(s.carryReason) + "Task being continued: " + truncate(s.goal, 600) + "\n\n" + line
 		}
-		s.render.Printf("%s", s.dim("(keeping the previous turn's full context)"))
+		s.render.Printf("%s", s.dim("(using the previous turn's saved context)"))
 	} else {
 		w.LoadHistory(s.history)
 	}
@@ -1192,7 +1232,23 @@ func (s *session) converseRound(ctx context.Context, role orchestrator.Role, lin
 	if s.opts.verbose {
 		s.render.Printf("%s", s.dim(fmt.Sprintf("[%s · %s]", role, w.Model)))
 	}
+	// Each round constructs a fresh worker. Reuse the most recent upstream
+	// only for the same code model. The client still enforces price and health.
+	if role == orchestrator.RoleCode {
+		if w.Model == s.warmModel {
+			w.PreferProvider = s.warmProvider
+		}
+		// Serialize parallel tool results while preserving the UI and trace.
+		if w.Emit != nil {
+			w.Emit = event.NewBus(s.lastCode.observeEdit, w.Emit.Emit)
+		} else {
+			w.Emit = event.NewBus(s.lastCode.observeEdit)
+		}
+	}
 	res, rerr := w.Send(ctx, prompt)
+	if role == orchestrator.RoleCode {
+		s.warmModel, s.warmProvider = w.Model, w.PreferProvider
+	}
 	if s.live != nil {
 		if heard := s.live.takeHeard(); len(heard) > 0 {
 			line += "\n\n(added while the turn ran: " + strings.Join(heard, " / ") + ")"
@@ -1267,7 +1323,7 @@ func (s *session) converseRound(ctx context.Context, role orchestrator.Role, lin
 			s.render.Printf("%s", s.dim("(turn interrupted)"))
 			answer += "\n\n(note: the user interrupted this turn before it finished)"
 		} else if len(s.carry) > 0 {
-			s.render.Printf("%s", s.dim(fmt.Sprintf("(turn stopped: %s — partial; type a follow-up (e.g. \"continue\") to resume with its full context)", reason)))
+			s.render.Printf("%s", s.dim(fmt.Sprintf("(turn stopped: %s — partial; type a follow-up (e.g. \"continue\") to resume with saved context)", reason)))
 			answer += fmt.Sprintf("\n\n(note: this turn stopped early (%s); its work may be incomplete)", reason)
 		} else {
 			// Nothing carried (no tool ran, or the transcript outgrew
@@ -1320,29 +1376,27 @@ func (s *session) orchestrate(ctx context.Context, line string) {
 	// Planning and the approval gate print plain lines and read input: no live
 	// status line under them.
 	s.render.Pause()
-	plan, bb, runID, dir, bud, err := buildOrResumePlanRequest(ctx, s.deps, request, s.opts)
+	plan, bb, runID, dir, bud, err := buildOrResumePlanRequest(ctx, s.deps, request, s.messageOptions(0))
+	// Include paid planning attempts even on failure, before saving the turn.
+	charge := func() { s.tokens += int(bud.Tokens()); s.cost += bud.CostUSD() }
 	if err == nil && ctx.Err() != nil {
 		// Ctrl-C during planning: the planner fell back to a one-task plan,
 		// which must not be offered for approval (or run) as if it were real.
 		s.render.Resume()
 		s.render.Printf("%s", s.dim("(planning interrupted)"))
-		s.tokens += int(bud.Tokens())
-		s.cost += bud.CostUSD()
+		charge()
 		s.foldHistory(line, "(note: the user interrupted planning before any task ran)")
 		return
 	}
 	if err != nil {
+		s.render.Resume()
+		charge()
 		reminder, reminderErr := agent.RememberSkillInstruction(request.WorkflowContext, line)
 		err = errors.Join(err, reminderErr)
 		fmt.Fprintln(os.Stderr, err)
 		s.foldHistory(line, fmt.Sprintf("(planning failed: %v)", err), agent.WithSkillReminder(nil, reminder)...)
 		return
 	}
-	// Account for the run budget on EVERY exit after planning — planning (the
-	// cross-family consensus) is already-spent API cost even if the plan is rejected.
-	// Charge it BEFORE each foldHistory (which persists the session) so a restart
-	// with --continue restores this run's spend and /cost includes it.
-	charge := func() { s.tokens += int(bud.Tokens()); s.cost += bud.CostUSD() }
 	s.lastRun = runID
 
 	printPlan(os.Stderr, plan)
@@ -1370,6 +1424,7 @@ func (s *session) orchestrate(ctx context.Context, line string) {
 	if s.deps.Emit != nil {
 		sink = s.deps.Emit
 	}
+	s.goal = line
 	terminal, runErr := executePlan(ctx, s.deps, plan, bb, dir, runID, bud, sink)
 	s.render.StatusOn()
 	var folded string
@@ -1533,12 +1588,16 @@ func askEditApproval(ctx context.Context, lines <-chan inputLine) approval {
 
 // askChoice shows prompt and reads one answer with askEditApproval's rules.
 func askChoice(ctx context.Context, lines <-chan inputLine, prompt string) approval {
+	if ctx.Err() != nil {
+		return approveReject
+	}
 	fmt.Fprint(os.Stderr, prompt)
 	select {
 	case <-ctx.Done():
 		return approveReject
 	case in, ok := <-lines:
-		if !ok || in.err != nil {
+		// A ready answer can win the select even when Ctrl-C also fired.
+		if !ok || in.err != nil || ctx.Err() != nil {
 			return approveReject
 		}
 		switch strings.ToLower(strings.TrimSpace(in.text)) {
@@ -1564,12 +1623,15 @@ const (
 // a → approve + hands-off; n / unrecognized → reject. A canceled ctx (Ctrl-C) or
 // EOF/Ctrl-D → reject (safe bail — the plan does not run).
 func askApproval(ctx context.Context, lines <-chan inputLine) approval {
+	if ctx.Err() != nil {
+		return approveReject
+	}
 	fmt.Fprint(os.Stderr, "run this plan? [y]es / [n]o / [a]uto (y): ")
 	select {
 	case <-ctx.Done():
 		return approveReject
 	case in, ok := <-lines:
-		if !ok || in.err != nil {
+		if !ok || in.err != nil || ctx.Err() != nil {
 			return approveReject
 		}
 		switch strings.ToLower(strings.TrimSpace(in.text)) {
@@ -1654,6 +1716,7 @@ func (s *session) slash(line string) bool {
 		runSkillInventory(fields[1:], os.Stdout, os.Stderr, false)
 	case "/reset":
 		s.history = nil
+		s.warmModel, s.warmProvider = "", ""
 		s.dropCarry()
 		s.goal = ""
 		s.reconcileSkillMounts()
@@ -1663,6 +1726,9 @@ func (s *session) slash(line string) bool {
 		s.rewind(arg)
 	case "/cost":
 		fmt.Printf("session: %d tokens, ~$%.4f\n", s.tokens, s.cost)
+		if p := s.lastCode; p.total.calls > 0 {
+			fmt.Println("Last code request · " + p.workerSummary())
+		}
 	case "/show":
 		n, err := strconv.Atoi(strings.TrimPrefix(strings.TrimSpace(arg), "#"))
 		if arg == "" {
@@ -1793,7 +1859,7 @@ func printSessionHelp(editor, live bool) {
   /skills [--verbose]       list current skills and discovery diagnostics (no model call)
   /show [#]                 expand a collapsed cell (command + full output, full diff); no # = last
   /verbose                  toggle fully expanded cells
-  /cost                     session token/cost total
+  /cost                     session spend and last code request
   /help                     this help
   /exit                     quit (Ctrl-D also works)
 `)

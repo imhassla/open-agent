@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,8 +21,7 @@ import (
 // tokens and $0.001–$0.014 per M cached ones (2026-12-10). Left to
 // OpenRouter's own routing, the same six-task session cost $0.015 on one
 // upstream and $0.098 on another. So each request names the cheapest
-// providers, in a fixed order: the run stays on one upstream, which keeps its
-// prompt cache warm, and that upstream is the cheapest one for agent work.
+// providers and can prefer a recent upstream to reuse its prompt cache.
 
 // cheapProviders is how many providers the order names; later ones (then
 // OpenRouter's default routing) take over when the first is down or busy.
@@ -41,12 +41,13 @@ const (
 const endpointsTTL = 24 * time.Hour
 
 type endpointInfo struct {
-	Tag     string   `json:"tag"`
-	Quant   string   `json:"quantization"`
-	Status  int      `json:"status"`
-	Uptime  *float64 `json:"uptime_last_30m"`
-	Params  []string `json:"supported_parameters"`
-	Pricing struct {
+	Tag          string   `json:"tag"`
+	ProviderName string   `json:"provider_name"`
+	Quant        string   `json:"quantization"`
+	Status       int      `json:"status"`
+	Uptime       *float64 `json:"uptime_last_30m"`
+	Params       []string `json:"supported_parameters"`
+	Pricing      struct {
 		Prompt     string `json:"prompt"`
 		Completion string `json:"completion"`
 		CacheRead  string `json:"input_cache_read"`
@@ -55,52 +56,63 @@ type endpointInfo struct {
 
 type priceCache struct {
 	mu    sync.Mutex
-	byKey map[string]priceEntry // model → ranked tags
+	byKey map[string]*priceEntry // model → ranked tags
+}
+
+type rankedEndpoint struct {
+	tag      string
+	provider string // OpenRouter provider_name ("InferenceNet"), not the tag slug
+	score    float64
 }
 
 type priceEntry struct {
+	mu    sync.Mutex // serialize refreshes only for this model
 	at    time.Time
-	tools []string // ranked, endpoints that take tools
-	any   []string // ranked, all usable endpoints
+	tools []rankedEndpoint // ranked, endpoints that take tools
+	any   []rankedEndpoint // ranked, all usable endpoints
 }
 
-// cheapOrder returns the tags of the cheapest usable providers of model, best
-// first; nil when the prices are unknown (then OpenRouter routes as usual).
-func (c *Client) cheapOrder(model string, tools bool) []string {
+// cheapOrder returns the shared immutable shortlist for this model.
+func (c *Client) cheapOrder(model string, tools bool) []rankedEndpoint {
 	if !c.priceRouting || c.BaseURL != endpoint || model == "" {
 		return nil // off (tests), or another gateway: no provider prices to read
 	}
+	// Hold the shared lock only to locate a stable per-model entry. A cold
+	// endpoint request can take seconds and must not delay other models.
 	c.prices.mu.Lock()
-	defer c.prices.mu.Unlock()
 	if c.prices.byKey == nil {
-		c.prices.byKey = map[string]priceEntry{}
+		c.prices.byKey = make(map[string]*priceEntry)
 	}
-	e, ok := c.prices.byKey[model]
-	if !ok || time.Since(e.at) > endpointsTTL {
-		if eps, err := c.endpoints(model); err == nil {
-			e = priceEntry{at: time.Now(), tools: rankEndpoints(eps, true), any: rankEndpoints(eps, false)}
-		} else {
-			e = priceEntry{at: time.Now().Add(-endpointsTTL + 10*time.Minute)} // retry in 10 minutes
-		}
+	e := c.prices.byKey[model]
+	if e == nil {
+		e = &priceEntry{}
 		c.prices.byKey[model] = e
 	}
-	order := e.any
-	if tools {
-		order = e.tools
+	c.prices.mu.Unlock()
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if time.Since(e.at) > endpointsTTL {
+		if eps, err := c.endpoints(model); err == nil {
+			e.tools, e.any = rankEndpoints(eps, true), rankEndpoints(eps, false)
+			e.at = time.Now()
+		} else {
+			e.tools, e.any = nil, nil
+			e.at = time.Now().Add(-endpointsTTL + 10*time.Minute)
+		}
 	}
-	return order
+	if tools {
+		return e.tools
+	}
+	return e.any
 }
 
 // rankEndpoints orders the endpoints that are up (and take tool calls, when
 // tools is set) by their price for an agent step's token mix and returns the
-// first cheapProviders tags. Spot and flex capacity is skipped (it can be
+// first cheapProviders endpoints. Spot and flex capacity is skipped (it can be
 // preempted mid-run), and so are quantized weights (fullPrecision).
-func rankEndpoints(eps []endpointInfo, tools bool) []string {
-	type scored struct {
-		tag   string
-		score float64
-	}
-	var ss []scored
+func rankEndpoints(eps []endpointInfo, tools bool) []rankedEndpoint {
+	var ss []rankedEndpoint
 	for _, e := range eps {
 		if e.Tag == "" || e.Status < 0 || (e.Uptime != nil && *e.Uptime < 95) {
 			continue
@@ -120,17 +132,67 @@ func rankEndpoints(eps []endpointInfo, tools bool) []string {
 		if err != nil || cached <= 0 {
 			cached = in // no prompt cache: every prompt token at full price
 		}
-		ss = append(ss, scored{e.Tag, mixCached*cached + mixUncached*in + mixCompletion*out})
+		ss = append(ss, rankedEndpoint{e.Tag, e.ProviderName, mixCached*cached + mixUncached*in + mixCompletion*out})
 	}
 	sort.SliceStable(ss, func(i, j int) bool { return ss[i].score < ss[j].score })
-	var tags []string
-	for _, s := range ss {
-		if len(tags) == cheapProviders {
-			break
+	return ss[:min(len(ss), cheapProviders)]
+}
+
+// Filter the price-ranked shortlist before considering a warm cache.
+// Only Flash 1214 in default mode can move an endpoint ahead of a
+// cheaper one, with a 5% ceiling on the estimated blended step price.
+func (c *Client) providerOrder(opt ChatOptions, ign []string) []rankedEndpoint {
+	var order []rankedEndpoint
+	for _, r := range c.cheapOrder(opt.Model, len(opt.Tools) > 0) {
+		if !ignoredEndpoint(ign, r) {
+			order = append(order, r)
 		}
-		tags = append(tags, s.tag)
 	}
-	return tags
+	if os.Getenv("OPEN_AGENT_PROVIDER_MODE") == "" && opt.Model == DeepSeekCoder && opt.PreferProvider != "" {
+		for i, r := range order {
+			if r.score > order[0].score*1.05 {
+				break
+			}
+			if sameProvider(opt.PreferProvider, r) {
+				copy(order[1:i+1], order[:i])
+				order[0] = r
+				break
+			}
+		}
+	}
+	return order
+}
+
+func ignoredEndpoint(ign []string, r rankedEndpoint) bool {
+	return slices.ContainsFunc(ign, func(name string) bool { return sameProvider(name, r) })
+}
+
+// sameProvider matches an OpenRouter provider name ("InferenceNet") against
+// an endpoint: by provider_name, or by the tag's slug ("inference-net/fp8").
+// Names and slugs differ in punctuation and spacing ("Sail Research" vs
+// "sail-research", "InferenceNet" vs "inference-net"), so compare normalized.
+func sameProvider(name string, r rankedEndpoint) bool {
+	if r.provider != "" && strings.EqualFold(name, r.provider) {
+		return true
+	}
+	n := normProvider(name)
+	if n == "" {
+		return false
+	}
+	slug, _, _ := strings.Cut(r.tag, "/")
+	return n == normProvider(r.provider) || n == normProvider(slug)
+}
+
+// normProvider lowercases and drops everything but letters and digits, so
+// provider names and tag slugs compare equal across punctuation and case.
+func normProvider(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // fullPrecision reports whether an endpoint serves the model's weights
