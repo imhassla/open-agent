@@ -44,7 +44,7 @@ func TestDispatchAllSharesIdenticalCalls(t *testing.T) {
 		{ID: "b", Function: llm.FunctionCall{Name: "lookup", Arguments: `{"q":"all"}`}},
 		{ID: "c", Function: llm.FunctionCall{Name: "lookup", Arguments: `{"q":"one"}`}},
 	}
-	res := a.dispatchAll(context.Background(), calls)
+	res, _ := a.dispatchAll(context.Background(), calls)
 	if runs.Load() != 2 {
 		t.Fatalf("handler ran %d times, want 2", runs.Load())
 	}

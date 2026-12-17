@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // goPackageClause extracts the package name from Go source ("" if none found).
@@ -268,15 +269,25 @@ func ReadFile(path string, maxChars int) (string, error) {
 		return note + s, nil
 	}
 	shown := s[:maxChars]
-	// Cut at the last full line so the continuation start is exact.
-	if i := strings.LastIndexByte(shown, '\n'); i > 0 {
-		shown = shown[:i]
-	}
-	shownLines := strings.Count(shown, "\n") + 1
 	totalLines := strings.Count(s, "\n")
 	if len(s) > 0 && !strings.HasSuffix(s, "\n") {
 		totalLines++
 	}
+	// Cut at the last complete line, even when the first line is empty.
+	if i := strings.LastIndexByte(shown, '\n'); i >= 0 {
+		shown = shown[:i]
+	} else if s[maxChars] != '\n' {
+		// Line ranges cannot resume mid-line. Keep a valid UTF-8 prefix and
+		// point back to the first line so the rest of it isn't skipped.
+		for len(shown) > 0 && !utf8.RuneStart(s[len(shown)]) {
+			shown = shown[:len(shown)-1]
+		}
+		return fmt.Sprintf("%s%s\n…[truncated: %d of %d bytes (partial line 1 of %d). Read the full line with read_file end=1 start=1]%s",
+			note, shown, len(shown), len(s), totalLines, outlineAfter(s, 1)), nil
+	} else if totalLines == 1 {
+		return note + shown + "\n…[truncated: only the final newline was omitted]", nil
+	}
+	shownLines := strings.Count(shown, "\n") + 1
 	return fmt.Sprintf("%s%s\n…[truncated: %d of %d chars (lines 1-%d of %d). Read only the part you need with read_file start/end; to page on, start=%d]%s",
 		note, shown, len(shown), len(s), shownLines, totalLines, shownLines+1, outlineAfter(s, shownLines)), nil
 }

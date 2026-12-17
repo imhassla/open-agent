@@ -543,6 +543,9 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 		if s.live != nil {
 			s.live.setFooter(statusLine(deps, s.pin, s.manual, s.model, s.tokens, s.cost))
 			r := s.live.next()
+			// A side answer may have arrived while we waited for input.
+			// Include it before /cost, exit or the next turn's budget starts.
+			s.collectSideSpend()
 			ok = true
 			in = inputLine{text: r.res.Text, err: r.err, edited: true, at: time.Now()}
 			if r.err == nil {
@@ -1711,10 +1714,23 @@ func (s *session) sideAsk(question string, concurrent bool) {
 // collectSideSpend adds the /ask spend gathered so far to the session's.
 func (s *session) collectSideSpend() {
 	s.sideMu.Lock()
-	s.tokens += s.sideTokens
-	s.cost += s.sideCost
+	tokens, cost := s.sideTokens, s.sideCost
 	s.sideTokens, s.sideCost = 0, 0
 	s.sideMu.Unlock()
+	if tokens == 0 && cost == 0 {
+		return
+	}
+	s.tokens += tokens
+	s.cost += cost
+	// /ask never folds history, so there may be no later save before exit.
+	// A standalone side question in a fresh session must not erase a
+	// previous dialog that the user hasn't resumed.
+	if !s.opts.cont && len(s.history) == 0 && len(s.carry) == 0 {
+		if prev, ok := loadSession(); ok && (len(prev.History) > 0 || len(prev.Carry) > 0) {
+			return
+		}
+	}
+	_ = saveSession(s)
 }
 
 // slash handles a /command; returns true if the session should quit.

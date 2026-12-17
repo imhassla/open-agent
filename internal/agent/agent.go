@@ -674,18 +674,12 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 			return r, nil
 		}
 
-		var results []llm.Message
-		if isFinal {
-			// final_answer batched with real work (a write, a test run): the
-			// finish used to answer every call "ok" WITHOUT running them, so the
-			// turn ended claiming a file was written that never was. Run the
-			// work; the finish waits until the model has seen its results.
-			results = a.dispatchExceptFinal(ctx, msg.ToolCalls)
-		} else {
-			results = a.dispatchAll(ctx, msg.ToolCalls)
-		}
-
+		results, alias := a.dispatchAll(ctx, msg.ToolCalls)
 		for i, res := range results {
+			// History needs a reply for every ID. Count only calls that ran.
+			if alias[i] != i {
+				continue
+			}
 			if strings.HasPrefix(res.Content, "ERROR:") {
 				a.ToolErrors = append(a.ToolErrors, res.Content)
 				continue
@@ -969,12 +963,18 @@ func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 // same lookup twice in parallel (observed: deepseek issuing wordcraft
 // list_commands twice in one step — 154 KB of reference entering the context
 // twice, and an MCP server doing the work twice).
-func (a *Agent) dispatchAll(ctx context.Context, calls []llm.ToolCall) []llm.Message {
+func (a *Agent) dispatchAll(ctx context.Context, calls []llm.ToolCall) ([]llm.Message, []int) {
 	results := make([]llm.Message, len(calls))
 	alias := dedupeToolCalls(calls)
 	var wg sync.WaitGroup
 	for i, tc := range calls {
 		if alias[i] != i {
+			continue
+		}
+		// A final_answer batched with work must wait until the model
+		// has seen the results of that work.
+		if tc.Function.Name == "final_answer" {
+			results[i] = llm.Message{Role: "tool", ToolCallID: tc.ID, Name: tc.Function.Name, Content: premature}
 			continue
 		}
 		wg.Add(1)
@@ -991,7 +991,7 @@ func (a *Agent) dispatchAll(ctx context.Context, calls []llm.ToolCall) []llm.Mes
 			results[i] = r
 		}
 	}
-	return results
+	return results, alias
 }
 
 // batchedWithWork reports whether a step that calls final_answer also makes
@@ -1009,25 +1009,6 @@ func batchedWithWork(calls []llm.ToolCall) bool {
 // other work, which has just been run.
 const premature = "not accepted yet: the other tool calls in this step were run just now — check their results above, " +
 	"then call final_answer again on its own"
-
-// dispatchExceptFinal runs every call but final_answer (answered with
-// premature), keeping results aligned with calls.
-func (a *Agent) dispatchExceptFinal(ctx context.Context, calls []llm.ToolCall) []llm.Message {
-	var work []llm.ToolCall
-	var idx []int
-	results := make([]llm.Message, len(calls))
-	for i, tc := range calls {
-		if tc.Function.Name == "final_answer" {
-			results[i] = llm.Message{Role: "tool", ToolCallID: tc.ID, Name: tc.Function.Name, Content: premature}
-			continue
-		}
-		work, idx = append(work, tc), append(idx, i)
-	}
-	for j, r := range a.dispatchAll(ctx, work) {
-		results[idx[j]] = r
-	}
-	return results
-}
 
 // dedupeToolCalls maps each call to the index of the first identical call in the
 // slice (itself when unique). Arguments compare canonically (key order and
@@ -1307,7 +1288,7 @@ type repeatRec struct {
 	turn       int // assistant turn (ordinal in msgs) that made the call
 }
 
-// noteRepeat handles byte-identical repeats of an earlier call: traces show
+// noteRepeat handles repeated calls with byte-identical results: traces show
 // cheap workers re-running the same glob/run_tests up to 5× in one run, paying
 // a full model round-trip each time to relearn an unchanged result. First
 // repeat gets an advisory note; from the second repeat on, the duplicated
@@ -1333,7 +1314,9 @@ func (a *Agent) noteRepeat(name, rawArgs, res string) (string, bool) {
 	h := fnv.New64a()
 	h.Write([]byte(res))
 	sum := h.Sum64()
-	key := name + "\x00" + rawArgs
+	// Match the within-step deduplication rule across steps too. Changes
+	// to JSON formatting alone must not reset the loop guard.
+	key := name + "\x00" + canonicalArgs(rawArgs)
 	a.repeatMu.Lock()
 	defer a.repeatMu.Unlock()
 	if a.repeats == nil {
@@ -1376,7 +1359,7 @@ func (a *Agent) noteRepeat(name, rawArgs, res string) (string, bool) {
 		rec.repeats+1, prev.originStep), true
 }
 
-// repeatAbortCalls is the number of byte-identical (tool, args) calls with a
+// repeatAbortCalls is the number of equivalent (tool, args) calls with a
 // byte-identical result after which the loop gives up on the task. With 4: call
 // 1 runs normally, call 2 gets the advisory note, call 3 is suppressed, call 4
 // aborts the task as a partial (the advisory nudge still comes first).
