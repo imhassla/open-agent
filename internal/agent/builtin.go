@@ -167,7 +167,13 @@ func CoreTools() *Registry {
 			if err != nil {
 				return "", err
 			}
-			return tools.ApplyPatch(edits)
+			result, err := tools.ApplyPatch(edits)
+			// As with identical search/replace, a no-op must not count
+			// as evidence that a requested mutation succeeded.
+			if err == nil && result == tools.PatchUnchanged {
+				return "", fmt.Errorf("no-op edit: %s", result)
+			}
+			return result, err
 		},
 	})
 

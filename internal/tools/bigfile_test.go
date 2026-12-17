@@ -89,7 +89,7 @@ func TestOutlineListsIndentedMethods(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		fmt.Fprintf(&b, "    def m%d(self):\n        return %d\n\n", i, i)
 	}
-	out := outlineAfter(b.String(), 10)
+	out := outlineAfter([]byte(b.String()), 10)
 	if !strings.Contains(out, "    def m50(self):") {
 		t.Fatalf("indented methods missing from the outline:\n%s", out)
 	}
@@ -138,7 +138,7 @@ func TestOutlineKeepsTopLevelAfterBigClass(t *testing.T) {
 		fmt.Fprintf(&b, "    def m%d(self):\n        pass\n", i)
 	}
 	b.WriteString("class Bar:\n    pass\n\ndef top_level():\n    pass\n")
-	out := outlineAfter(b.String(), 1)
+	out := outlineAfter([]byte(b.String()), 1)
 	if !strings.Contains(out, "class Bar") || !strings.Contains(out, "def top_level") {
 		t.Fatalf("top-level declarations after a big class must stay in the outline:\n%s", out)
 	}

@@ -597,7 +597,7 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 			}
 			switch strings.Fields(line)[0] {
 			case "/auto", "/manual", "/route", "/model", "/family", "/code", "/verbose":
-				_ = saveSession(s) // --continue restores settings, not just the dialog
+				s.saveSessionMetadata()
 			}
 			continue
 		}
@@ -1807,8 +1807,13 @@ func (s *session) collectSideSpend() {
 	s.tokens += tokens
 	s.cost += cost
 	// /ask never folds history, so there may be no later save before exit.
-	// A standalone side question in a fresh session must not erase a
-	// previous dialog that the user hasn't resumed.
+	s.saveSessionMetadata()
+}
+
+// A side question or settings command (even just /model to inspect the
+// default) in a fresh session must not erase an unresumed dialog. A real
+// turn or explicit /reset still saves the new session directly.
+func (s *session) saveSessionMetadata() {
 	if !s.opts.cont && len(s.history) == 0 && len(s.carry) == 0 {
 		if prev, ok := loadSession(); ok && (len(prev.History) > 0 || len(prev.Carry) > 0) {
 			return

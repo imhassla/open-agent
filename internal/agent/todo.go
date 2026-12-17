@@ -24,6 +24,14 @@ func todoMark(status string) string {
 	}
 }
 
+// Indent continuation lines so embedded checkboxes and summary headers
+// remain part of the item when the next turn reloads the checklist.
+const todoIndent = "    "
+
+func renderTodoContent(content string) string {
+	return strings.ReplaceAll(strings.TrimSpace(content), "\n", "\n"+todoIndent)
+}
+
 // renderTodos formats the list as a compact checklist. The rendered text is BOTH
 // the tool result (so the plan lives in the conversation and survives compaction/
 // --continue) and what the trace shows.
@@ -40,7 +48,7 @@ func renderTodos(items []todoItem) string {
 	}
 	fmt.Fprintf(&b, "Plan (%d/%d done):\n", done, len(items))
 	for _, it := range items {
-		fmt.Fprintf(&b, "  %s %s\n", todoMark(it.Status), strings.TrimSpace(it.Content))
+		fmt.Fprintf(&b, "  %s %s\n", todoMark(it.Status), renderTodoContent(it.Content))
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
@@ -115,7 +123,7 @@ func remainingPlan(items []todoItem) string {
 	var b strings.Builder
 	b.WriteString(remainingPlanHeader)
 	for _, it := range left {
-		fmt.Fprintf(&b, "\n  %s %s", todoMark(it.Status), strings.TrimSpace(it.Content))
+		fmt.Fprintf(&b, "\n  %s %s", todoMark(it.Status), renderTodoContent(it.Content))
 	}
 	return b.String()
 }
@@ -132,7 +140,16 @@ func parseRenderedTodos(text string) (items []todoItem, ok bool) {
 	if !strings.HasPrefix(text, "Plan (") && !strings.HasPrefix(text, remainingPlanHeader+"\n") {
 		return nil, false
 	}
-	for _, line := range strings.Split(text, "\n")[1:] {
+	lines := strings.Split(text, "\n")
+	for i := 1; i < len(lines); i++ {
+		line := lines[i]
+		start := i
+		for i+1 < len(lines) && strings.HasPrefix(lines[i+1], todoIndent) {
+			i++
+		}
+		if i > start {
+			line = strings.ReplaceAll(strings.Join(lines[start:i+1], "\n"), "\n"+todoIndent, "\n")
+		}
 		line = strings.TrimSpace(line)
 		for mark, status := range map[string]string{"☑": "done", "▶": "in_progress", "☐": "pending"} {
 			if rest, found := strings.CutPrefix(line, mark+" "); found && strings.TrimSpace(rest) != "" {

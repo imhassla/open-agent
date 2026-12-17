@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -142,8 +143,15 @@ func planPatchSkipping(edits []PatchEdit) (order []string, before, after map[str
 		}
 		after[e.Path] = strings.Replace(cur, e.Search, e.Replace, 1)
 	}
+	// Only changed files belong in the approval label, write set, summary
+	// and syntax checks. A skipped block or a chain that cancels itself
+	// must not surface pre-existing errors as regressions from this patch.
+	order = slices.DeleteFunc(order, func(p string) bool { return before[p] == after[p] })
 	return order, before, after, skipped, nil
 }
+
+// PatchUnchanged identifies a validated batch with no net change.
+const PatchUnchanged = "edits cancel each other out (nothing was written)"
 
 // ApplyPatch applies a batch of search/replace edits ALL-OR-NOTHING: every
 // block is validated (and the final contents computed) before any file is
@@ -156,15 +164,20 @@ func ApplyPatch(edits []PatchEdit) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if len(order) == 0 {
+		return PatchUnchanged, nil
+	}
 	for _, p := range order {
-		if after[p] == before[p] {
-			continue // a chain that nets to zero must not touch disk (mtime bumps poke watchers)
-		}
 		if err := writeRegularFile(p, []byte(after[p])); err != nil {
 			return "", fmt.Errorf("writing %s: %w (earlier files in this patch WERE written — re-read them before retrying)", p, err)
 		}
 	}
-	res := fmt.Sprintf("applied %d edit(s) across %d file(s): %s", len(edits)-len(skipped), len(order), strings.Join(order, ", "))
+	summary := fmt.Sprintf("%d edit(s)", len(edits)-len(skipped))
+	if len(order) != len(before) {
+		// Some blocks may have canceled each other. Report only the file count.
+		summary = "patch"
+	}
+	res := fmt.Sprintf("applied %s across %d file(s): %s", summary, len(order), strings.Join(order, ", "))
 	// Only the first spelling of each file is a key in after.
 	for _, e := range edits {
 		if _, ok := after[filepath.Clean(e.Path)]; !ok {

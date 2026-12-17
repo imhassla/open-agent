@@ -332,17 +332,17 @@ func ReadFile(path string, maxChars int) (string, error) {
 		return "", err
 	}
 	// The note stays outside the truncation math so the resume line is exact.
-	s := string(data)
+	s := data
 	if len(s) <= maxChars {
-		return note + s, nil
+		return note + string(s), nil
 	}
 	shown := s[:maxChars]
-	totalLines := strings.Count(s, "\n")
-	if len(s) > 0 && !strings.HasSuffix(s, "\n") {
+	totalLines := bytes.Count(s, []byte("\n"))
+	if s[len(s)-1] != '\n' {
 		totalLines++
 	}
 	// Cut at the last complete line, even when the first line is empty.
-	if i := strings.LastIndexByte(shown, '\n'); i >= 0 {
+	if i := bytes.LastIndexByte(shown, '\n'); i >= 0 {
 		shown = shown[:i]
 	} else if s[maxChars] != '\n' {
 		// Line ranges cannot resume mid-line. Keep a valid UTF-8 prefix and
@@ -353,9 +353,9 @@ func ReadFile(path string, maxChars int) (string, error) {
 		return fmt.Sprintf("%s%s\n…[truncated: %d of %d bytes (partial line 1 of %d). Read the full line with read_file end=1 start=1]%s",
 			note, shown, len(shown), len(s), totalLines, outlineAfter(s, 1)), nil
 	} else if totalLines == 1 {
-		return note + shown + "\n…[truncated: only the final newline was omitted]", nil
+		return note + string(shown) + "\n…[truncated: only the final newline was omitted]", nil
 	}
-	shownLines := strings.Count(shown, "\n") + 1
+	shownLines := bytes.Count(shown, []byte("\n")) + 1
 	return fmt.Sprintf("%s%s\n…[truncated: %d of %d chars (lines 1-%d of %d). Read only the part you need with read_file start/end; to page on, start=%d]%s",
 		note, shown, len(shown), len(s), shownLines, totalLines, shownLines+1, outlineAfter(s, shownLines)), nil
 }
@@ -365,37 +365,40 @@ var declRe = regexp.MustCompile(`^(func|type|var|const|class|def|async def|inter
 
 // nestedDeclRe matches an indented method/class (Python classes, Rust impls):
 // without it a class-based module's outline was empty past the cut.
-var nestedDeclRe = regexp.MustCompile(`^[ \t]{1,8}(def|async def|class|fn|pub fn|pub\(crate\) fn) `)
+var nestedDeclRe = regexp.MustCompile(`^(def|async def|class|fn|pub fn|pub\(crate\) fn) `)
 
 // outlineAfter lists the top-level declarations after line `after` (1-based)
 // with their line numbers — the map a truncated read gives the model instead
 // of the rest of the file.
-func outlineAfter(s string, after int) string {
+func outlineAfter(s []byte, after int) string {
 	// Top-level declarations get the budget first, nested methods fill the
 	// rest: a 100-method class must not crowd out the declarations after it.
 	const budget = 60
 	type declaration struct {
 		number int
-		text   string
+		text   []byte
 	}
 	// Count every match for the footer, but keep only candidates that
 	// could still appear in the outline. Avoid a slice for every line.
 	top, nested := make([]declaration, 0, budget), make([]declaration, 0, budget)
 	number, total := 0, 0
-	for line := range strings.SplitSeq(s, "\n") {
+	for line := range bytes.SplitSeq(s, []byte("\n")) {
 		number++
-		if number <= after || line == "" {
+		if number <= after || len(line) == 0 {
 			continue
 		}
 		if line[0] == ' ' || line[0] == '\t' {
-			if !nestedDeclRe.MatchString(line) {
+			// Check the 1–8 byte indent separately to simplify the hot regex.
+			body := bytes.TrimLeft(line, " \t")
+			if len(line)-len(body) > 8 || !nestedDeclRe.Match(body) {
 				continue
 			}
 			if len(top)+len(nested) < budget {
 				nested = append(nested, declaration{number, line})
 			}
 		} else {
-			if !declRe.MatchString(line) {
+			// Only lowercase keywords and Markdown headings can match.
+			if (line[0] != '#' && (line[0] < 'a' || line[0] > 'z')) || !declRe.Match(line) {
 				continue
 			}
 			if len(top) < budget {
@@ -413,10 +416,17 @@ func outlineAfter(s string, after int) string {
 	var b strings.Builder
 	for _, decl := range pick {
 		l := decl.text
+		fmt.Fprintf(&b, "\n  %d: ", decl.number)
 		if len(l) > 120 {
-			l = l[:120] + "…"
+			end := 120
+			for end > 0 && !utf8.RuneStart(l[end]) {
+				end--
+			}
+			b.Write(l[:end])
+			b.WriteString("…")
+		} else {
+			b.Write(bytes.TrimRight(l, " {"))
 		}
-		fmt.Fprintf(&b, "\n  %d: %s", decl.number, strings.TrimRight(l, " {"))
 	}
 	if more > 0 {
 		fmt.Fprintf(&b, "\n  … %d more — grep -n for the one you need", more)
