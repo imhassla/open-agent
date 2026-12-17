@@ -41,10 +41,11 @@ func planPatchSkipping(edits []PatchEdit) (order []string, before, after map[str
 	if len(edits) == 0 {
 		return nil, nil, nil, nil, fmt.Errorf("apply_patch needs at least one edit")
 	}
-	real := 0
+	real, longest := 0, 0
 	for _, e := range edits {
 		if e.Search == "" || e.Search != e.Replace {
 			real++
+			longest = max(longest, len(e.Search))
 		}
 	}
 	if real == 0 {
@@ -142,14 +143,15 @@ func planPatchSkipping(edits []PatchEdit) (order []string, before, after map[str
 				return nil, nil, nil, nil, fmt.Errorf("edit %d: search and replace differ only in whitespace %s does not have, so nothing would change (nothing was written)", i+1, e.Path)
 			}
 			after[e.Path] = out
-			continue
 		case ambiguity != "":
 			return nil, nil, nil, nil, fmt.Errorf("edit %d: search text occurs %s in %s; add surrounding context to make it unique (nothing was written)", i+1, ambiguity, e.Path)
+		default:
+			after[e.Path] = strings.Replace(cur, e.Search, e.Replace, 1)
 		}
-		if i+1 < len(edits) {
-			consumed[e.Path] = append(consumed[e.Path], e.Search)
+		if i+1 < len(edits) && cur != before[e.Path] {
+			window := consumedWindow(cur, after[e.Path], longest-1)
+			consumed[e.Path] = append(consumed[e.Path], window)
 		}
-		after[e.Path] = strings.Replace(cur, e.Search, e.Replace, 1)
 	}
 	// Only changed files belong in the approval label, write set, summary
 	// and syntax checks. A skipped block or a chain that cancels itself
@@ -243,4 +245,20 @@ func joinInts(ns []int) string {
 		parts[i] = fmt.Sprint(n)
 	}
 	return strings.Join(parts, ", ")
+}
+
+// An exact search lost in an intermediate version can straddle either edge
+// of a change. Include enough context for the longest search in this batch.
+// Compare actual bytes so whitespace recovery has the same protection.
+func consumedWindow(old, next string, margin int) string {
+	start := 0
+	for start < len(old) && start < len(next) && old[start] == next[start] {
+		start++
+	}
+	end, other := len(old), len(next)
+	for end > start && other > start && old[end-1] == next[other-1] {
+		end--
+		other--
+	}
+	return strings.Clone(old[max(0, start-margin):min(len(old), end+margin)])
 }

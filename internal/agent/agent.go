@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/imhassla/open-agent/internal/budget"
 	"github.com/imhassla/open-agent/internal/event"
@@ -919,8 +920,11 @@ func (a *Agent) partial(reason string, steps int) *Result {
 func (a *Agent) bestPartialAnswer() (string, bool) {
 	msgs := a.thisSend()
 	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role == "assistant" && strings.TrimSpace(msgs[i].Content) != "" {
-			return stripThink(msgs[i].Content), true
+		if msgs[i].Role == "assistant" {
+			// A reasoning-only tool call has no visible answer to salvage.
+			if text := stripThink(msgs[i].Content); text != "" {
+				return text, true
+			}
 		}
 	}
 	for i := len(msgs) - 1; i >= 0; i-- {
@@ -1529,7 +1533,11 @@ func argDigest(rawJSON string) string {
 				// trace showing "path:99ch" can't tell WHICH file was touched.
 				switch k {
 				case "path", "file", "url", "name", "pattern":
-					parts = append(parts, k+"=…"+v[len(v)-45:])
+					start := len(v) - 45
+					for start < len(v) && !utf8.RuneStart(v[start]) {
+						start++
+					}
+					parts = append(parts, k+"=…"+v[start:])
 				default:
 					parts = append(parts, fmt.Sprintf("%s:%dch", k, len(v)))
 				}
@@ -1699,6 +1707,9 @@ func stripThink(s string) string {
 func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
 	}
 	return s[:n] + "…"
 }

@@ -3,6 +3,7 @@ package tools
 import (
 	"bytes"
 	"fmt"
+	"go/token"
 	"io"
 	"io/fs"
 	"os"
@@ -11,18 +12,44 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"text/scanner"
 	"unicode/utf8"
 )
 
-// goPackageClause extracts the package name from Go source ("" if none found).
-func goPackageClause(src string) string {
-	for _, line := range strings.SplitN(src, "\n", 60) {
-		line = strings.TrimSpace(line)
-		if rest, ok := strings.CutPrefix(line, "package "); ok {
-			return strings.TrimSpace(strings.SplitN(rest, "//", 2)[0])
+// Read just the first two tokens. Go comments can contain example
+// package clauses and license headers may be arbitrarily long.
+func goPackageClause(src io.Reader) string {
+	var scan scanner.Scanner
+	scan.Init(src)
+	scan.Error = func(*scanner.Scanner, string) {}
+	if scan.Scan() != scanner.Ident || scan.TokenText() != "package" || scan.Scan() != scanner.Ident || scan.ErrorCount != 0 {
+		return ""
+	}
+	name := scan.TokenText()
+	if !token.IsIdentifier(name) || name == "_" {
+		return ""
+	}
+	return name
+}
+
+func filePackage(path string, entry fs.DirEntry) string {
+	f, _, err := openRegularFile(path, entry)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	return goPackageClause(f)
+}
+
+// Directory names are literal, even when they contain glob characters.
+func hasSourceFile(dir, suffix string) bool {
+	entries, _ := os.ReadDir(dir)
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), suffix) {
+			return true
 		}
 	}
-	return ""
+	return false
 }
 
 // checkShadowPackage blocks a systematic cheap-model failure: told to add code
@@ -39,12 +66,12 @@ func checkShadowPackage(path, content string) error {
 	if !strings.HasSuffix(path, ".go") {
 		return nil
 	}
-	pkg := goPackageClause(content)
+	pkg := goPackageClause(strings.NewReader(content))
 	if pkg == "" || pkg == "main" {
 		return nil
 	}
 	dir := filepath.Dir(path)
-	if existing, _ := filepath.Glob(filepath.Join(dir, "*.go")); len(existing) > 0 {
+	if hasSourceFile(dir, ".go") {
 		return nil // joining an established directory is always fine
 	}
 	// Walk up a few ancestors looking for the same package name.
@@ -55,13 +82,12 @@ func checkShadowPackage(path, content string) error {
 			break
 		}
 		up = parent
-		files, _ := filepath.Glob(filepath.Join(up, "*.go"))
-		for _, f := range files {
-			src, err := readRegularFile(f)
-			if err != nil {
+		entries, _ := os.ReadDir(up)
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") {
 				continue
 			}
-			if goPackageClause(string(src)) == pkg {
+			if filePackage(filepath.Join(up, entry.Name()), entry) == pkg {
 				// The redirect names the EXACT corrected path for the new file.
 				// Never cite an existing file as an example: a worker read
 				// "e.g. base.go" as the target and OVERWROTE it (field defect —
@@ -83,12 +109,12 @@ func checkPyShadow(path string) error {
 	dir := filepath.Dir(path)
 	base := strings.TrimSuffix(filepath.Base(path), ".py")
 	// X.py beside package dir X/ (dir already holds Python code).
-	if pys, _ := filepath.Glob(filepath.Join(dir, base, "*.py")); len(pys) > 0 {
+	if hasSourceFile(filepath.Join(dir, base), ".py") {
 		return fmt.Errorf("package directory %s already exists — add your code inside it (e.g. %s), not as a sibling module %s that shadows the package on import",
 			filepath.Join(dir, base), filepath.Join(dir, base, "<file>.py"), filepath.Base(path))
 	}
 	// The remaining cases only apply to a FRESH directory (no .py files yet).
-	if existing, _ := filepath.Glob(filepath.Join(dir, "*.py")); len(existing) > 0 {
+	if hasSourceFile(dir, ".py") {
 		return nil
 	}
 	name := filepath.Base(dir)
@@ -100,7 +126,7 @@ func checkPyShadow(path string) error {
 	}
 	// Nested pkg/pkg/: parent dir has the same basename and already holds code.
 	if filepath.Base(parent) == name {
-		if pys, _ := filepath.Glob(filepath.Join(parent, "*.py")); len(pys) > 0 {
+		if hasSourceFile(parent, ".py") {
 			return fmt.Errorf("directory %s is already package %q — write your file THERE, not in a nested same-named %s/ subpackage",
 				parent, name, name)
 		}
@@ -116,48 +142,52 @@ func checkPyShadow(path string) error {
 // module X.py beside package dir X/, and nested same-named pkg/pkg/.
 // Returned entries look like "bench (package bench shadows .)".
 func FindShadowPackages(root string) []string {
-	pkgOf := map[string]string{} // dir → Go package name (from its first parsable .go file)
-	pyDirs := map[string]bool{}  // dirs containing .py files
+	root = filepath.Clean(root)
+	pkgOf := map[string]string{}
+	pyDirs := map[string][]string{}
 	var dirs []string
+	// Collect both languages in the same walk. Re-globbing every directory
+	// would rescan its entries and interpret literal path characters.
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || !d.IsDir() {
+		if err != nil {
 			return nil
 		}
-		n := d.Name()
-		if p != root && (n == ".git" || n == "node_modules" || n == "vendor" || n == "__pycache__" || strings.HasPrefix(n, ".")) {
-			return filepath.SkipDir
-		}
-		if pys, _ := filepath.Glob(filepath.Join(p, "*.py")); len(pys) > 0 {
-			pyDirs[p] = true
-		}
-		files, _ := filepath.Glob(filepath.Join(p, "*.go"))
-		for _, f := range files {
-			src, rerr := readRegularFile(f)
-			if rerr != nil {
-				continue
+		if d.IsDir() {
+			if p != root && (noiseDir(d.Name()) || d.Name() == "__pycache__") {
+				return filepath.SkipDir
 			}
-			if pkg := goPackageClause(string(src)); pkg != "" && pkg != "main" {
-				pkgOf[p] = pkg
-				dirs = append(dirs, p)
-				break
+			return nil
+		}
+		if p == root {
+			return nil
+		}
+		dir := filepath.Dir(p)
+		switch filepath.Ext(d.Name()) {
+		case ".py":
+			pyDirs[dir] = append(pyDirs[dir], p)
+		case ".go":
+			if pkgOf[dir] == "" {
+				if pkg := filePackage(p, d); pkg != "" && pkg != "main" {
+					pkgOf[dir] = pkg
+					dirs = append(dirs, dir)
+				}
 			}
 		}
 		return nil
 	})
 	var pyOut []string
-	for dir := range pyDirs {
+	for dir, mods := range pyDirs {
 		// X.py beside package dir X/.
-		mods, _ := filepath.Glob(filepath.Join(dir, "*.py"))
 		for _, m := range mods {
 			base := strings.TrimSuffix(filepath.Base(m), ".py")
-			if pyDirs[filepath.Join(dir, base)] {
+			if len(pyDirs[filepath.Join(dir, base)]) > 0 {
 				rel, _ := filepath.Rel(root, m)
 				pyOut = append(pyOut, fmt.Sprintf("%s (module shadows sibling package %s/)", rel, base))
 			}
 		}
 		// Nested same-named pkg/pkg/.
 		parent := filepath.Dir(dir)
-		if filepath.Base(parent) == filepath.Base(dir) && pyDirs[parent] {
+		if dir != root && filepath.Base(parent) == filepath.Base(dir) && len(pyDirs[parent]) > 0 {
 			rel, _ := filepath.Rel(root, dir)
 			pyOut = append(pyOut, fmt.Sprintf("%s (nested same-named Python package)", rel))
 		}
@@ -165,7 +195,10 @@ func FindShadowPackages(root string) []string {
 	sort.Strings(pyOut)
 	var out []string
 	for _, dir := range dirs {
-		for up := filepath.Dir(dir); len(up) >= len(root); up = filepath.Dir(up) {
+		if dir == root {
+			continue
+		}
+		for up := filepath.Dir(dir); ; up = filepath.Dir(up) {
 			if anc, ok := pkgOf[up]; ok && anc == pkgOf[dir] && up != dir {
 				rel, _ := filepath.Rel(root, dir)
 				relUp, _ := filepath.Rel(root, up)

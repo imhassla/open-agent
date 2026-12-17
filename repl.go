@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -162,11 +163,20 @@ func (s *session) nextLine() (inputLine, bool) {
 // image input.
 const visionFallback = llm.OpenAILuna
 
-// attachImages gives the turn's pasted images to the worker, switching it to
-// a model that accepts images when the routed one does not.
-func (s *session) attachImages(w *agent.Agent) {
-	for _, img := range s.images {
-		w.Attach = append(w.Attach, llm.ImagePart{MIME: img.MIME, Data: img.Data})
+// A fresh worker needs a vision model even when the only images are in carry.
+func (s *session) attachImages(w *agent.Agent, round int, continuing bool) {
+	carried := continuing && slices.ContainsFunc(s.carry, func(msg llm.Message) bool {
+		return len(msg.Images) > 0
+	})
+	// Automatic rounds already have the pasted images on the original
+	// message unless compaction dropped it. A manual follow-up can add more.
+	if round == 0 || !carried {
+		for _, img := range s.images {
+			w.Attach = append(w.Attach, llm.ImagePart{MIME: img.MIME, Data: img.Data})
+		}
+	}
+	if !carried && len(w.Attach) == 0 {
+		return
 	}
 	if !llm.SupportsImages(w.Model) {
 		s.render.Printf("%s", s.dim(fmt.Sprintf("(%s does not take images — using %s for this turn)", w.Model, visionFallback)))
@@ -1276,9 +1286,7 @@ func (s *session) converseRound(ctx context.Context, role orchestrator.Role, lin
 		s.render.Printf("error: %v", err)
 		return false
 	}
-	if len(s.images) > 0 {
-		s.attachImages(w)
-	}
+	s.attachImages(w, round, willContinue)
 	s.lastModel = w.Model
 	s.lastRole = role
 	prompt := line
