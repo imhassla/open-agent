@@ -43,16 +43,24 @@ func Glob(pattern string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Check every expanded directory, including wildcard ancestors of
+	// a literal directory (*/pkg/**). Explicit roots remain searchable.
+	components := strings.Split(filepath.ToSlash(filepath.Clean(prefix)), "/")
 	var out []string
+rootsLoop:
 	for _, root := range roots {
+		dir := root
+		for i := len(components) - 1; i >= 0; i-- {
+			if strings.ContainsAny(components[i], "*?[") && noiseDir(filepath.Base(dir)) {
+				continue rootsLoop
+			}
+			dir = filepath.Dir(dir)
+		}
 		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return nil
 			}
 			if d.IsDir() {
-				if p == root && strings.ContainsAny(filepath.Base(prefix), "*?[") {
-					return skipNoise("", p, d)
-				}
 				return skipNoise(root, p, d)
 			}
 			if ok, _ := filepath.Match(base, d.Name()); !ok || p == root {
@@ -134,7 +142,13 @@ func Grep(ctx context.Context, pattern, root string, max int) (string, error) {
 
 	var b strings.Builder
 	var skipped []string
+	warningCount := 0
 	count := 0
+	// Reserve space for the cap notice and warning count. Keep the
+	// boundary of the last complete match so a path is never split.
+	const matchLimit = grepTotalMax - 192
+	lastComplete := 0
+	capped := false
 	// WalkDir visits files serially. Keep both buffers local to this
 	// search and reset the reader before inspecting each new file.
 	br := bufio.NewReaderSize(nil, 64<<10)
@@ -172,6 +186,12 @@ func Grep(ctx context.Context, pattern, root string, max int) (string, error) {
 				return ctx.Err()
 			}
 			raw := sc.Bytes()
+			// WalkDir is sequential. A scanner that grew for a large
+			// line can lend its backing array to the next file once
+			// this scan finishes. Never share the bytes across searches.
+			if cap(raw) > cap(scanBuf) {
+				scanBuf = raw[:cap(raw)]
+			}
 			loc := re.FindIndex(raw)
 			if loc == nil {
 				continue
@@ -182,8 +202,13 @@ func Grep(ctx context.Context, pattern, root string, max int) (string, error) {
 				line := grepPreview(raw, loc[0], loc[1])
 				fmt.Fprintf(&b, "%s:%d:%s\n", p, ln, line)
 			}
+			if b.Len() > matchLimit {
+				capped = true
+				return filepath.SkipAll
+			}
+			lastComplete = b.Len()
 			count++
-			if count >= max || b.Len() >= grepTotalMax {
+			if count >= max {
 				return filepath.SkipAll
 			}
 			if binary {
@@ -191,29 +216,42 @@ func Grep(ctx context.Context, pattern, root string, max int) (string, error) {
 			}
 		}
 		if err := sc.Err(); err != nil {
-			skipped = append(skipped, fmt.Sprintf("%s: scan stopped: %v", p, err))
+			warningCount++
+			if len(skipped) < 10 {
+				skipped = append(skipped, fmt.Sprintf("%s: scan stopped: %v", p, err))
+			}
 		}
 		return nil
 	})
 	if walkErr != nil && walkErr != filepath.SkipAll {
 		return "", walkErr
 	}
-	if count == 0 && len(skipped) == 0 {
+	if count == 0 && len(skipped) == 0 && !capped {
 		return "(no matches)", nil
 	}
 	res := "(no matches)"
 	if count > 0 {
-		res = strings.TrimRight(b.String(), "\n")
+		res = strings.TrimRight(b.String()[:lastComplete], "\n")
 	}
 	if count >= max {
 		res += fmt.Sprintf("\n…[capped at %d matches]", max)
-	} else if b.Len() >= grepTotalMax {
+	} else if capped {
 		res += fmt.Sprintf("\n…[output capped at %d KB after %d matches — narrow the pattern or the path]", grepTotalMax>>10, count)
 	}
 	if len(skipped) > 0 {
+		// Preserve matches ahead of warnings and leave room for a
+		// count even when a directory contains many oversized files.
+		const reserve = 64
 		res += "\n…[warnings]"
 		for _, s := range skipped {
+			if len(res)+1+len(s) > grepTotalMax-reserve {
+				break
+			}
 			res += "\n" + s
+			warningCount--
+		}
+		if warningCount > 0 {
+			res += fmt.Sprintf("\n…[%d more warnings]", warningCount)
 		}
 	}
 	return res, nil
@@ -248,11 +286,14 @@ func skipNoise(root, p string, d fs.DirEntry) error {
 	if p == root {
 		return nil
 	}
-	name := d.Name()
-	if strings.HasPrefix(name, ".") || name == "node_modules" || name == "vendor" {
+	if noiseDir(d.Name()) {
 		return filepath.SkipDir
 	}
 	return nil
+}
+
+func noiseDir(name string) bool {
+	return strings.HasPrefix(name, ".") || name == "node_modules" || name == "vendor"
 }
 
 // clipBytes cuts s to at most n bytes without splitting a UTF-8 rune.

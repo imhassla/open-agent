@@ -119,18 +119,20 @@ func planPatchSkipping(edits []PatchEdit) (order []string, before, after map[str
 		}
 		switch n, ambiguity := editMatches(cur, e.Search); {
 		case n == 0:
+			// A previous block consumed an exact match. Loose recovery
+			// here could silently retarget the edit to another line.
+			if cur != before[e.Path] && strings.Contains(before[e.Path], e.Search) {
+				if path := filepath.Clean(edits[i].Path); path != e.Path {
+					return nil, nil, nil, nil, fmt.Errorf("edit %d: %s and %s are the same file. An earlier edit changed this text. Keep both edits in one batch and search only for the distinct fragment each changes, or match the second search against the first replacement (nothing was written)", i+1, path, e.Path)
+				}
+				// The text IS in the file — an earlier block of this batch
+				// rewrote it. "Re-read the file" would show it unchanged and
+				// the model would resend the same batch.
+				return nil, nil, nil, nil, fmt.Errorf("edit %d: search text not found in %s as an earlier edit of this same batch leaves it — the text IS in the file, but that earlier block already changed those lines: "+
+					"merge the overlapping blocks into one, or write this search against the text as the earlier block leaves it (nothing was written)", i+1, e.Path)
+			}
 			out, _, ok, hint := looseReplace(cur, e.Search, e.Replace)
 			if !ok {
-				if cur != before[e.Path] && strings.Count(before[e.Path], e.Search) == 1 {
-					if path := filepath.Clean(edits[i].Path); path != e.Path {
-						return nil, nil, nil, nil, fmt.Errorf("edit %d: %s and %s are the same file. An earlier edit changed this text. Keep both edits in one batch and search only for the distinct fragment each changes, or match the second search against the first replacement (nothing was written)", i+1, path, e.Path)
-					}
-					// The text IS in the file — an earlier block of this batch
-					// rewrote it. "Re-read the file" would show it unchanged and
-					// the model would resend the same batch.
-					return nil, nil, nil, nil, fmt.Errorf("edit %d: search text not found in %s as an earlier edit of this same batch leaves it — the text IS in the file, but that earlier block already changed those lines: "+
-						"merge the overlapping blocks into one, or write this search against the text as the earlier block leaves it (nothing was written)", i+1, e.Path)
-				}
 				return nil, nil, nil, nil, fmt.Errorf("edit %d: %w (nothing was written)", i+1, missError("search text", e.Path, hint))
 			}
 			if out == cur {

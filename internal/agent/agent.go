@@ -1179,7 +1179,7 @@ func (a *Agent) dispatchCall(ctx context.Context, tc llm.ToolCall, run *toolRun)
 		// a bare "unknown tool" costs a blind retry. Traced like any tool error.
 		msg := fmt.Sprintf("ERROR: unknown tool %q; available tools: %s", tc.Function.Name, strings.Join(a.Registry.Names(), ", "))
 		fail(tc.Function.Name+" ERROR: unknown tool", msg)
-		return reply(msg)
+		return reply(a.guardResult(tc.Function.Name, tc.Function.Arguments, msg))
 	}
 
 	var args map[string]any

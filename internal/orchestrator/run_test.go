@@ -247,11 +247,19 @@ func TestRunLongTaskPartial(t *testing.T) {
 	if err := plan.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	loop := &fakeDoer{resp: &llm.Response{Message: llm.Message{
-		Role:      "assistant",
-		Content:   "still working",
-		ToolCalls: []llm.ToolCall{{ID: "x", Function: llm.FunctionCall{Name: "noop", Arguments: "{}"}}},
-	}}}
+	// Exercise the shared step budget with distinct, valid reads.
+	// Repeating a nonexistent tool would trip the loop guard first.
+	dir := t.TempDir()
+	t.Chdir(dir)
+	writeRepoFile(t, dir, "input.txt", strings.Repeat("data\n", 20))
+	loop := &seqDoer{}
+	for line := 1; line <= 20; line++ {
+		args := fmt.Sprintf(`{"path":"input.txt","start":%d,"end":%d}`, line, line)
+		loop.resp = append(loop.resp, &llm.Response{Message: llm.Message{
+			Role: "assistant", Content: "still working",
+			ToolCalls: []llm.ToolCall{{ID: fmt.Sprint(line), Type: "function", Function: llm.FunctionCall{Name: "read_file", Arguments: args}}},
+		}})
+	}
 	d := testDeps(t, loop)
 	bb := NewBlackboard("")
 	bud := budget.New(15, 0, 0, 0)

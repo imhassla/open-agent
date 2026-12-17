@@ -913,10 +913,11 @@ func (s *session) traceUser(line string) {
 // this invocation states explicitly wins: a flag (-m, -f, --no-route, --auto)
 // or a legacy role verb (`open-agent code`).
 func (s *session) restoreSettings(st *sessionSettings, pin orchestrator.Role) {
-	// A carried model is a cache hint. An explicit family change on
-	// restart must let the new routes choose the worker.
-	if s.opts.family != "" && (st == nil || st.Family != s.opts.family) {
-		s.carryModel = ""
+	// A carried model is a cache hint. Explicit changes to the family
+	// or routing policy must let the new routes choose the worker.
+	if (s.opts.family != "" && (st == nil || st.Family != s.opts.family)) ||
+		(s.opts.noRoute && (st == nil || !st.NoRoute)) {
+		s.clearCarryModel()
 	}
 	if st == nil {
 		return
@@ -938,6 +939,15 @@ func (s *session) restoreSettings(st *sessionSettings, pin orchestrator.Role) {
 	}
 	if st.Verbose {
 		s.render.SetVerbose(true)
+	}
+}
+
+// /rewind restores the transcript but keeps current settings. Clear the
+// previous routing hint in checkpoints as well as on this turn.
+func (s *session) clearCarryModel() {
+	s.carryModel = ""
+	for i := range s.checkpoints {
+		s.checkpoints[i].carryModel = ""
 	}
 }
 
@@ -1880,12 +1890,13 @@ func (s *session) slash(line string) bool {
 		fmt.Println("manual mode: plans require approval before running")
 	case "/route":
 		switch strings.ToLower(arg) {
-		case "on":
-			s.deps.Routing = true
-			fmt.Println("dynamic router: on")
-		case "off":
-			s.deps.Routing = false
-			fmt.Println("dynamic router: off")
+		case "on", "off":
+			enabled := strings.EqualFold(arg, "on")
+			if enabled != s.deps.Routing {
+				s.clearCarryModel()
+				s.deps.Routing = enabled
+			}
+			fmt.Println("dynamic router:", onOff(enabled))
 		case "":
 			fmt.Println("dynamic router:", onOff(s.deps.Routing))
 		default:
@@ -1909,12 +1920,7 @@ func (s *session) slash(line string) bool {
 			fmt.Printf("unknown family %q (available: %v)\n", arg, orchestrator.Families())
 		} else {
 			if orchestrator.Family(arg) != s.deps.Family {
-				// /rewind restores the transcript but keeps current settings.
-				// Invalidate old routing hints there as well as on this turn.
-				s.carryModel = ""
-				for i := range s.checkpoints {
-					s.checkpoints[i].carryModel = ""
-				}
+				s.clearCarryModel()
 			}
 			s.deps.UseFamily(orchestrator.Family(arg))
 			fmt.Printf("switched to family %s\n", s.deps.Family)
