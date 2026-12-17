@@ -1039,6 +1039,11 @@ func (a *Agent) dispatchAll(ctx context.Context, calls []llm.ToolCall) ([]llm.Me
 		if j := alias[i]; j != i {
 			r := results[j]
 			r.ToolCallID = calls[i].ID
+			// Keep one complete copy of large reads in the batch. The
+			// duplicate still needs its own tool reply for API pairing.
+			if r.Name == "read_file" && len(r.Content) > elideMinBytes && !strings.HasPrefix(r.Content, "ERROR:") {
+				r.Content = fmt.Sprintf("[same read_file result as call #%d in this batch]", j+1)
+			}
 			results[i] = r
 		}
 	}

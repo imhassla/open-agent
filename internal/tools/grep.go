@@ -8,39 +8,104 @@ import (
 	"io/fs"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
 
-// Glob returns paths matching the pattern. A "**/" segment matches any depth
-// (the trailing component is matched against each file's basename); patterns
-// without "**" fall through to filepath.Glob.
+// Glob supports ** as a whole path component matching zero or more
+// directories. Keep ordinary patterns on filepath.Glob.
 func Glob(pattern string) ([]string, error) {
-	if !strings.Contains(pattern, "**") {
+	parts := strings.Split(filepath.ToSlash(pattern), "/")
+	first := slices.Index(parts, "**")
+	if first < 0 {
 		return filepath.Glob(pattern)
 	}
-	root := "."
-	parts := strings.SplitN(pattern, "**/", 2)
-	base := parts[len(parts)-1]
-	if len(parts) == 2 && parts[0] != "" {
-		if r := strings.TrimSuffix(parts[0], "/"); r != "" {
-			root = r
+	// Expand any wildcard directories before the recursive portion once.
+	prefix := strings.Join(parts[:first], "/")
+	if prefix == "" {
+		prefix = "."
+		if first > 0 {
+			prefix = "/"
 		}
 	}
+	tail := parts[first:]
+	if tail[len(tail)-1] == "**" {
+		tail = append(tail, "*")
+	}
+	base := tail[len(tail)-1]
+	for _, part := range tail {
+		if _, err := filepath.Match(part, ""); err != nil {
+			return nil, err
+		}
+	}
+	roots, err := filepath.Glob(filepath.FromSlash(prefix))
+	if err != nil {
+		return nil, err
+	}
 	var out []string
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
+	for _, root := range roots {
+		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				if p == root && strings.ContainsAny(filepath.Base(prefix), "*?[") {
+					return skipNoise("", p, d)
+				}
+				return skipNoise(root, p, d)
+			}
+			if ok, _ := filepath.Match(base, d.Name()); !ok || p == root {
+				return nil
+			}
+			// The common **/*.go case needs only a basename check.
+			if len(tail) == 2 {
+				out = append(out, p)
+				return nil
+			}
+			rel, err := filepath.Rel(root, p)
+			if err != nil {
+				return err
+			}
+			if matchRecursive(tail, strings.Split(filepath.ToSlash(rel), "/")) {
+				out = append(out, p)
+			}
 			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
-		if d.IsDir() {
-			return skipNoise(root, p, d)
+	}
+	return out, nil
+}
+
+// Try the shortest expansion first. On a mismatch only the latest **
+// needs to absorb another component, avoiding recursive branching.
+func matchRecursive(pattern, path []string) bool {
+	i, j, star, retry := 0, 0, -1, 0
+	for j < len(path) {
+		if i < len(pattern) {
+			if pattern[i] == "**" {
+				star, retry = i, j
+				i++
+				continue
+			}
+			if ok, _ := filepath.Match(pattern[i], path[j]); ok {
+				i++
+				j++
+				continue
+			}
 		}
-		if ok, _ := filepath.Match(base, filepath.Base(p)); ok {
-			out = append(out, p)
+		if star < 0 {
+			return false
 		}
-		return nil
-	})
-	return out, err
+		retry++
+		i, j = star+1, retry
+	}
+	for i < len(pattern) && pattern[i] == "**" {
+		i++
+	}
+	return i == len(pattern)
 }
 
 // Grep output bounds: grep results stay in the context like any tool result,

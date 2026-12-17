@@ -2,7 +2,7 @@ package tools
 
 import (
 	"fmt"
-	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -19,37 +19,44 @@ import (
 //     a guess that can break Python/YAML); instead the error quotes the file's
 //     exact lines so the next attempt can copy them verbatim.
 
-var gutterRe = regexp.MustCompile(`^ *\d+\t`)
-
-// stripGutter removes read_file's line-number gutter when EVERY non-blank line
-// of s carries one; otherwise s is returned unchanged (ok=false).
-func stripGutter(s string) (string, bool) {
-	lines := strings.Split(s, "\n")
-	seen := false
-	for _, l := range lines {
-		if strings.TrimSpace(l) == "" {
+// Only strip read_file's exact %6d gutter. Numeric TSV fields can
+// look identical, so require sequential numbers, check the actual
+// position after matching, and strip only copied prefixes in repl.
+func stripGutter(old, repl string) (string, string, int) {
+	lines := strings.Split(old, "\n")
+	prefixes := make(map[string]bool)
+	first := 0
+	for i, line := range lines {
+		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		if !gutterRe.MatchString(l) {
-			return s, false
+		prefix, body, ok := strings.Cut(line, "\t")
+		if !ok || len(prefix) < 6 {
+			return old, repl, 0
 		}
-		seen = true
+		n, err := strconv.Atoi(strings.TrimSpace(prefix))
+		if err != nil || n <= i || fmt.Sprintf("%6d", n) != prefix {
+			return old, repl, 0
+		}
+		if first == 0 {
+			first = n - i
+		}
+		if n-i != first {
+			return old, repl, 0
+		}
+		prefixes[prefix] = true
+		lines[i] = body
 	}
-	if !seen {
-		return s, false
+	if first == 0 {
+		return old, repl, 0
 	}
-	return stripGutterLines(s), true
-}
-
-// stripGutterLines removes the gutter from every line that has one. A
-// replacement often mixes copied (guttered) lines with newly typed ones, so it
-// is stripped line by line once the search proved to be guttered.
-func stripGutterLines(s string) string {
-	lines := strings.Split(s, "\n")
-	for i, l := range lines {
-		lines[i] = gutterRe.ReplaceAllString(l, "")
+	replacement := strings.Split(repl, "\n")
+	for i, line := range replacement {
+		if prefix, body, ok := strings.Cut(line, "\t"); ok && prefixes[prefix] {
+			replacement[i] = body
+		}
 	}
-	return strings.Join(lines, "\n")
+	return strings.Join(lines, "\n"), strings.Join(replacement, "\n"), first
 }
 
 // lineMatch finds whole-line windows of content equal to old's lines under
@@ -103,8 +110,8 @@ func trimRightWS(s string) string { return strings.TrimRight(s, " \t\r") }
 // a longer line ("x := 1" in "max := 1") is not a match.
 func looseReplace(content, old, repl string) (out, note string, ok bool, hint string) {
 	var notes []string
-	if o, stripped := stripGutter(old); stripped {
-		old, repl = o, stripGutterLines(repl)
+	old, repl, first := stripGutter(old, repl)
+	if first > 0 {
 		notes = append(notes, "ignored the line-number prefixes copied from read_file")
 	}
 	// A search ending in a newline covers whole lines including the last
@@ -123,6 +130,9 @@ func looseReplace(content, old, repl string) (out, note string, ok bool, hint st
 	switch hits := lineMatch(content, oldLines, trimRightWS); len(hits) {
 	case 1:
 		start, end := hits[0][0], hits[0][1]
+		if first > 0 && strings.Count(content[:start], "\n")+1 != first {
+			return "", "", false, "line numbers do not match the file; read the range again and copy the exact text"
+		}
 		crlf := strings.HasPrefix(content[end:], "\r\n") || strings.Contains(content[start:end], "\r\n")
 		if eatEnding {
 			if strings.HasPrefix(content[end:], "\r\n") {

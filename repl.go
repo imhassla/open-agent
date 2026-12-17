@@ -913,6 +913,11 @@ func (s *session) traceUser(line string) {
 // this invocation states explicitly wins: a flag (-m, -f, --no-route, --auto)
 // or a legacy role verb (`open-agent code`).
 func (s *session) restoreSettings(st *sessionSettings, pin orchestrator.Role) {
+	// A carried model is a cache hint. An explicit family change on
+	// restart must let the new routes choose the worker.
+	if s.opts.family != "" && (st == nil || st.Family != s.opts.family) {
+		s.carryModel = ""
+	}
 	if st == nil {
 		return
 	}
@@ -1903,6 +1908,14 @@ func (s *session) slash(line string) bool {
 		} else if !orchestrator.KnownFamily(orchestrator.Family(arg)) {
 			fmt.Printf("unknown family %q (available: %v)\n", arg, orchestrator.Families())
 		} else {
+			if orchestrator.Family(arg) != s.deps.Family {
+				// /rewind restores the transcript but keeps current settings.
+				// Invalidate old routing hints there as well as on this turn.
+				s.carryModel = ""
+				for i := range s.checkpoints {
+					s.checkpoints[i].carryModel = ""
+				}
+			}
 			s.deps.UseFamily(orchestrator.Family(arg))
 			fmt.Printf("switched to family %s\n", s.deps.Family)
 		}
