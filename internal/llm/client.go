@@ -754,7 +754,7 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 	var thinking strings.Builder // kept only to bill an abandoned reply
 	looped := false
 
-	done := false
+	done, malformed := false, false
 	sc := bufio.NewScanner(stream)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	for sc.Scan() {
@@ -772,7 +772,9 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 		}
 		var chunk streamChunk
 		if json.Unmarshal([]byte(payload), &chunk) != nil {
-			continue
+			// Dropping even one delta can leave valid but wrong tool arguments.
+			malformed = true
+			break
 		}
 		// Capture model from first chunk that carries it (OpenRouter may route differently)
 		if chunk.Model != "" && model == opt.Model {
@@ -891,6 +893,11 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 	// error rather than discarding it — the caller can salvage the partial content.
 	if err := sc.Err(); err != nil {
 		return resp2, emitted, fmt.Errorf("%s: stream read (partial returned): %w", model, err)
+	}
+	if malformed {
+		c.markBadProvider(provider)
+		return resp2, emitted, &APIError{Kind: ErrServer, Status: http.StatusOK, Model: model,
+			Body: "malformed stream event"}
 	}
 	// A clean HTTP EOF can still cut off a generation between valid SSE
 	// events. Never let an incomplete tool batch reach the dispatcher.

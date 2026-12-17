@@ -1040,23 +1040,38 @@ func (s *session) offerMoreBudget(ctx context.Context, role orchestrator.Role, c
 	}
 	s.render.Pause()
 	defer s.render.Resume()
-	answers, done := s.approvalInput()
+	answers, done := s.promptInput(func(text string) bool {
+		_, recognized := budgetAnswer(text)
+		return recognized
+	})
 	defer done()
 	fmt.Fprintf(os.Stderr, "cost limit reached: $%.2f spent on this message. Continue with another $%.2f? [y/N]: ", s.cost-chainStart, limit)
 	select {
 	case <-ctx.Done():
 		return false
 	case in, ok := <-answers:
-		if !ok || in.err != nil {
+		if !ok || in.err != nil || ctx.Err() != nil {
 			return false
 		}
-		switch strings.ToLower(strings.TrimSpace(in.text)) {
-		case "y", "yes", "д", "да":
+		if yes, _ := budgetAnswer(in.text); yes {
 			s.render.Printf("%s", s.dim(fmt.Sprintf("(continuing where it stopped, with another $%.2f)", limit)))
 			return true
 		}
 	}
 	return false
+}
+
+// budgetAnswer keeps live routing and the spending decision in sync without
+// extending the answers that can approve edits, commands or plans.
+func budgetAnswer(text string) (yes, recognized bool) {
+	text = strings.TrimSpace(text)
+	switch strings.ToLower(text) {
+	case "y", "yes", "д", "да":
+		return true, true
+	case "н", "нет":
+		return false, true
+	}
+	return false, isAnswer(text)
 }
 
 // sessionCodeSteps is a session code turn's step cap per round when --steps

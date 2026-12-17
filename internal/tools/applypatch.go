@@ -81,6 +81,9 @@ func planPatchSkipping(edits []PatchEdit) (order []string, before, after map[str
 			}
 			cur = string(data)
 			before[e.Path] = cur
+			// A skipped first block must still mark the path seen and
+			// preserve its contents if no later block changes this file.
+			after[e.Path] = cur
 			order = append(order, e.Path)
 		}
 		if e.Search == e.Replace {

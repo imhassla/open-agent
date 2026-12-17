@@ -30,18 +30,19 @@ type live struct {
 	term    *os.File
 	closing sync.Once
 
-	mu     sync.Mutex
-	edRows []string // the editor's latest drawing
-	edRow  int
-	edCol  int
-	status string   // the presenter's status line ("" when idle)
-	plan   []string // the turn's pinned plan
-	footer string   // the idle footer (session status)
-	answer chan inputLine
-	queue  []liveRequest // messages waiting for the turn to end
-	steer  []string      // messages for the running agent, not yet read
-	heard  []string      // steer messages the running turn has read (folded into its history)
-	wake   chan struct{}
+	mu           sync.Mutex
+	edRows       []string // the editor's latest drawing
+	edRow        int
+	edCol        int
+	status       string   // the presenter's status line ("" when idle)
+	plan         []string // the turn's pinned plan
+	footer       string   // the idle footer (session status)
+	answer       chan inputLine
+	acceptAnswer func(string) bool
+	queue        []liveRequest // messages waiting for the turn to end
+	steer        []string      // messages for the running agent, not yet read
+	heard        []string      // steer messages the running turn has read (folded into its history)
+	wake         chan struct{}
 }
 
 // liveRequest is one submitted input.
@@ -294,33 +295,37 @@ func (lv *live) route(res lineedit.Result) {
 	text := strings.TrimSpace(res.Text)
 	lv.mu.Lock()
 	// Tab queues a request even when its text looks like an approval.
-	if ch := lv.answer; ch != nil && !res.Queued && len(res.Images) == 0 && isAnswer(text) {
+	if ch := lv.answer; ch != nil && !res.Queued && len(res.Images) == 0 && lv.acceptAnswer(text) {
 		lv.answer = nil
 		lv.mu.Unlock()
 		fmt.Fprintln(os.Stderr, res.Text) // ends the prompt's line
 		ch <- inputLine{text: res.Text}
 		return
 	}
-	lv.mu.Unlock()
 	if text == "" && len(res.Images) == 0 {
+		lv.mu.Unlock()
 		return
 	}
 	s := lv.s
 	switch {
 	case !s.isBusy():
+		lv.mu.Unlock()
 		lv.enqueue(liveRequest{res: res})
 	case strings.HasPrefix(text, "/ask ") && len(res.Images) == 0:
+		lv.mu.Unlock()
 		// A side question does not wait for the turn (nor steer it).
 		lv.echo(res.Display)
 		go s.sideAsk(strings.TrimSpace(strings.TrimPrefix(text, "/ask")), true)
 	case res.Queued || s.orchestrating.Load() || strings.HasPrefix(text, "/") || len(res.Images) > 0:
+		lv.mu.Unlock()
 		lv.enqueue(liveRequest{res: res})
 	default:
-		lv.echo(res.Display)
-		fmt.Fprintln(os.Stderr, s.dim("  (sent to the running turn — the agent reads it before its next step)"))
-		lv.mu.Lock()
+		// Keep the busy check and append atomic with unreadSteer. Echo can
+		// block long enough for the main loop to finish the turn and sleep.
 		lv.steer = append(lv.steer, res.Text)
 		lv.mu.Unlock()
+		lv.echo(res.Display)
+		fmt.Fprintln(os.Stderr, s.dim("  (sent to the running turn — the agent reads it before its next step)"))
 	}
 }
 
@@ -438,10 +443,11 @@ func (lv *live) echo(display string) {
 
 // answerInput registers an approval prompt as the next input's destination;
 // done unregisters it (and ends the prompt's line if nothing answered it).
-func (lv *live) answerInput() (<-chan inputLine, func()) {
+func (lv *live) answerInput(accept func(string) bool) (<-chan inputLine, func()) {
 	ch := make(chan inputLine, 1)
 	lv.mu.Lock()
 	lv.answer = ch
+	lv.acceptAnswer = accept
 	lv.mu.Unlock()
 	lv.scr.Invalidate()
 	return ch, func() {
@@ -462,8 +468,12 @@ func (lv *live) answerInput() (<-chan inputLine, func()) {
 // pane's next input, or (classic prompt) the line pump after setting aside
 // lines typed during the turn.
 func (s *session) approvalInput() (<-chan inputLine, func()) {
+	return s.promptInput(isAnswer)
+}
+
+func (s *session) promptInput(accept func(string) bool) (<-chan inputLine, func()) {
 	if s.live != nil {
-		return s.live.answerInput()
+		return s.live.answerInput(accept)
 	}
 	s.holdTypeahead()
 	return s.lines, func() {}

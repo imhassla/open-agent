@@ -476,6 +476,7 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 		callOpts.PreferProvider = a.PreferProvider
 		resp, elapsed, err := a.chat(ctx, callOpts)
 		if err != nil {
+			a.chargeCutOff(resp, bud, step, elapsed)
 			var ae *llm.APIError
 			switch {
 			case errors.As(err, &ae) && ae.Kind == llm.ErrContextLength:
@@ -487,6 +488,7 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 				}
 				resp, elapsed, err = a.chat(ctx, callOpts)
 				if err != nil {
+					a.chargeCutOff(resp, bud, step, elapsed)
 					return a.partial("context_length", step), nil
 				}
 			case errors.As(err, &ae) && poisonedToolCall(ae) && a.poisonNudges < 1 && a.dropLastToolExchange():
@@ -507,7 +509,6 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 				// to act on. Only the caller's context counts: the HTTP client's own
 				// timeout also unwraps to DeadlineExceeded, and a hung provider is a
 				// failure to report, not the user pressing Ctrl-C.
-				a.chargeCutOff(resp, bud, step, elapsed)
 				if errors.Is(ctx.Err(), context.Canceled) {
 					return a.partial("interrupted", step), nil
 				}
@@ -529,13 +530,7 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 			continue
 		}
 
-		stepCost := resp.Usage.Cost
-		if stepCost == 0 {
-			stepCost = llm.CostUSD(a.Model, resp.Usage.PromptTokens, resp.Usage.CompletionTokens)
-		}
-		stepTokens := resp.Usage.EffectiveTotal()
-		a.TotalCost += stepCost
-		a.TotalTokens += stepTokens
+		stepCost := a.chargeUsage(resp, bud, step, elapsed)
 		// The prompt part of this step's real bill — the best estimate of the
 		// next step's prompt if that one is cut off mid-stream (chargeCutOff).
 		a.lastPromptTokens = resp.Usage.PromptTokens
@@ -544,12 +539,6 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 			a.PreferProvider = resp.Provider // where the freshest cache is (a fallback moves it)
 		}
 		a.lastPromptCost = max(stepCost-llm.CostUSD(a.Model, 0, resp.Usage.CompletionTokens), 0)
-		a.TotalCachedTokens += resp.Usage.CachedTokens()
-		bud.ChargeUsage(resp.Usage.PromptTokens, resp.Usage.CompletionTokens, resp.Usage.TotalTokens, stepCost)
-		a.emit(event.Event{Kind: "step", TaskID: a.Label, Model: a.Model, Step: step, Tokens: stepTokens,
-			PromptTokens: resp.Usage.PromptTokens, CompletionTokens: resp.Usage.CompletionTokens,
-			CachedTokens: resp.Usage.CachedTokens(), Cost: stepCost, Provider: resp.Provider,
-			ElapsedMS: elapsed.Milliseconds()})
 
 		if looped {
 			if r := a.onLoop(step); r != nil {
@@ -738,22 +727,42 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 	}
 }
 
-// chargeCutOff books an ESTIMATE for a generation canceled mid-stream (Ctrl-C):
-// the provider bills the prompt and every token generated before the
-// disconnect, but a cut stream never delivers its usage chunk, so these turns
-// used to cost $0 in /cost, the budget and the trace. Prompt: the previous
-// step's real prompt bill (same cached prefix); output: the received text at
-// ~4 chars/token. A cancel before any response arrived (resp == nil) books
-// nothing — the provider may not have started. The step event says it is an
-// estimate.
+// chargeUsage records the provider's bill even if the stream subsequently failed.
+func (a *Agent) chargeUsage(resp *llm.Response, bud *budget.Budget, step int, elapsed time.Duration) float64 {
+	stepCost := resp.Usage.Cost
+	if stepCost == 0 {
+		stepCost = llm.CostUSD(a.Model, resp.Usage.PromptTokens, resp.Usage.CompletionTokens)
+	}
+	stepTokens := resp.Usage.EffectiveTotal()
+	a.TotalCost += stepCost
+	a.TotalTokens += stepTokens
+	a.TotalCachedTokens += resp.Usage.CachedTokens()
+	bud.ChargeUsage(resp.Usage.PromptTokens, resp.Usage.CompletionTokens, resp.Usage.TotalTokens, stepCost)
+	a.emit(event.Event{Kind: "step", TaskID: a.Label, Model: a.Model, Step: step, Tokens: stepTokens,
+		PromptTokens: resp.Usage.PromptTokens, CompletionTokens: resp.Usage.CompletionTokens,
+		CachedTokens: resp.Usage.CachedTokens(), Cost: stepCost, Provider: resp.Provider,
+		ElapsedMS: elapsed.Milliseconds()})
+	return stepCost
+}
+
+// chargeCutOff estimates a generation interrupted before its usage chunk.
+// Reuse the last prompt bill for the cached prefix and approximate output at
+// four bytes per token. An empty stream alone is no evidence of generation.
 func (a *Agent) chargeCutOff(resp *llm.Response, bud *budget.Budget, step int, elapsed time.Duration) {
 	if resp == nil {
+		return
+	}
+	if resp.Usage.EffectiveTotal() > 0 || resp.Usage.Cost > 0 {
+		a.chargeUsage(resp, bud, step, elapsed)
 		return
 	}
 	m := resp.Message
 	chars := len(m.Content) + len(m.Reasoning)
 	for _, tc := range m.ToolCalls {
 		chars += len(tc.Function.Name) + len(tc.Function.Arguments)
+	}
+	if chars == 0 {
+		return
 	}
 	completion := chars/4 + 1
 	prompt, cost := a.lastPromptTokens, a.lastPromptCost
