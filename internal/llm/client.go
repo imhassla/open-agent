@@ -754,6 +754,23 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 	var thinking strings.Builder // kept only to bill an abandoned reply
 	looped := false
 
+	// Preserve visible text and usage for chargeCutOff, but never expose
+	// a failed generation's tool calls. Unseen retryable attempts are
+	// still discarded by ChatStream before retrying.
+	failed := func(ae *APIError) (*Response, bool, error) {
+		ae.Model = model
+		if ae.Retryable() {
+			c.markBadProvider(provider)
+		}
+		if !emitted && usage.EffectiveTotal() == 0 && usage.Cost == 0 {
+			return nil, emitted, ae
+		}
+		return &Response{
+			Message: Message{Role: "assistant", Content: content.String()},
+			Usage:   usage, Model: model, Provider: provider,
+		}, emitted, ae
+	}
+
 	done, malformed := false, false
 	sc := bufio.NewScanner(stream)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -787,12 +804,7 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 			provider = chunk.Provider
 		}
 		if chunk.Error != nil {
-			ae := classifyEmbedded(rawErrCode(chunk.Error.Code), chunk.Error.Message)
-			ae.Model = model
-			if ae.Retryable() {
-				c.markBadProvider(provider)
-			}
-			return nil, emitted, ae
+			return failed(classifyEmbedded(rawErrCode(chunk.Error.Code), chunk.Error.Message))
 		}
 		if len(chunk.Choices) == 0 {
 			continue
@@ -805,12 +817,7 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 			native = *ch.NativeFinish
 		}
 		if ae := choiceError(finish, ch.Error); ae != nil {
-			// The partial assembled so far belongs to a failed generation; drop it.
-			ae.Model = model
-			if ae.Retryable() {
-				c.markBadProvider(provider)
-			}
-			return nil, emitted, ae
+			return failed(ae)
 		}
 		// Only actual model output extends the idle timer. TCP packet
 		// boundaries, SSE comments and empty heartbeat deltas are irrelevant.

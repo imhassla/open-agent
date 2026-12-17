@@ -389,6 +389,26 @@ func ReadFileLines(path string, start, end int) (string, error) {
 	return strings.TrimRight(b.String(), "\n"), nil
 }
 
+// editMatches counts non-overlapping replacements for replace_all, but checks
+// every possible start for uniqueness: "aba" occurs twice in "ababa".
+// The second result describes ambiguity for a single replacement.
+func editMatches(text, search string) (int, string) {
+	first := strings.Index(text, search)
+	if first < 0 {
+		return 0, ""
+	}
+	end := first + len(search)
+	if n := 1 + strings.Count(text[end:], search); n > 1 {
+		return n, fmt.Sprintf("%d times", n)
+	}
+	// A second match can now only start inside the first one.
+	limit := min(len(text), end+len(search)-1)
+	if strings.Contains(text[first+1:limit], search) {
+		return 1, "multiple times"
+	}
+	return 1, ""
+}
+
 // EditFile replaces oldStr with newStr in the file. When replaceAll is false it
 // requires oldStr to occur exactly once (errors on 0 or >1 matches) so edits are
 // unambiguous; with replaceAll it replaces every occurrence.
@@ -421,7 +441,7 @@ func editPlan(path, oldStr, newStr string, replaceAll bool) (before, after strin
 		return "", "", 0, "", rerr
 	}
 	before = string(data)
-	n = strings.Count(before, oldStr)
+	n, ambiguity := editMatches(before, oldStr)
 	switch {
 	case n == 0:
 		out, how, ok, hint := looseReplace(before, oldStr, newStr)
@@ -432,8 +452,8 @@ func editPlan(path, oldStr, newStr string, replaceAll bool) (before, after strin
 			return "", "", 0, "", fmt.Errorf("old_string and new_string differ only in whitespace the file does not have, so nothing would change in %s", path)
 		}
 		return before, out, 1, how, nil
-	case n > 1 && !replaceAll:
-		return "", "", 0, "", fmt.Errorf("old_string occurs %d times in %s; add surrounding context to make it unique, or set replace_all=true", n, path)
+	case ambiguity != "" && !replaceAll:
+		return "", "", 0, "", fmt.Errorf("old_string occurs %s in %s; add surrounding context to make it unique, or set replace_all=true", ambiguity, path)
 	}
 	if replaceAll {
 		after = strings.ReplaceAll(before, oldStr, newStr)

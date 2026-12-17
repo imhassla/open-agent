@@ -94,6 +94,10 @@ type session struct {
 	sideMu     sync.Mutex
 	sideTokens int
 	sideCost   float64
+	sideCtx    context.Context
+	sideCancel context.CancelFunc
+	sideActive int
+	sideDone   chan struct{}
 }
 
 // dim wraps s with the ANSI dim sequence only when color is enabled (interactive
@@ -567,6 +571,7 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 			in, ok = s.nextLine()
 		}
 		if !ok || in.err != nil { // EOF / Ctrl-D / read error → end the session
+			s.stopSideAsks()
 			fmt.Println()
 			break
 		}
@@ -1666,6 +1671,53 @@ func askApproval(ctx context.Context, lines <-chan inputLine) approval {
 // sideAskMaxCost caps one /ask answer.
 const sideAskMaxCost = 0.05
 
+// sideContextLocked is shared by all background questions. Hold sideMu.
+func (s *session) sideContextLocked() context.Context {
+	if s.sideCtx == nil {
+		s.sideCtx, s.sideCancel = context.WithCancel(context.Background())
+	}
+	return s.sideCtx
+}
+
+// Register before launching so exit cannot miss a queued goroutine.
+func (s *session) startSideAsk(question string) {
+	s.sideMu.Lock()
+	defer s.sideMu.Unlock()
+	if s.sideContextLocked().Err() != nil {
+		return
+	}
+	if s.sideActive == 0 {
+		s.sideDone = make(chan struct{})
+	}
+	s.sideActive++
+	go func() {
+		s.sideAsk(question, true)
+		s.sideMu.Lock()
+		s.sideActive--
+		if s.sideActive == 0 {
+			close(s.sideDone)
+		}
+		s.sideMu.Unlock()
+	}()
+}
+
+// Cancel all /ask calls together. Give interrupted workers a single shared
+// grace period to report their usage, even if a client ignores cancellation.
+func (s *session) stopSideAsks() {
+	s.sideMu.Lock()
+	s.sideContextLocked()
+	s.sideCancel()
+	done := s.sideDone
+	s.sideMu.Unlock()
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	s.collectSideSpend()
+}
+
 // sideAsk answers a side question (/ask) outside the project's dialog: a
 // fresh ask worker without the transcript, whose exchange is not folded into
 // it and leaves a carried turn as it was. concurrent = a turn is running: the
@@ -1686,7 +1738,10 @@ func (s *session) sideAsk(question string, concurrent bool) {
 	var ctx context.Context
 	var done func()
 	if concurrent {
-		ctx, done = context.WithTimeout(context.Background(), 5*time.Minute)
+		s.sideMu.Lock()
+		parent := s.sideContextLocked()
+		s.sideMu.Unlock()
+		ctx, done = context.WithTimeout(parent, 5*time.Minute)
 	} else {
 		ctx, done = s.turnContext()
 		defer s.beginTurn()()
@@ -1698,6 +1753,9 @@ func (s *session) sideAsk(question string, concurrent bool) {
 	s.sideTokens += w.TotalTokens
 	s.sideCost += w.TotalCost
 	s.sideMu.Unlock()
+	if concurrent && ctx.Err() == context.Canceled {
+		return
+	}
 	if !concurrent {
 		s.collectSideSpend()
 	}
@@ -1740,6 +1798,7 @@ func (s *session) slash(line string) bool {
 	arg := strings.TrimSpace(strings.TrimPrefix(line, cmd))
 	switch cmd {
 	case "/exit", "/quit", "/q":
+		s.stopSideAsks()
 		return true
 	case "/help", "/?":
 		printSessionHelp(s.editor != nil, s.live != nil)

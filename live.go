@@ -315,7 +315,7 @@ func (lv *live) route(res lineedit.Result) {
 		lv.mu.Unlock()
 		// A side question does not wait for the turn (nor steer it).
 		lv.echo(res.Display)
-		go s.sideAsk(strings.TrimSpace(strings.TrimPrefix(text, "/ask")), true)
+		s.startSideAsk(strings.TrimSpace(strings.TrimPrefix(text, "/ask")))
 	case res.Queued || s.orchestrating.Load() || strings.HasPrefix(text, "/") || len(res.Images) > 0:
 		lv.mu.Unlock()
 		lv.enqueue(liveRequest{res: res})

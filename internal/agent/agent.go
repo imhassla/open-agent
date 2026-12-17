@@ -9,6 +9,7 @@ import (
 	"hash/fnv"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -576,8 +577,8 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 				a.emit(event.Event{Kind: "task", TaskID: a.Label, Model: a.Model, Text: "dsml-tool-calls"})
 			}
 		}
-		sanitizeToolCallArgs(&msg)
 		a.msgs = append(a.msgs, msg)
+		sanitizeToolCallArgs(&a.msgs[len(a.msgs)-1])
 		if strings.TrimSpace(msg.Content) != "" {
 			// Display marker: the model said something here. The terminal UI
 			// ends an "Explored" batch at it, and a replay of the trace must see
@@ -1121,7 +1122,7 @@ func (a *Agent) dispatchCall(ctx context.Context, tc llm.ToolCall, run *toolRun)
 		if err := json.Unmarshal([]byte(s), &args); err != nil {
 			msg := fmt.Sprintf("ERROR: could not parse arguments JSON: %v", err)
 			fail(tc.Function.Name+" ERROR: bad arguments JSON", msg)
-			return reply(msg)
+			return reply(a.guardResult(tc.Function.Name, tc.Function.Arguments, msg))
 		}
 	}
 
@@ -1548,15 +1549,18 @@ func (a *Agent) salvageNoSummary(r *Result) {
 // the malformed assistant message would stay in the conversation and some
 // providers then 400 EVERY subsequent request ("invalid request error") — a
 // dead run at the very next step (observed twice in the field with
-// qwen3-coder-next). Dispatch still sees the ORIGINAL string (it reads the
-// response object, not history), so the model still gets the corrective
-// parse-error reply.
+// qwen3-coder-next). Dispatch still sees the original string, so the model
+// gets the corrective parse-error reply.
 func sanitizeToolCallArgs(msg *llm.Message) {
 	repaired := false
 	for i, tc := range msg.ToolCalls {
 		raw := strings.TrimSpace(tc.Function.Arguments)
 		if raw == "" || json.Valid([]byte(raw)) {
 			continue
+		}
+		if !repaired {
+			// The stored message shares its call slice with the pending dispatch.
+			msg.ToolCalls = slices.Clone(msg.ToolCalls)
 		}
 		fixed, _ := json.Marshal(map[string]string{"_malformed_args": truncate(raw, 400)})
 		msg.ToolCalls[i].Function.Arguments = string(fixed)

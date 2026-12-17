@@ -95,7 +95,7 @@ func planPatchSkipping(edits []PatchEdit) (order []string, before, after map[str
 			}
 			return nil, nil, nil, nil, fmt.Errorf("edit %d: %w (nothing was written)", i+1, missError("search text", e.Path, closestLineHint(cur, strings.Split(e.Search, "\n"))))
 		}
-		switch n := strings.Count(cur, e.Search); {
+		switch n, ambiguity := editMatches(cur, e.Search); {
 		case n == 0:
 			out, _, ok, hint := looseReplace(cur, e.Search, e.Replace)
 			if !ok {
@@ -113,8 +113,8 @@ func planPatchSkipping(edits []PatchEdit) (order []string, before, after map[str
 			}
 			after[e.Path] = out
 			continue
-		case n > 1:
-			return nil, nil, nil, nil, fmt.Errorf("edit %d: search text occurs %d times in %s; add surrounding context to make it unique (nothing was written)", i+1, n, e.Path)
+		case ambiguity != "":
+			return nil, nil, nil, nil, fmt.Errorf("edit %d: search text occurs %s in %s; add surrounding context to make it unique (nothing was written)", i+1, ambiguity, e.Path)
 		}
 		after[e.Path] = strings.Replace(cur, e.Search, e.Replace, 1)
 	}
