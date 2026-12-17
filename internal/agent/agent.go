@@ -631,20 +631,28 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 			// A final_answer with an empty answer (missing/mistyped key, empty string)
 			// is a malformed finish, not a result: answer the tool call with an error
 			// and keep looping (once) so the model can re-emit its actual answer.
-			if strings.TrimSpace(final) == "" && a.emptyNudges < 1 {
-				a.emptyNudges++
-				for _, tc := range msg.ToolCalls {
-					a.msgs = append(a.msgs, llm.Message{
-						Role: "tool", ToolCallID: tc.ID, Name: tc.Function.Name,
-						Content: "ERROR: final_answer got an empty 'answer' — call it again with the full answer text in the 'answer' string argument",
-					})
-				}
-				continue
+			retry := strings.TrimSpace(final) == "" && a.emptyNudges < 1
+			ack := "ok"
+			if retry {
+				ack = "ERROR: final_answer got an empty 'answer' — call it again with the full answer text in the 'answer' string argument"
 			}
-			for _, tc := range msg.ToolCalls {
-				a.msgs = append(a.msgs, llm.Message{
-					Role: "tool", ToolCallID: tc.ID, Name: tc.Function.Name, Content: "ok",
-				})
+			// Only final_answer gets the acknowledgement. A batched todo_write
+			// still updates the plan and must leave a restorable tool result.
+			results, alias := a.dispatchAll(ctx, msg.ToolCalls)
+			for i := range results {
+				if results[i].Name == "final_answer" {
+					results[i].Content = ack
+					continue
+				}
+				a.toolResultsThisSend++
+				if alias[i] == i && strings.HasPrefix(results[i].Content, "ERROR:") {
+					a.ToolErrors = append(a.ToolErrors, results[i].Content)
+				}
+			}
+			a.msgs = append(a.msgs, results...)
+			if retry {
+				a.emptyNudges++
+				continue
 			}
 			// Tool results are appended above (history must stay valid) BEFORE the
 			// apply nudge, so a no-apply finish is re-prompted rather than accepted.
@@ -981,7 +989,8 @@ type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
-// dispatchAll runs one step's tool calls concurrently, preserving order. Calls
+// dispatchAll runs one step's tool calls concurrently except for ordered
+// plan updates, preserving result order. Calls
 // that are identical within the step (same tool, same canonical arguments) run
 // ONCE and share the result under each call's own id: cheap workers emit the
 // same lookup twice in parallel (observed: deepseek issuing wordcraft
@@ -999,6 +1008,12 @@ func (a *Agent) dispatchAll(ctx context.Context, calls []llm.ToolCall) ([]llm.Me
 		// has seen the results of that work.
 		if tc.Function.Name == "final_answer" {
 			results[i] = llm.Message{Role: "tool", ToolCallID: tc.ID, Name: tc.Function.Name, Content: premature}
+			continue
+		}
+		// Plan updates replace each other. Apply them in transcript order
+		// so the live plan agrees with the last result on resume.
+		if tc.Function.Name == "todo_write" {
+			results[i] = a.dispatch(ctx, tc)
 			continue
 		}
 		wg.Add(1)
@@ -1039,9 +1054,19 @@ const premature = "not accepted yet: the other tool calls in this step were run 
 // whitespace don't matter); unparseable arguments compare as raw text.
 func dedupeToolCalls(calls []llm.ToolCall) []int {
 	alias := make([]int, len(calls))
+	if len(calls) < 2 {
+		return alias
+	}
 	first := make(map[string]int, len(calls))
+	var lastPlan string
 	for i, tc := range calls {
 		key := tc.Function.Name + "\x00" + canonicalArgs(tc.Function.Arguments)
+		if tc.Function.Name == "todo_write" && key != lastPlan {
+			// A -> B -> A must restore A. Only collapse a repeated plan
+			// if no other plan update intervened.
+			delete(first, lastPlan)
+			lastPlan = key
+		}
 		if j, ok := first[key]; ok {
 			alias[i] = j
 			continue
@@ -1186,6 +1211,11 @@ func (a *Agent) dispatchCall(ctx context.Context, tc llm.ToolCall, run *toolRun)
 		rendered := renderTodos(items)
 		run.note, run.output = fmt.Sprintf("todo_write ok %d items", len(items)), rendered
 		out, _ := a.noteRepeat("todo_write", tc.Function.Arguments, rendered)
+		// LoadHistory restores the last successful plan from the result.
+		// Keep the loop guard, but never replace a plan with its suppression stub.
+		if !strings.HasPrefix(out, rendered) {
+			return reply(rendered)
+		}
 		return reply(out)
 	}
 

@@ -20,7 +20,7 @@ func ReplaceGoFunc(path, name, newSrc string) (string, error) {
 	if err := ConfineWrite(path); err != nil {
 		return "", err
 	}
-	src, err := os.ReadFile(path)
+	src, err := readRegularFile(path)
 	if err != nil {
 		// Same policy as edit_file: a mutating tool never redirects to a
 		// near-match, but the error names the candidates for an instant retry.
@@ -79,7 +79,7 @@ func ReplaceGoFunc(path, name, newSrc string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("replacement produces invalid Go (nothing written): %v", err)
 	}
-	if err := os.WriteFile(path, formatted, 0o644); err != nil {
+	if err := writeRegularFile(path, formatted); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("replaced %s in %s (%d → %d bytes)", name, path, to-from, len(strings.TrimSpace(newSrc))), nil

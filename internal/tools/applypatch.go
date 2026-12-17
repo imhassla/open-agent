@@ -68,7 +68,7 @@ func planPatchSkipping(edits []PatchEdit) (order []string, before, after map[str
 		}
 		cur, seen := after[e.Path]
 		if !seen {
-			data, rerr := os.ReadFile(e.Path)
+			data, rerr := readRegularFile(e.Path)
 			if rerr != nil {
 				// Same recovery posture as editPlan: suggest near-matches but never
 				// silently patch a different file than the one named.
@@ -136,7 +136,7 @@ func ApplyPatch(edits []PatchEdit) (string, error) {
 		if after[p] == before[p] {
 			continue // a chain that nets to zero must not touch disk (mtime bumps poke watchers)
 		}
-		if err := os.WriteFile(p, []byte(after[p]), 0o644); err != nil {
+		if err := writeRegularFile(p, []byte(after[p])); err != nil {
 			return "", fmt.Errorf("writing %s: %w (earlier files in this patch WERE written — re-read them before retrying)", p, err)
 		}
 	}

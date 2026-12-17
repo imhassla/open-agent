@@ -1311,17 +1311,24 @@ func (s *session) converseRound(ctx context.Context, role orchestrator.Role, lin
 			}
 		}
 	}
+	// Search and other in-tool calls charge only the round's shared budget.
+	// Include them before deciding to continue and before foldHistory saves
+	// the session, even if a later model request failed.
+	tokens, cost := oneShotTotals(w, w.Budget)
+	s.tokens += tokens
+	s.cost += cost
+	s.deps.Tlog.Record(telemetry.Record{
+		Kind: string(role), Task: truncate(line, 200), Model: w.Model,
+		Steps: w.StepsTaken, Tokens: tokens, Cost: cost, CachedTokens: w.TotalCachedTokens,
+		PromptTokens: int(w.Budget.PromptTokens()), CompletionTokens: int(w.Budget.CompletionTokens()),
+		OK: rerr == nil, Err: errStr(rerr), ToolErrors: w.ToolErrors,
+	})
 	if rerr != nil {
 		s.render.Printf("error: %v", rerr)
-		// Charge the turn's spend BEFORE folding: foldHistory persists the
-		// session, so a restart with --continue must restore this turn's cost.
-		s.tokens += w.TotalTokens
-		s.cost += w.TotalCost
 		// Record the interrupted/failed turn in the transcript so a follow-up
 		// ("continue…") has context. Without this the turn vanished and the next
 		// message hit a worker with no memory of it — producing a do-nothing stub.
 		s.foldHistory(line, fmt.Sprintf("(this turn did not complete: %s — its work above may be partial)", truncate(rerr.Error(), 120)), w.SkillHistory()...)
-		s.deps.Tlog.Record(telemetry.Record{Kind: string(role), Task: truncate(line, 200), Model: w.Model, OK: false, Err: rerr.Error(), ToolErrors: w.ToolErrors})
 		if s.autoContinueRounds() == autoContinueNoLimit && s.shouldAutoContinue(ctx, role, nil, len(w.ToolErrors), round, s.cost-chainStart) {
 			s.render.Printf("%s", s.dim(fmt.Sprintf("(nolim: the round failed — trying again, round %d; Ctrl-C stops it)", round+2)))
 			return true
@@ -1339,7 +1346,7 @@ func (s *session) converseRound(ctx context.Context, role orchestrator.Role, lin
 	// An interrupted/partial turn (Ctrl-C, budget, length) is folded with a
 	// marker so the next turn knows it was cut short and can resume deliberately.
 	answer := res.Answer
-	auto := s.shouldAutoContinue(ctx, role, res, len(w.ToolErrors), round, s.cost+w.TotalCost-chainStart)
+	auto := s.shouldAutoContinue(ctx, role, res, len(w.ToolErrors), round, s.cost-chainStart)
 	if auto {
 		if s.autoContinueRounds() == autoContinueNoLimit {
 			s.render.Printf("%s", s.dim(fmt.Sprintf("(nolim: round %d stopped (%s) before the task was done — continuing on its own; Ctrl-C stops it)", round+1, res.StopReason)))
@@ -1371,16 +1378,7 @@ func (s *session) converseRound(ctx context.Context, role orchestrator.Role, lin
 			answer += fmt.Sprintf("\n\n(note: this turn stopped early (%s); its work may be incomplete)", reason)
 		}
 	}
-	// Charge the turn's spend BEFORE folding: foldHistory persists the session,
-	// so a restart with --continue must restore this turn's cost (and /cost must
-	// include it).
-	s.tokens += w.TotalTokens
-	s.cost += w.TotalCost
 	s.foldHistory(line, answer, w.SkillHistory()...)
-	s.deps.Tlog.Record(telemetry.Record{
-		Kind: string(role), Task: truncate(line, 200), Model: w.Model,
-		Steps: res.Steps, Tokens: w.TotalTokens, Cost: w.TotalCost, OK: true, ToolErrors: w.ToolErrors,
-	})
 	// Re-check after the fold: compacting the history charges the session,
 	// and a round whose remaining cap is spent would run unbounded (a budget
 	// of <= 0 means no cap). Esc during the fold stops here too.
@@ -1765,9 +1763,10 @@ func (s *session) sideAsk(question string, concurrent bool) {
 	}
 	defer done()
 	res, err := w.Send(ctx, question)
+	tokens, cost := oneShotTotals(w, w.Budget)
 	s.sideMu.Lock()
-	s.sideTokens += w.TotalTokens
-	s.sideCost += w.TotalCost
+	s.sideTokens += tokens
+	s.sideCost += cost
 	s.sideMu.Unlock()
 	if concurrent && ctx.Err() == context.Canceled {
 		return

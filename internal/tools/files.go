@@ -3,6 +3,7 @@ package tools
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -55,7 +56,7 @@ func checkShadowPackage(path, content string) error {
 		up = parent
 		files, _ := filepath.Glob(filepath.Join(up, "*.go"))
 		for _, f := range files {
-			src, err := os.ReadFile(f)
+			src, err := readRegularFile(f)
 			if err != nil {
 				continue
 			}
@@ -130,7 +131,7 @@ func FindShadowPackages(root string) []string {
 		}
 		files, _ := filepath.Glob(filepath.Join(p, "*.go"))
 		for _, f := range files {
-			src, rerr := os.ReadFile(f)
+			src, rerr := readRegularFile(f)
 			if rerr != nil {
 				continue
 			}
@@ -242,25 +243,30 @@ const (
 // openRegularFile rejects devices and pipes before opening them. A directory
 // walker can supply its entry to avoid another path lookup for regular files.
 func openRegularFile(path string, entry fs.DirEntry) (*os.File, int64, error) {
+	return openRegularFileWithFlags(path, entry, regularReadFlags)
+}
+
+func openRegularFileWithFlags(path string, entry fs.DirEntry, flags int) (*os.File, int64, error) {
 	var mode fs.FileMode
 	if entry != nil && entry.Type()&os.ModeSymlink == 0 {
 		mode = entry.Type()
 	} else {
 		info, err := os.Stat(path)
-		if err != nil {
+		if err == nil {
+			mode = info.Mode()
+		} else if flags&os.O_CREATE == 0 || !os.IsNotExist(err) {
 			return nil, 0, err
 		}
-		mode = info.Mode()
 	}
 	if !mode.IsRegular() {
 		return nil, 0, fmt.Errorf("%s is not a regular file", path)
 	}
-	f, err := os.OpenFile(path, regularReadFlags, 0)
+	f, err := os.OpenFile(path, flags, 0o644)
 	if err != nil {
 		return nil, 0, err
 	}
-	// Check the actual descriptor before reading: even a nonblocking open
-	// can lead to a blocking Go Read if a FIFO replaced the path.
+	// Check the descriptor before reading or truncating: a FIFO may have
+	// replaced the path since the initial check.
 	info, err := f.Stat()
 	if err == nil && !info.Mode().IsRegular() {
 		err = fmt.Errorf("%s is not a regular file", path)
@@ -270,6 +276,20 @@ func openRegularFile(path string, entry fs.DirEntry) (*os.File, int64, error) {
 		return nil, 0, err
 	}
 	return f, info.Size(), nil
+}
+
+func writeRegularFile(path string, data []byte) error {
+	f, _, err := openRegularFileWithFlags(path, nil, regularWriteFlags)
+	if err != nil {
+		return err
+	}
+	if err = f.Truncate(0); err == nil {
+		_, err = f.Write(data)
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	return err
 }
 
 func readRegularFile(path string) ([]byte, error) {
@@ -394,11 +414,11 @@ func outlineAfter(s string, after int) string {
 // numbering and a header carrying the total line count so the caller can page.
 // start<=0 defaults to 1; end<=0 or past EOF defaults to the last line.
 func ReadFileLines(path string, start, end int) (string, error) {
-	data, err := readRegularFile(path)
+	f, size, err := openRegularFile(path, nil)
 	if err != nil && os.IsNotExist(err) {
 		if matches := resolveNear(path); len(matches) == 1 {
 			path = matches[0] // unambiguous — the header below shows the real path
-			data, err = readRegularFile(path)
+			f, size, err = openRegularFile(path, nil)
 		} else if len(matches) > 1 {
 			return "", fmt.Errorf("%s", notFoundHint(path, matches))
 		}
@@ -406,14 +426,11 @@ func ReadFileLines(path string, start, end int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// Count the full file for the header without allocating a string
-	// and a slice entry for every line outside the requested range.
-	total := bytes.Count(data, []byte("\n"))
-	if len(data) > 0 && data[len(data)-1] != '\n' {
-		total++
-	}
-	if start <= 0 {
-		start = 1
+	defer f.Close()
+	start = max(start, 1)
+	data, total, err := readWindow(f, size, start, end)
+	if err != nil {
+		return "", err
 	}
 	if end <= 0 || end > total {
 		end = total
@@ -426,9 +443,6 @@ func ReadFileLines(path string, start, end int) (string, error) {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "# %s (lines %d-%d of %d)\n", path, start, end, total)
-	for i := 1; i < start; i++ {
-		data = data[bytes.IndexByte(data, '\n')+1:]
-	}
 	for i := start; i <= end; i++ {
 		line, rest, _ := bytes.Cut(data, []byte("\n"))
 		data = rest
@@ -441,6 +455,52 @@ func ReadFileLines(path string, start, end int) (string, error) {
 		}
 	}
 	return strings.TrimRight(b.String(), "\n"), nil
+}
+
+// readWindow counts every line for the header, but only buffers the requested
+// window. Keep the complete line crossing the output limit for exact paging.
+func readWindow(r io.Reader, size int64, start, end int) ([]byte, int, error) {
+	buf := make([]byte, min(max(size, 512), 64<<10))
+	var data []byte
+	total := 0
+	partial, done := false, false
+	for {
+		n, err := r.Read(buf)
+		if n > 0 {
+			block := buf[:n]
+			partial = block[n-1] != '\n'
+			line := total + 1
+			total += bytes.Count(block, []byte("\n"))
+			if !done && total+1 >= start && (end <= 0 || line <= end) {
+				for ; line < start; line++ {
+					block = block[bytes.IndexByte(block, '\n')+1:]
+				}
+				for len(block) > 0 {
+					i := bytes.IndexByte(block, '\n')
+					if i < 0 {
+						data = append(data, block...)
+						break
+					}
+					data = append(data, block[:i+1]...)
+					block = block[i+1:]
+					if line == end || len(data) >= rangeMaxChars {
+						done = true
+						break
+					}
+					line++
+				}
+			}
+		}
+		if err == io.EOF {
+			if partial {
+				total++
+			}
+			return data, total, nil
+		}
+		if err != nil {
+			return nil, 0, err
+		}
+	}
 }
 
 // editMatches counts non-overlapping replacements for replace_all, but checks
@@ -483,7 +543,7 @@ func editPlan(path, oldStr, newStr string, replaceAll bool) (before, after strin
 	if oldStr == newStr {
 		return "", "", 0, "", fmt.Errorf("old_string and new_string are identical")
 	}
-	data, rerr := os.ReadFile(path)
+	data, rerr := readRegularFile(path)
 	if rerr != nil {
 		// Suggest near-matches but NEVER silently edit a different file than the
 		// one named — an edit must stay exactly where the model pointed it.
@@ -522,7 +582,7 @@ func EditFile(path, oldStr, newStr string, replaceAll bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(path, []byte(after), 0o644); err != nil {
+	if err := writeRegularFile(path, []byte(after)); err != nil {
 		return "", err
 	}
 	if note != "" {
@@ -569,7 +629,7 @@ func CheckShrink(path, content string) error {
 	if ConfineWrite(path) != nil {
 		return nil // WriteFile reports the guardrail itself
 	}
-	data, err := os.ReadFile(path)
+	data, err := readRegularFile(path)
 	if err != nil {
 		return nil // new file (or unreadable: WriteFile reports that)
 	}
@@ -602,7 +662,7 @@ func WriteFilePreview(path, content string) (before, after string, isNew bool, e
 	if err := ConfineWrite(path); err != nil {
 		return "", "", false, err
 	}
-	data, rerr := os.ReadFile(path)
+	data, rerr := readRegularFile(path)
 	if rerr != nil {
 		if os.IsNotExist(rerr) {
 			return "", content, true, nil
@@ -619,7 +679,7 @@ func AppendFile(path, content string) (string, error) {
 	if err := ConfineWrite(path); err != nil {
 		return "", err
 	}
-	data, err := os.ReadFile(path)
+	data, err := readRegularFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		return "", err
 	}
@@ -642,7 +702,7 @@ func WriteFile(path, content string) (string, error) {
 			return "", err
 		}
 	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+	if err := writeRegularFile(path, []byte(content)); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("wrote %d bytes to %s", len(content), path), nil
