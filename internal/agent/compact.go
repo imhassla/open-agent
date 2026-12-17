@@ -72,13 +72,22 @@ func (a *Agent) compact(ctx context.Context, bud *budget.Budget) error {
 	// interleaved-thinking replay, see internal/llm/reasoning.go) are dropped
 	// for the summarized turns. That is acceptable: replay matters most for the
 	// live tool-calling tail, which is kept verbatim.
-	// The user's request for this Send stays verbatim: summarized, the goal
-	// blurs a little more with every compaction of a long run.
+	// Preserve the latest matching request, including image-only turns.
+	// A repeated prompt can carry a different attachment each time. If the
+	// current request is already in the tail, keep no older copy of it.
 	var task *llm.Message
+	for i := len(a.msgs) - 1; i >= head; i-- {
+		m := &a.msgs[i]
+		if m.Role == "user" && m.Content == a.sendInput {
+			if i < keepFrom {
+				task = m
+			}
+			break
+		}
+	}
 	var sb strings.Builder
 	for i, m := range middle {
-		if task == nil && m.Role == "user" && a.sendInput != "" && m.Content == a.sendInput {
-			task = &middle[i]
+		if &middle[i] == task {
 			continue
 		}
 		content := m.Content

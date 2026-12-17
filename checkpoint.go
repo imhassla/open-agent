@@ -29,6 +29,12 @@ type checkpoint struct {
 	tokens   int
 	cost     float64
 	label    string
+
+	// Tool results are valid only when files and dialog rewind together.
+	carry       []llm.Message
+	carryRole   orchestrator.Role
+	carryReason string
+	carryModel  string
 }
 
 // checkpointStore is a SHADOW git repo (its .git lives under ~/.open-agent,

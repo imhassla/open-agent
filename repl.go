@@ -47,7 +47,7 @@ type session struct {
 	// carry is the FULL transcript (tool calls + results) of the last turn when
 	// it was cut short (step/cost cap, error, Ctrl-C); the next turn of the same
 	// role continues from it instead of from the folded dialog, so it does not
-	// re-read every file. Any other turn, /reset or /rewind drops it.
+	// re-read every file. A full rewind restores the checkpoint's carry.
 	carry       []llm.Message
 	carryRole   orchestrator.Role
 	carryReason string            // why the carried turn stopped (agent.ContinuationNoteFor)
@@ -791,6 +791,7 @@ func (s *session) recordCheckpoint(turn int, sha, label string) {
 	s.checkpoints = append(s.checkpoints, checkpoint{
 		turn: turn, sha: sha, label: label, tokens: s.tokens, cost: s.cost,
 		history: cloneHistory(s.history), goal: s.goal, lastRole: s.lastRole,
+		carry: cloneHistory(s.carry), carryRole: s.carryRole, carryReason: s.carryReason, carryModel: s.carryModel,
 	})
 }
 
@@ -804,7 +805,7 @@ func cloneHistory(h []llm.Message) []llm.Message {
 }
 
 // checkpointTurn snapshots the tree + transcript position BEFORE a turn runs, so
-// /rewind can undo that turn's file edits and conversation. Bounded to ~100.
+// /rewind can undo that turn's file edits and conversation.
 func (s *session) checkpointTurn() {
 	if s.cpStore == nil || !s.cpStore.enabled {
 		return
@@ -815,8 +816,7 @@ func (s *session) checkpointTurn() {
 		return
 	}
 	// NOT front-trimmed: turn number must equal the slice index so /rewind <n>
-	// maps to s.checkpoints[n]. Each entry is tiny; the shadow repo is the real
-	// storage. (A trim would desync the turn→index mapping.)
+	// maps to s.checkpoints[n].
 	s.recordCheckpoint(n, sha, fmt.Sprintf("turn %d", n))
 }
 
@@ -878,16 +878,19 @@ func (s *session) rewind(arg string) {
 		s.warmModel, s.warmProvider = "", ""
 		// Spend is NOT rewound: the tokens were paid for whatever is undone.
 	}
-	// A carried transcript describes files and dialog that were just rewound.
-	s.dropCarry()
+	if axis == "both" {
+		s.carry = cloneHistory(cp.carry)
+		s.carryRole, s.carryReason, s.carryModel = cp.carryRole, cp.carryReason, cp.carryModel
+		// Both axes were undone. Release the discarded transcripts too.
+		clear(s.checkpoints[n+1:])
+		s.checkpoints = s.checkpoints[:n+1]
+	} else {
+		// Neither transcript is reliable when only files or dialog changed.
+		// Keep the checkpoint list so the other axis can still be restored.
+		s.dropCarry()
+	}
 	_ = saveSession(s)
 	s.reconcileSkillMounts()
-	// A FULL rewind discards later turns (they're undone on both axes); a
-	// single-axis rewind leaves the checkpoint list intact so the other axis can
-	// still be rewound to a later turn.
-	if axis == "both" {
-		s.checkpoints = s.checkpoints[:n+1]
-	}
 	switch axis {
 	case "code":
 		fmt.Fprintf(os.Stderr, "rewound FILES to before turn %d (conversation kept)\n", n)

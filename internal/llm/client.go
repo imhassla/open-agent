@@ -739,6 +739,9 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 		ToolCall
 		args strings.Builder
 	}
+	conflicts := func(prev, next string) bool {
+		return next != "" && prev != "" && prev != next
+	}
 	toolAcc := map[int]*partialCall{}
 	var rAcc reasoningAcc
 	captureReasoning := !reasoningReplayDisabled() // kill-switch stops capture too
@@ -859,8 +862,14 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 		}
 		for _, tc := range ch.Delta.ToolCalls {
 			acc, ok := toolAcc[tc.Index]
+			// Never splice one call's arguments into a different tool.
+			// Repeated metadata is fine, but an index has one identity.
+			if tc.Index < 0 || (ok && (conflicts(acc.ID, tc.ID) ||
+				conflicts(acc.Type, tc.Type) || conflicts(acc.Function.Name, tc.Function.Name))) {
+				return failed(&APIError{Kind: ErrServer, Status: http.StatusOK, Body: "invalid tool call index or conflicting stream metadata"})
+			}
 			if !ok {
-				acc = &partialCall{ToolCall: ToolCall{Type: "function"}}
+				acc = &partialCall{}
 				toolAcc[tc.Index] = acc
 			}
 			if tc.ID != "" {
@@ -887,6 +896,9 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 	var toolCalls []ToolCall
 	for _, idx := range indices {
 		acc := toolAcc[idx]
+		if acc.Type == "" {
+			acc.Type = "function"
+		}
 		acc.Function.Arguments = acc.args.String()
 		toolCalls = append(toolCalls, acc.ToolCall)
 	}

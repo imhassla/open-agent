@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"fmt"
 	"io/fs"
 	"os"
@@ -238,6 +239,53 @@ const (
 	rangeMaxChars        = 60000
 )
 
+// openRegularFile rejects devices and pipes before opening them. A directory
+// walker can supply its entry to avoid another path lookup for regular files.
+func openRegularFile(path string, entry fs.DirEntry) (*os.File, int64, error) {
+	var mode fs.FileMode
+	if entry != nil && entry.Type()&os.ModeSymlink == 0 {
+		mode = entry.Type()
+	} else {
+		info, err := os.Stat(path)
+		if err != nil {
+			return nil, 0, err
+		}
+		mode = info.Mode()
+	}
+	if !mode.IsRegular() {
+		return nil, 0, fmt.Errorf("%s is not a regular file", path)
+	}
+	f, err := os.OpenFile(path, regularReadFlags, 0)
+	if err != nil {
+		return nil, 0, err
+	}
+	// Check the actual descriptor before reading: even a nonblocking open
+	// can lead to a blocking Go Read if a FIFO replaced the path.
+	info, err := f.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = fmt.Errorf("%s is not a regular file", path)
+	}
+	if err != nil {
+		f.Close()
+		return nil, 0, err
+	}
+	return f, info.Size(), nil
+}
+
+func readRegularFile(path string) ([]byte, error) {
+	f, size, err := openRegularFile(path, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	// Reserve room for the EOF probe without trusting an arbitrary
+	// file size (e.g. sparse files). Larger files grow as they are read.
+	var buf bytes.Buffer
+	buf.Grow(int(min(max(size, 0), 8<<20)) + bytes.MinRead)
+	_, err = buf.ReadFrom(f)
+	return buf.Bytes(), err
+}
+
 // ReadFile returns up to maxChars of a file's contents. A truncated read reports
 // how much was shown, the file's total size in chars and lines, and the exact
 // start line to continue from — so the model can page instead of stalling.
@@ -245,7 +293,7 @@ func ReadFile(path string, maxChars int) (string, error) {
 	if maxChars <= 0 {
 		maxChars = readFileDefaultChars
 	}
-	data, err := os.ReadFile(path)
+	data, err := readRegularFile(path)
 	note := ""
 	if err != nil && os.IsNotExist(err) {
 		switch matches := resolveNear(path); len(matches) {
@@ -255,7 +303,7 @@ func ReadFile(path string, maxChars int) (string, error) {
 			// Unambiguous: serve the resolved file (flagged) instead of burning a
 			// model round-trip on the ENOENT.
 			note = fmt.Sprintf("# note: %s not found; reading %s instead\n", path, matches[0])
-			data, err = os.ReadFile(matches[0])
+			data, err = readRegularFile(matches[0])
 		default:
 			return "", fmt.Errorf("%s", notFoundHint(path, matches))
 		}
@@ -346,11 +394,11 @@ func outlineAfter(s string, after int) string {
 // numbering and a header carrying the total line count so the caller can page.
 // start<=0 defaults to 1; end<=0 or past EOF defaults to the last line.
 func ReadFileLines(path string, start, end int) (string, error) {
-	data, err := os.ReadFile(path)
+	data, err := readRegularFile(path)
 	if err != nil && os.IsNotExist(err) {
 		if matches := resolveNear(path); len(matches) == 1 {
 			path = matches[0] // unambiguous — the header below shows the real path
-			data, err = os.ReadFile(path)
+			data, err = readRegularFile(path)
 		} else if len(matches) > 1 {
 			return "", fmt.Errorf("%s", notFoundHint(path, matches))
 		}
@@ -358,11 +406,12 @@ func ReadFileLines(path string, start, end int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	lines := strings.Split(string(data), "\n")
-	if n := len(lines); n > 0 && lines[n-1] == "" {
-		lines = lines[:n-1] // drop the empty element after a trailing newline
+	// Count the full file for the header without allocating a string
+	// and a slice entry for every line outside the requested range.
+	total := bytes.Count(data, []byte("\n"))
+	if len(data) > 0 && data[len(data)-1] != '\n' {
+		total++
 	}
-	total := len(lines)
 	if start <= 0 {
 		start = 1
 	}
@@ -377,8 +426,13 @@ func ReadFileLines(path string, start, end int) (string, error) {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "# %s (lines %d-%d of %d)\n", path, start, end, total)
+	for i := 1; i < start; i++ {
+		data = data[bytes.IndexByte(data, '\n')+1:]
+	}
 	for i := start; i <= end; i++ {
-		fmt.Fprintf(&b, "%6d\t%s\n", i, lines[i-1])
+		line, rest, _ := bytes.Cut(data, []byte("\n"))
+		data = rest
+		fmt.Fprintf(&b, "%6d\t%s\n", i, line)
 		// A range read is bounded too: start=1 on a huge file must not dump the
 		// whole file into the context. The marker names the exact resume line.
 		if b.Len() > rangeMaxChars && i < end {
