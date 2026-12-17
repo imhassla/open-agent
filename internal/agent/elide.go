@@ -129,16 +129,19 @@ func elideOldToolResults(msgs []llm.Message) []llm.Message {
 
 	// The stub names the call it replaces, so the model can re-run exactly
 	// that call (the same read_file range) rather than guess.
+	// Call IDs are local to the assistant batch. A later step may reuse
+	// the same ID for a different call, even when earlier stubs are cached.
 	args := map[string]string{}
-	for i := 0; i < cut; i++ {
-		for _, tc := range msgs[i].ToolCalls {
-			args[tc.ID] = tc.Function.Arguments
-		}
-	}
-
 	var out []llm.Message
 	for i := 0; i < cut; i++ {
 		m := msgs[i]
+		if m.Role == "assistant" {
+			clear(args)
+			for _, tc := range m.ToolCalls {
+				args[tc.ID] = tc.Function.Arguments
+			}
+			continue
+		}
 		if m.Role != "tool" || len(m.Content) <= elideMinBytes {
 			continue
 		}
@@ -151,6 +154,20 @@ func elideOldToolResults(msgs []llm.Message) []llm.Message {
 		if out == nil {
 			out = make([]llm.Message, len(msgs))
 			copy(out, msgs)
+		}
+		// LoadHistory uses these prefixes to distinguish a successful
+		// mutation from a failed or declined one. Never invite a retry of
+		// a rejected edit or discard the fact that the tool failed.
+		switch {
+		case strings.HasPrefix(m.Content, "ERROR:"):
+			out[i].Content = fmt.Sprintf("%.200s… [remaining output elided]", m.Content)
+			continue
+		case strings.HasPrefix(m.Content, rejectedPrefix):
+			out[i].Content = rejectMsg("[path elided]")
+			continue
+		case strings.HasPrefix(m.Content, commandRejectMsg):
+			out[i].Content = commandRejectMsg
+			continue
 		}
 		name := m.Name
 		if name == "" {

@@ -148,7 +148,21 @@ type ImagePart struct {
 // wireMessages converts messages for the request body: a message with images
 // gets a content ARRAY (text part + image_url data-URI parts); every other
 // message is sent as is.
-func wireMessages(msgs []Message) []any {
+func wireMessages(msgs []Message) any {
+	// Keep the common text-only path as a typed slice. Boxing every
+	// message in an interface copies the entire history on each request.
+	if msgs == nil {
+		return []Message{} // preserve [] rather than null on the wire
+	}
+	for i := range msgs {
+		if len(msgs[i].Images) != 0 {
+			return multipartMessages(msgs)
+		}
+	}
+	return msgs
+}
+
+func multipartMessages(msgs []Message) []any {
 	out := make([]any, len(msgs))
 	for i, m := range msgs {
 		if len(m.Images) == 0 {
@@ -594,8 +608,8 @@ type streamChunk struct {
 }
 
 // ChatStream performs a streaming request, invoking onText for each text delta,
-// and returns the fully assembled response. Retries cover connection setup; an
-// error mid-stream is returned as-is. The concurrency slot is acquired per
+// and returns the fully assembled response. Retryable failures can be retried
+// only until text has reached onText. The concurrency slot is acquired per
 // attempt (inside the retry loop), not for the whole call, so backoff sleeps
 // don't occupy a slot and starve healthy requests.
 func (c *Client) ChatStream(ctx context.Context, msgs []Message, opt ChatOptions, onText StreamHandler) (*Response, error) {
@@ -740,6 +754,7 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 	var thinking strings.Builder // kept only to bill an abandoned reply
 	looped := false
 
+	done := false
 	sc := bufio.NewScanner(stream)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	for sc.Scan() {
@@ -750,6 +765,7 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 		payload := strings.TrimSpace(line[len("data:"):])
 		if payload == "" || payload == "[DONE]" {
 			if payload == "[DONE]" {
+				done = true
 				break
 			}
 			continue
@@ -875,6 +891,14 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 	// error rather than discarding it — the caller can salvage the partial content.
 	if err := sc.Err(); err != nil {
 		return resp2, emitted, fmt.Errorf("%s: stream read (partial returned): %w", model, err)
+	}
+	// A clean HTTP EOF can still cut off a generation between valid SSE
+	// events. Never let an incomplete tool batch reach the dispatcher.
+	// Some upstreams send only a finish reason, others only [DONE].
+	if !done && finish == "" && native == "" {
+		c.markBadProvider(provider)
+		return resp2, emitted, &APIError{Kind: ErrServer, Status: http.StatusOK, Model: model,
+			Body: "stream ended before a finish reason or [DONE]"}
 	}
 	return resp2, emitted, nil
 }

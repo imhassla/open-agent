@@ -1818,6 +1818,7 @@ func (s *session) slash(line string) bool {
 			fmt.Println("usage: /do <goal>")
 		} else {
 			s.traceUser(line)
+			s.checkpointTurn()
 			ctx, done := s.turnContext()
 			end := s.beginTurn()
 			s.orchestrate(ctx, arg)

@@ -121,7 +121,7 @@ func TestStreamProgressFromModelDeltas(t *testing.T) {
 	for _, delta := range []string{`{"reasoning":"thinking"}`, `{"reasoning_details":[{"text":"x"}]}`, `{"tool_calls":[{"index":0,"function":{"arguments":"x"}}]}`, `{"content":"hi"}`} {
 		watch := newStallWatch(func() {})
 		// Even a data prefix split across individual reads must count.
-		s := "data: {\"choices\":[{\"delta\":" + delta + "}]}\n\n"
+		s := "data: {\"choices\":[{\"delta\":" + delta + "}]}\n\ndata: [DONE]\n\n"
 		_, _, err := new(Client).readStream(iotest.OneByteReader(strings.NewReader(s)), nil, ChatOptions{}, nil, watch)
 		watch.stop()
 		if err != nil || time.Duration(watch.waited.Load()) != stallIdle {
