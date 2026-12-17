@@ -111,6 +111,11 @@ func (a *Agent) compact(ctx context.Context, bud *budget.Budget) error {
 		fmt.Fprintf(&sb, "%s: %s\n", m.Role, truncate(content, limit))
 	}
 
+	// The current task may be the only message between preamble and tail.
+	if sb.Len() == 0 {
+		return nil
+	}
+
 	limit, stop := completionBudget(bud, a.compactModel(), 2048)
 	if stop != "" {
 		return fmt.Errorf("compaction budget exhausted: %s", stop)
@@ -144,7 +149,7 @@ func (a *Agent) compact(ctx context.Context, bud *budget.Budget) error {
 	if resp.FinishReason == "length" {
 		return fmt.Errorf("compaction produced a truncated summary")
 	}
-	summary := strings.TrimSpace(resp.Message.Content)
+	summary := VisibleSummary(resp.Message.Content)
 	if summary == "" {
 		return fmt.Errorf("compaction produced an empty summary")
 	}
@@ -189,4 +194,15 @@ func (a *Agent) compact(ctx context.Context, bud *budget.Budget) error {
 	a.repeats = nil
 	a.repeatMu.Unlock()
 	return nil
+}
+
+// VisibleSummary removes leading reasoning blocks from a summary before
+// it becomes user context. An unfinished block has no visible answer.
+func VisibleSummary(content string) string {
+	summary := strings.TrimSpace(content)
+	for strings.HasPrefix(summary, "<think>") {
+		_, rest, _ := strings.Cut(summary, "</think>")
+		summary = strings.TrimSpace(rest)
+	}
+	return summary
 }

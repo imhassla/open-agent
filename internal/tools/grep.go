@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"io/fs"
 	"path/filepath"
 	"regexp"
@@ -152,7 +153,7 @@ func Grep(ctx context.Context, pattern, root string, max int) (string, error) {
 	// WalkDir visits files serially. Keep both buffers local to this
 	// search and reset the reader before inspecting each new file.
 	br := bufio.NewReaderSize(nil, 64<<10)
-	scanBuf := make([]byte, 64<<10)
+	var scratch bytes.Buffer
 	walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -177,20 +178,30 @@ func Grep(ctx context.Context, pattern, root string, max int) (string, error) {
 		br.Reset(f)
 		head, _ := br.Peek(8 << 10)
 		binary := bytes.IndexByte(head, 0) >= 0
-		sc := bufio.NewScanner(br)
-		sc.Buffer(scanBuf, 1024*1024)
-		ln := 0
-		for sc.Scan() {
-			ln++
+		for ln := 1; ; ln++ {
 			if ln%256 == 0 && ctx.Err() != nil {
 				return ctx.Err()
 			}
-			raw := sc.Bytes()
-			// WalkDir is sequential. A scanner that grew for a large
-			// line can lend its backing array to the next file once
-			// this scan finishes. Never share the bytes across searches.
-			if cap(raw) > cap(scanBuf) {
-				scanBuf = raw[:cap(raw)]
+			raw, oversized, err := grepLine(ctx, br, &scratch)
+			if err == io.EOF {
+				break
+			}
+			if err != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil || oversized {
+				warningCount++
+				if len(skipped) < 10 {
+					if err != nil {
+						skipped = append(skipped, fmt.Sprintf("%s: scan stopped: %v", p, err))
+					} else {
+						skipped = append(skipped, fmt.Sprintf("%s: skipped line %d (at least 1 MiB)", p, ln))
+					}
+				}
+				if err != nil {
+					break
+				}
+				continue
 			}
 			loc := re.FindIndex(raw)
 			if loc == nil {
@@ -213,12 +224,6 @@ func Grep(ctx context.Context, pattern, root string, max int) (string, error) {
 			}
 			if binary {
 				break
-			}
-		}
-		if err := sc.Err(); err != nil {
-			warningCount++
-			if len(skipped) < 10 {
-				skipped = append(skipped, fmt.Sprintf("%s: scan stopped: %v", p, err))
 			}
 		}
 		return nil
@@ -255,6 +260,47 @@ func Grep(ctx context.Context, pattern, root string, max int) (string, error) {
 		}
 	}
 	return res, nil
+}
+
+// grepLine borrows short lines directly from the reader. Reuse scratch for
+// longer ones and drain oversized lines without matching partial fragments.
+func grepLine(ctx context.Context, br *bufio.Reader, scratch *bytes.Buffer) ([]byte, bool, error) {
+	const limit = 1 << 20
+	scratch.Reset()
+	oversized := false
+	for {
+		part, err := br.ReadSlice('\n')
+		switch err {
+		case nil:
+			part = part[:len(part)-1]
+			if scratch.Len() == 0 && !oversized {
+				if len(part) > 0 && part[len(part)-1] == '\r' {
+					part = part[:len(part)-1]
+				}
+				return part, false, nil
+			}
+		case io.EOF:
+			if len(part) == 0 && scratch.Len() == 0 && !oversized {
+				return nil, false, io.EOF
+			}
+		case bufio.ErrBufferFull:
+			if ctx.Err() != nil {
+				return nil, false, ctx.Err()
+			}
+		default:
+			return nil, false, err
+		}
+		if scratch.Len()+len(part) >= limit {
+			oversized = true
+		}
+		if !oversized && (scratch.Len() > 0 || err == bufio.ErrBufferFull) {
+			scratch.Write(part)
+			part = scratch.Bytes()
+		}
+		if err != bufio.ErrBufferFull {
+			return bytes.TrimSuffix(part, []byte("\r")), oversized, nil
+		}
+	}
 }
 
 // grepPreview keeps a late match in view, even on a minified line.

@@ -41,7 +41,7 @@ func TestGrepWarningBudget(t *testing.T) {
 	}
 	mustWrite(t, "z.txt", strings.Repeat("needle"+strings.Repeat("b", 280)+"\n", 108))
 	got, err := Grep(t.Context(), "needle", ".", 200)
-	if err != nil || !strings.Contains(got, "z.txt:108:needle") || !strings.Contains(got, "scan stopped") || !strings.Contains(got, "more warnings") || len(got) > grepTotalMax || !utf8.ValidString(got) {
+	if err != nil || !strings.Contains(got, "z.txt:108:needle") || !strings.Contains(got, "skipped line") || !strings.Contains(got, "more warnings") || len(got) > grepTotalMax || !utf8.ValidString(got) {
 		t.Fatalf("bytes=%d, %v, tail %q", len(got), err, got[max(0, len(got)-160):])
 	}
 }

@@ -110,15 +110,22 @@ func trimRightWS(s string) string { return strings.TrimRight(s, " \t\r") }
 // a longer line ("x := 1" in "max := 1") is not a match.
 func looseReplace(content, old, repl string) (out, note string, ok bool, hint string) {
 	var notes []string
+	// Stripping the gutter on a final numbered blank line exposes the
+	// preceding newline. That separator is part of the body, not an ending.
+	oldEnding := strings.HasSuffix(old, "\n")
+	replEnding := strings.HasSuffix(repl, "\n")
 	old, repl, first := stripGutter(old, repl)
 	if first > 0 {
 		notes = append(notes, "ignored the line-number prefixes copied from read_file")
 	}
 	// A search ending in a newline covers whole lines including the last
 	// one's ending; a replacement without one deletes that ending too.
-	eatEnding := strings.HasSuffix(old, "\n") && !strings.HasSuffix(repl, "\n")
-	oldBody, replBody := strings.TrimSuffix(old, "\n"), repl
-	if strings.HasSuffix(old, "\n") && strings.HasSuffix(repl, "\n") {
+	eatEnding := oldEnding && !replEnding
+	oldBody, replBody := old, repl
+	if oldEnding {
+		oldBody = strings.TrimSuffix(old, "\n")
+	}
+	if oldEnding && replEnding {
 		// lineMatch leaves the file's ending in place. Drop the entire
 		// replacement ending so a CRLF does not become CR CR LF.
 		replBody = strings.TrimSuffix(repl[:len(repl)-1], "\r")
@@ -166,6 +173,9 @@ func looseReplace(content, old, repl string) (out, note string, ok bool, hint st
 	}
 	if len(hits) > 1 {
 		return "", "", false, fmt.Sprintf("ignoring indentation it matches %d places — add surrounding lines to make it unique", len(hits))
+	}
+	if first > 0 && oldLines[len(oldLines)-1] == "" {
+		return "", "", false, fmt.Sprintf("line-number prefixes were ignored. The search expected a blank line at line %d. Recheck lines %d-%d", first+len(oldLines)-1, first, first+len(oldLines)-1)
 	}
 	return "", "", false, closestLineHint(content, oldLines)
 }

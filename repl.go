@@ -696,17 +696,18 @@ func (s *session) compactHistory() {
 	rebuilt := make([]llm.Message, 0, len(tail)+1)
 	rebuilt = append(rebuilt, llm.Message{Role: "user", Content: "[Summary of earlier conversation]\n" + summary})
 	rebuilt = append(rebuilt, tail...)
-	// GUARANTEE under budget (the summary bounds at ~2048 tokens, so dropping the
-	// oldest tail messages — keeping the summary — always converges).
-	for historyChars(rebuilt) > historyBudget && len(rebuilt) > 2 {
-		rebuilt = append(rebuilt[:1], rebuilt[2:]...) // drop the oldest tail message
-	}
-	// The kept tail must start at a user turn: an answer whose question went
-	// into the summary (or was dropped above) reads as a reply to the summary.
+	// The six-message tail can start with a reply whose question went
+	// into the summary. Only keep complete turns after the summary.
 	for len(rebuilt) > 1 && rebuilt[1].Role == "assistant" {
 		rebuilt = append(rebuilt[:1], rebuilt[2:]...)
 	}
-	s.history = rebuilt
+	// Use the same whole-turn trimming as the fallback. If the summary
+	// crowds out the last exchange, the newer instructions take priority.
+	s.history = trimTranscript(rebuilt, historyBudget)
+	if len(s.history) == 0 && len(rebuilt[0].Content) <= historyBudget {
+		// No complete turn fits. Retain the summary if possible.
+		s.history = rebuilt[:1]
+	}
 }
 
 // dropOldestToBudget trims oldest pairs until under budget — the pre-summarization
@@ -755,15 +756,15 @@ func trimTranscript(history []llm.Message, limit int) []llm.Message {
 // Returns the summary plus the (tokens, cost) spent — cost falls back to the
 // per-token estimate when the provider omits it, so summary spend is never $0.
 func (s *session) summarize(msgs []llm.Message) (summary string, tokens int, cost float64, err error) {
-	if len(msgs) == 0 {
-		return "", 0, 0, nil
-	}
 	var sb strings.Builder
 	for _, m := range msgs {
 		if strings.TrimSpace(m.Content) == "" {
 			continue
 		}
 		fmt.Fprintf(&sb, "%s: %s\n", m.Role, m.Content)
+	}
+	if sb.Len() == 0 {
+		return "", 0, 0, nil
 	}
 	model := s.deps.CheapModel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -783,7 +784,7 @@ func (s *session) summarize(msgs []llm.Message) (summary string, tokens int, cos
 		// Keep recent complete turns via compactHistory's bounded fallback.
 		return "", resp.Usage.EffectiveTotal(), c, fmt.Errorf("session summary hit the output limit")
 	}
-	return strings.TrimSpace(resp.Message.Content), resp.Usage.EffectiveTotal(), c, nil
+	return agent.VisibleSummary(resp.Message.Content), resp.Usage.EffectiveTotal(), c, nil
 }
 
 // snapshotBaseline records the pre-session working-tree state as checkpoint 0,

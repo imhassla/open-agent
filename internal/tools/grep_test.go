@@ -62,10 +62,10 @@ func TestGrepScanError(t *testing.T) {
 	if !strings.Contains(out, ":1:needle") {
 		t.Fatalf("missing first match: %q", out)
 	}
-	if !strings.Contains(out, "scan stopped") {
-		t.Fatalf("missing scan stopped note: %q", out)
+	if !strings.Contains(out, "skipped line") {
+		t.Fatalf("missing skipped line note: %q", out)
 	}
-	if strings.Contains(out, ":3:needle") {
-		t.Fatalf("unexpected second match: %q", out)
+	if !strings.Contains(out, ":3:needle") {
+		t.Fatalf("missing second match: %q", out)
 	}
 }
