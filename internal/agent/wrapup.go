@@ -53,6 +53,9 @@ func (a *Agent) finalReport(ctx context.Context, bud *budget.Budget, opts llm.Ch
 	resp, elapsed, err := a.chat(ctx, opts)
 	if err != nil || resp == nil {
 		a.chargeCutOff(resp, bud, step+1, elapsed)
+		if cause := ctx.Err(); cause != nil {
+			return a.interruptedStream(cause, resp, step)
+		}
 		return nil
 	}
 	a.chargeUsage(resp, bud, step+1, elapsed)

@@ -180,16 +180,9 @@ func CoreTools() *Registry {
 	r.Register(Tool{
 		Def: schema("glob",
 			"List files matching a glob pattern. Supports a '**/' segment for recursive match (e.g. '**/*.go').",
-			obj(props{"pattern": str("Glob pattern")}, "pattern")),
+			obj(props{"pattern": str("Glob pattern"), "offset": integer("Skip this many matches to resume a truncated list (default 0)")}, "pattern")),
 		Handler: func(ctx context.Context, a map[string]any) (string, error) {
-			matches, err := tools.Glob(argStr(a, "pattern"))
-			if err != nil {
-				return "", err
-			}
-			if len(matches) == 0 {
-				return "(no matches)", nil
-			}
-			return strings.Join(matches, "\n"), nil
+			return tools.GlobPage(ctx, argStr(a, "pattern"), argInt(a, "offset"))
 		},
 	})
 

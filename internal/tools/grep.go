@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -17,10 +18,75 @@ import (
 // Glob supports ** as a whole path component matching zero or more
 // directories. Keep ordinary patterns on filepath.Glob.
 func Glob(pattern string) ([]string, error) {
+	var matches []string
+	err := walkGlob(context.Background(), pattern, func(p string) error {
+		matches = append(matches, p)
+		return nil
+	})
+	return matches, err
+}
+
+// GlobPage bounds the tool response, leaving the full Glob API intact.
+// Stop at the first omitted match so a full final page needs no extra call.
+func GlobPage(ctx context.Context, pattern string, offset int) (string, error) {
+	const limit = 32 << 10
+	if offset < 0 {
+		return "", fmt.Errorf("glob offset must be non-negative")
+	}
+	full := errors.New("glob page full")
+	var b strings.Builder
+	seen := 0
+	err := walkGlob(ctx, pattern, func(p string) error {
+		if seen < offset {
+			seen++
+			return nil
+		}
+		if b.Len()+len(p)+1 > limit-96 {
+			if b.Len() == 0 {
+				return fmt.Errorf("glob path exceeds page limit")
+			}
+			return full
+		}
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(p)
+		seen++
+		return nil
+	})
+	switch err {
+	case full:
+		fmt.Fprintf(&b, "\n…[more matches; narrow the pattern or continue with offset=%d]", seen)
+	case nil:
+		if b.Len() == 0 {
+			return "(no matches)", nil
+		}
+	default:
+		return "", err
+	}
+	return b.String(), nil
+}
+
+func walkGlob(ctx context.Context, pattern string, visit func(string) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	parts := strings.Split(filepath.ToSlash(pattern), "/")
 	first := slices.Index(parts, "**")
 	if first < 0 {
-		return filepath.Glob(pattern)
+		matches, err := filepath.Glob(pattern)
+		if err != nil {
+			return err
+		}
+		for _, p := range matches {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := visit(p); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
 	}
 	// Expand any wildcard directories before the recursive portion once.
 	prefix := strings.Join(parts[:first], "/")
@@ -37,19 +103,21 @@ func Glob(pattern string) ([]string, error) {
 	base := tail[len(tail)-1]
 	for _, part := range tail {
 		if _, err := filepath.Match(part, ""); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	roots, err := filepath.Glob(filepath.FromSlash(prefix))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	// Check every expanded directory, including wildcard ancestors of
 	// a literal directory (*/pkg/**). Explicit roots remain searchable.
 	components := strings.Split(filepath.ToSlash(filepath.Clean(prefix)), "/")
-	var out []string
 rootsLoop:
 	for _, root := range roots {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		dir := root
 		for i := len(components) - 1; i >= 0; i-- {
 			if strings.ContainsAny(components[i], "*?[") && noiseDir(filepath.Base(dir)) {
@@ -58,6 +126,9 @@ rootsLoop:
 			dir = filepath.Dir(dir)
 		}
 		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			if err != nil {
 				return nil
 			}
@@ -69,23 +140,22 @@ rootsLoop:
 			}
 			// The common **/*.go case needs only a basename check.
 			if len(tail) == 2 {
-				out = append(out, p)
-				return nil
+				return visit(p)
 			}
 			rel, err := filepath.Rel(root, p)
 			if err != nil {
 				return err
 			}
 			if matchRecursive(tail, strings.Split(filepath.ToSlash(rel), "/")) {
-				out = append(out, p)
+				return visit(p)
 			}
 			return nil
 		})
 		if err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return out, nil
+	return ctx.Err()
 }
 
 // Try the shortest expansion first. On a mismatch only the latest **

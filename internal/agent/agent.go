@@ -709,6 +709,11 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 		}
 		a.msgs = append(a.msgs, results...)
 		a.toolResultsThisSend += len(results)
+		// Preserve tool history, then stop before a loop guard or an exhausted
+		// step budget can mask a user interruption or trigger auto-continuation.
+		if err := ctx.Err(); err != nil {
+			return a.interruptedStream(err, nil, step), nil
+		}
 		a.repeatMu.Lock()
 		abort := a.abortReason
 		a.repeatMu.Unlock()

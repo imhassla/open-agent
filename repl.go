@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/imhassla/open-agent/internal/agent"
 	"github.com/imhassla/open-agent/internal/event"
@@ -759,6 +760,25 @@ func trimTranscript(history []llm.Message, limit int) []llm.Message {
 		if body >= 0 {
 			history = append(history[:body], history[body+1:]...)
 			continue
+		}
+		// Dropping the last pair would erase the session, including any
+		// interruption note. Keep the request intact and both ends of the
+		// answer when only the answer is too long.
+		if len(history) == 2 && history[0].Role == "user" && history[1].Role == "assistant" {
+			const gap = "\n[... middle of reply omitted ...]\n"
+			available := limit - len(history[0].Content) - len(gap)
+			if available > 0 {
+				reply := history[1].Content
+				left, right := available/2, len(reply)-(available-available/2)
+				for left > 0 && !utf8.RuneStart(reply[left]) {
+					left--
+				}
+				for right < len(reply) && !utf8.RuneStart(reply[right]) {
+					right++
+				}
+				history[1].Content = reply[:left] + gap + reply[right:]
+				return history
+			}
 		}
 		start := 0
 		if len(history) > 1 && strings.HasPrefix(history[0].Content, "[Summary") {

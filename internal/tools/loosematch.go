@@ -152,6 +152,7 @@ func looseReplace(content, old, repl string) (out, note string, ok bool, hint st
 		if first > 0 && !oldEnding && strings.HasPrefix(content[end:], "\r\n") {
 			replBody = strings.TrimSuffix(replBody, "\r")
 		}
+		matched := content[start:end]
 		if eatEnding {
 			if strings.HasPrefix(content[end:], "\r\n") {
 				end += 2
@@ -159,7 +160,9 @@ func looseReplace(content, old, repl string) (out, note string, ok bool, hint st
 				end++
 			}
 		}
-		if crlf {
+		if crlf && len(oldLines) > 1 && strings.Count(replBody, "\n") == len(oldLines)-1 {
+			replBody = preserveLineSeparators(matched, replBody)
+		} else if crlf {
 			// A replacement can mix copied CRLF lines and newly typed LF lines.
 			replBody = strings.ReplaceAll(replBody, "\r\n", "\n")
 			replBody = strings.ReplaceAll(replBody, "\n", "\r\n")
@@ -189,6 +192,27 @@ func looseReplace(content, old, repl string) (out, note string, ok bool, hint st
 		return "", "", false, numberedMismatch(content, first, oldLines)
 	}
 	return "", "", false, closestLineHint(content, oldLines)
+}
+
+// A same-height replacement has a corresponding source separator at
+// every boundary. Preserve each one even when the file mixes LF and CRLF.
+func preserveLineSeparators(src, repl string) string {
+	var b strings.Builder
+	b.Grow(len(repl))
+	for {
+		line, tail, ok := strings.Cut(repl, "\n")
+		if !ok {
+			b.WriteString(line)
+			return b.String()
+		}
+		original, rest, _ := strings.Cut(src, "\n")
+		b.WriteString(strings.TrimSuffix(line, "\r"))
+		if strings.HasSuffix(original, "\r") {
+			b.WriteByte('\r')
+		}
+		b.WriteByte('\n')
+		src, repl = rest, tail
+	}
 }
 
 // Report the first stale line in the requested range. A trailing blank
