@@ -1280,6 +1280,12 @@ func (a *Agent) dispatchCall(ctx context.Context, tc llm.ToolCall, run *toolRun)
 		resNote += " | " + truncate(strings.ReplaceAll(res, "\n", " "), 160)
 	}
 	run.note, run.output = resNote, res
+	// File contents and successful command output can start with the
+	// reserved error prefix. Keep the trace verbatim, but disambiguate
+	// these data before the loop guards and ToolErrors inspect them.
+	if (tc.Function.Name == "read_file" || tc.Function.Name == "bash") && strings.HasPrefix(res, "ERROR:") {
+		res = "[" + tc.Function.Name + " output]\n" + res
+	}
 	// Post-edit verify hook: after a code worker successfully writes a .go file,
 	// append a fast gofmt-parse finding so a syntax-breaking edit is caught on
 	// this step. Best-effort and appended to res BEFORE noteRepeat so the note is

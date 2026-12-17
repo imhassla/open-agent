@@ -70,39 +70,51 @@ func Grep(ctx context.Context, pattern, root string, max int) (string, error) {
 	var b strings.Builder
 	var skipped []string
 	count := 0
+	// WalkDir visits files serially. Keep both buffers local to this
+	// search and reset the reader before inspecting each new file.
+	br := bufio.NewReaderSize(nil, 64<<10)
+	scanBuf := make([]byte, 64<<10)
 	walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
+			if p == root {
+				return err
+			}
 			return nil
 		}
 		if d.IsDir() {
 			return skipNoise(root, p, d)
 		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
 		f, _, err := openRegularFile(p, d)
 		if err != nil {
+			if p == root {
+				return err
+			}
 			return nil
 		}
 		defer f.Close()
-		br := bufio.NewReaderSize(f, 64*1024)
+		br.Reset(f)
 		head, _ := br.Peek(8 << 10)
 		binary := bytes.IndexByte(head, 0) >= 0
 		sc := bufio.NewScanner(br)
-		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+		sc.Buffer(scanBuf, 1024*1024)
 		ln := 0
 		for sc.Scan() {
 			ln++
-			if !re.Match(sc.Bytes()) {
+			if ln%256 == 0 && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			raw := sc.Bytes()
+			loc := re.FindIndex(raw)
+			if loc == nil {
 				continue
 			}
 			if binary {
 				fmt.Fprintf(&b, "%s: binary file matches (first at line %d; use strings/xxd/tshark to look inside)\n", p, ln)
 			} else {
-				line := strings.TrimSpace(sc.Text())
-				if len(line) > grepLineMax {
-					line = clipBytes(line, grepLineMax) + fmt.Sprintf(" …[line is %d bytes]", len(sc.Text()))
-				}
+				line := grepPreview(raw, loc[0], loc[1])
 				fmt.Fprintf(&b, "%s:%d:%s\n", p, ln, line)
 			}
 			count++
@@ -140,6 +152,30 @@ func Grep(ctx context.Context, pattern, root string, max int) (string, error) {
 		}
 	}
 	return res, nil
+}
+
+// grepPreview keeps a late match in view, even on a minified line.
+// Match on the original bytes so anchors and offsets survive trimming.
+func grepPreview(raw []byte, first, end int) string {
+	text := bytes.TrimSpace(raw)
+	if len(text) <= grepLineMax {
+		return string(text)
+	}
+	prefix := ""
+	if end > grepLineMax {
+		// Reserve up to a quarter of the preview for leading context.
+		start := min(first, max(first-grepLineMax/4, end-grepLineMax))
+		for start > 0 && start < len(raw) && !utf8.RuneStart(raw[start]) {
+			start--
+		}
+		if start > 0 {
+			prefix = "…"
+			text = raw[start:]
+		}
+	}
+	// Include a lookahead byte for clipBytes without copying a huge line.
+	snippet := clipBytes(string(text[:min(len(text), grepLineMax+1)]), grepLineMax)
+	return fmt.Sprintf("%s%s …[line is %d bytes]", prefix, snippet, len(raw))
 }
 
 // skipNoise skips hidden dirs (except the root itself) and common dependency dirs.

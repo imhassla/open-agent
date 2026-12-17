@@ -57,6 +57,11 @@ func stripGutterLines(s string) string {
 // line ending excluded).
 func lineMatch(content string, oldLines []string, norm func(string) string) [][2]int {
 	file := strings.SplitAfter(content, "\n")
+	// SplitAfter appends an empty suffix after the final newline. Counting
+	// that suffix as a blank line lets stale multi-line edits match at EOF.
+	if file[len(file)-1] == "" {
+		file = file[:len(file)-1]
+	}
 	offs := make([]int, len(file)+1)
 	for i, l := range file {
 		offs[i+1] = offs[i] + len(l)

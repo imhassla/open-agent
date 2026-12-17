@@ -67,11 +67,23 @@ func saveSession(s *session) error {
 		return err
 	}
 	ignoreSessionFiles(filepath.Dir(path))
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	// Multiple sessions can save in one checkout. Give each writer its own
+	// private file in the target directory so only a complete transcript
+	// becomes visible and the last successful rename wins.
+	tmp, err := os.CreateTemp(filepath.Dir(path), "session.json.tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.Write(data)
+	closeErr := tmp.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 // ignoreSessionFiles keeps the session transcript out of git: an untracked
@@ -86,7 +98,7 @@ func ignoreSessionFiles(dir string) {
 	if _, err := os.Stat(p); err == nil {
 		return
 	}
-	_ = os.WriteFile(p, []byte("# open-agent session state (local, per checkout)\nsession.json\nsession.json.tmp\n.gitignore\n"), 0o644)
+	_ = os.WriteFile(p, []byte("# open-agent session state (local, per checkout)\nsession.json\nsession.json.tmp\nsession.json.tmp-*\n.gitignore\n"), 0o644)
 }
 
 // loadSession restores a previously saved transcript ("" path = default). A
