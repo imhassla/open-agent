@@ -97,6 +97,8 @@ func parseTodos(args map[string]any) (items []todoItem, hadEntries, ok bool) {
 	return out, len(list) > 0, true
 }
 
+const remainingPlanHeader = "Remaining plan:"
+
 // remainingPlan renders only the not-done items, for surfacing on a partial
 // (interrupted/budget-exhausted) run so the next turn sees what's left. Returns
 // "" when there is no plan or everything is done.
@@ -111,7 +113,7 @@ func remainingPlan(items []todoItem) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("Remaining plan:")
+	b.WriteString(remainingPlanHeader)
 	for _, it := range left {
 		fmt.Fprintf(&b, "\n  %s %s", todoMark(it.Status), strings.TrimSpace(it.Content))
 	}
@@ -127,7 +129,7 @@ func parseRenderedTodos(text string) (items []todoItem, ok bool) {
 	if strings.HasPrefix(text, "(todo list cleared)") {
 		return nil, true
 	}
-	if !strings.HasPrefix(text, "Plan (") {
+	if !strings.HasPrefix(text, "Plan (") && !strings.HasPrefix(text, remainingPlanHeader+"\n") {
 		return nil, false
 	}
 	for _, line := range strings.Split(text, "\n")[1:] {

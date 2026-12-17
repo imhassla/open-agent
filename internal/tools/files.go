@@ -373,36 +373,50 @@ var nestedDeclRe = regexp.MustCompile(`^[ \t]{1,8}(def|async def|class|fn|pub fn
 func outlineAfter(s string, after int) string {
 	// Top-level declarations get the budget first, nested methods fill the
 	// rest: a 100-method class must not crowd out the declarations after it.
-	lines := strings.Split(s, "\n")
-	var top, nested []int
-	for i := after; i < len(lines); i++ {
-		switch {
-		case declRe.MatchString(lines[i]):
-			top = append(top, i)
-		case nestedDeclRe.MatchString(lines[i]):
-			nested = append(nested, i)
-		}
-	}
 	const budget = 60
-	pick := top
-	if len(pick) > budget {
-		pick = pick[:budget]
+	type declaration struct {
+		number int
+		text   string
 	}
-	if room := budget - len(pick); room > 0 {
-		pick = append(pick, nested[:min(room, len(nested))]...)
+	// Count every match for the footer, but keep only candidates that
+	// could still appear in the outline. Avoid a slice for every line.
+	top, nested := make([]declaration, 0, budget), make([]declaration, 0, budget)
+	number, total := 0, 0
+	for line := range strings.SplitSeq(s, "\n") {
+		number++
+		if number <= after || line == "" {
+			continue
+		}
+		if line[0] == ' ' || line[0] == '\t' {
+			if !nestedDeclRe.MatchString(line) {
+				continue
+			}
+			if len(top)+len(nested) < budget {
+				nested = append(nested, declaration{number, line})
+			}
+		} else {
+			if !declRe.MatchString(line) {
+				continue
+			}
+			if len(top) < budget {
+				top = append(top, declaration{number, line})
+			}
+		}
+		total++
 	}
-	more := len(top) + len(nested) - len(pick)
-	if len(pick) == 0 {
+	if total == 0 {
 		return ""
 	}
-	sort.Ints(pick)
+	pick := append(top, nested[:min(budget-len(top), len(nested))]...)
+	more := total - len(pick)
+	sort.Slice(pick, func(i, j int) bool { return pick[i].number < pick[j].number })
 	var b strings.Builder
-	for _, i := range pick {
-		l := lines[i]
+	for _, decl := range pick {
+		l := decl.text
 		if len(l) > 120 {
 			l = l[:120] + "…"
 		}
-		fmt.Fprintf(&b, "\n  %d: %s", i+1, strings.TrimRight(l, " {"))
+		fmt.Fprintf(&b, "\n  %d: %s", decl.number, strings.TrimRight(l, " {"))
 	}
 	if more > 0 {
 		fmt.Fprintf(&b, "\n  … %d more — grep -n for the one you need", more)

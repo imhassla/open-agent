@@ -201,11 +201,23 @@ func (a *Agent) LoadHistory(prior []llm.Message) {
 	a.todoMu.Lock()
 	a.todos = nil
 	for i := len(prior) - 1; i >= 0; i-- {
-		if m := prior[i]; m.Role == "tool" && m.Name == "todo_write" {
-			if items, ok := parseRenderedTodos(m.Content); ok {
-				a.todos = items
-				break
+		m := prior[i]
+		switch {
+		case m.Role == "tool" && m.Name == "todo_write":
+		case m.Role == "user" && m.Name == summaryWithPlan && strings.HasPrefix(m.Content, summaryPrefix):
+			// A later tool result wins. Only the final, agent-appended
+			// checklist is authoritative, even if the model quoted a plan.
+			at := strings.LastIndex(m.Content, "\n\n"+remainingPlanHeader+"\n")
+			if at < 0 {
+				continue
 			}
+			m.Content = m.Content[at+2:]
+		default:
+			continue
+		}
+		if items, ok := parseRenderedTodos(m.Content); ok {
+			a.todos = items
+			break
 		}
 	}
 	a.todoMu.Unlock()

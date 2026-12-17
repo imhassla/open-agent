@@ -27,6 +27,9 @@ const SummarizeSystemPrompt = "Summarize the following agent transcript into a c
 // it summarized.
 const summaryPrefix = "[Summary of earlier context]\n"
 
+// Only a summary with an agent-appended checklist may restore plan state.
+const summaryWithPlan = "summary_with_plan"
+
 // compactModel is the cheap model used to summarize (family-specific when set).
 func (a *Agent) compactModel() string {
 	if a.CompactModel != "" {
@@ -146,8 +149,10 @@ func (a *Agent) compact(ctx context.Context, bud *budget.Budget) error {
 		return fmt.Errorf("compaction produced an empty summary")
 	}
 
+	note := llm.Message{Role: "user", Content: summaryPrefix + summary}
 	if plan := remainingPlan(a.todos); plan != "" {
-		summary += "\n\n" + plan
+		note.Name = summaryWithPlan
+		note.Content += "\n\n" + plan
 	}
 
 	compacted := make([]llm.Message, 0, head+2+compactKeepRecent)
@@ -155,7 +160,7 @@ func (a *Agent) compact(ctx context.Context, bud *budget.Budget) error {
 	if task != nil {
 		compacted = append(compacted, *task)
 	}
-	compacted = append(compacted, llm.Message{Role: "user", Content: summaryPrefix + summary})
+	compacted = append(compacted, note)
 	tail := append([]llm.Message(nil), a.msgs[keepFrom:]...)
 	// Compaction fires because context is under pressure; replayed reasoning
 	// (MiniMax interleaved thinking) can run thousands of tokens per assistant

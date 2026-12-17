@@ -1048,9 +1048,10 @@ func (s *session) finishCodeTurn() {
 // answer it with the next request.
 func (s *session) offerMoreBudget(ctx context.Context, role orchestrator.Role, chainStart float64) bool {
 	limit := s.messageCap()
+	spent := s.messageSpent(chainStart)
 	if role != orchestrator.RoleCode || limit <= 0 || ctx.Err() != nil || s.tty == nil ||
 		len(s.carry) == 0 || s.carryRole != role ||
-		(s.carryReason != "max_cost" && s.cost-chainStart < limit) {
+		(s.carryReason != "max_cost" && spent < limit) {
 		return false
 	}
 	s.render.Pause()
@@ -1060,7 +1061,7 @@ func (s *session) offerMoreBudget(ctx context.Context, role orchestrator.Role, c
 		return recognized
 	})
 	defer done()
-	fmt.Fprintf(os.Stderr, "cost limit reached: $%.2f spent on this message. Continue with another $%.2f? [y/N]: ", s.cost-chainStart, limit)
+	fmt.Fprintf(os.Stderr, "cost limit reached: $%.2f spent on this message. Continue with another $%.2f? [y/N]: ", spent, limit)
 	select {
 	case <-ctx.Done():
 		return false
@@ -1125,9 +1126,19 @@ func (s *session) autoContinueRounds() int {
 // --max-cost given, else sessionMaxCost. 0 = none.
 func (s *session) messageCap() float64 {
 	if s.opts.maxCostSet {
+		if s.opts.maxCostUSD > 0 {
+			return max(1, math.Round(s.opts.maxCostUSD*1e9)) / 1e9
+		}
 		return s.opts.maxCostUSD
 	}
 	return sessionMaxCost
+}
+
+// Match the shared budget's nanodollar precision. Subtracting session
+// totals can otherwise leave a phantom allowance (2.002 - 0.002 < 2)
+// that chainCap would turn into a fresh request instead of a prompt.
+func (s *session) messageSpent(start float64) float64 {
+	return math.Round((s.cost-start)*1e9) / 1e9
 }
 
 // shouldAutoContinue reports whether a round that just finished may be resumed
@@ -1200,7 +1211,7 @@ func (s *session) messageOptions(spent float64) options {
 
 func (s *session) converseRound(ctx context.Context, role orchestrator.Role, line string, round int, chainStart float64) (again bool) {
 	s.reconcileSkillMounts()
-	opts := s.messageOptions(s.cost - chainStart)
+	opts := s.messageOptions(s.messageSpent(chainStart))
 	if role == orchestrator.RoleCode && opts.maxSteps <= 0 {
 		opts.maxSteps = sessionCodeSteps
 	}
@@ -1329,7 +1340,7 @@ func (s *session) converseRound(ctx context.Context, role orchestrator.Role, lin
 		// ("continue…") has context. Without this the turn vanished and the next
 		// message hit a worker with no memory of it — producing a do-nothing stub.
 		s.foldHistory(line, fmt.Sprintf("(this turn did not complete: %s — its work above may be partial)", truncate(rerr.Error(), 120)), w.SkillHistory()...)
-		if s.autoContinueRounds() == autoContinueNoLimit && s.shouldAutoContinue(ctx, role, nil, len(w.ToolErrors), round, s.cost-chainStart) {
+		if s.autoContinueRounds() == autoContinueNoLimit && s.shouldAutoContinue(ctx, role, nil, len(w.ToolErrors), round, s.messageSpent(chainStart)) {
 			s.render.Printf("%s", s.dim(fmt.Sprintf("(nolim: the round failed — trying again, round %d; Ctrl-C stops it)", round+2)))
 			return true
 		}
@@ -1346,7 +1357,7 @@ func (s *session) converseRound(ctx context.Context, role orchestrator.Role, lin
 	// An interrupted/partial turn (Ctrl-C, budget, length) is folded with a
 	// marker so the next turn knows it was cut short and can resume deliberately.
 	answer := res.Answer
-	auto := s.shouldAutoContinue(ctx, role, res, len(w.ToolErrors), round, s.cost-chainStart)
+	auto := s.shouldAutoContinue(ctx, role, res, len(w.ToolErrors), round, s.messageSpent(chainStart))
 	if auto {
 		if s.autoContinueRounds() == autoContinueNoLimit {
 			s.render.Printf("%s", s.dim(fmt.Sprintf("(nolim: round %d stopped (%s) before the task was done — continuing on its own; Ctrl-C stops it)", round+1, res.StopReason)))
@@ -1382,7 +1393,7 @@ func (s *session) converseRound(ctx context.Context, role orchestrator.Role, lin
 	// Re-check after the fold: compacting the history charges the session,
 	// and a round whose remaining cap is spent would run unbounded (a budget
 	// of <= 0 means no cap). Esc during the fold stops here too.
-	if c := s.messageCap(); auto && ctx.Err() == nil && (c <= 0 || s.cost-chainStart < c) {
+	if c := s.messageCap(); auto && ctx.Err() == nil && (c <= 0 || s.messageSpent(chainStart) < c) {
 		return true
 	}
 	return false

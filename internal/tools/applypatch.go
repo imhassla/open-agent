@@ -51,6 +51,7 @@ func planPatchSkipping(edits []PatchEdit) (order []string, before, after map[str
 	}
 	before = map[string]string{}
 	after = map[string]string{}
+	files := make(map[string]os.FileInfo)
 	for i, e := range edits {
 		if e.Path == "" {
 			return nil, nil, nil, nil, fmt.Errorf("edit %d: path must not be empty (nothing was written)", i+1)
@@ -66,9 +67,29 @@ func planPatchSkipping(edits []PatchEdit) (order []string, before, after map[str
 		if e.Search == "" {
 			return nil, nil, nil, nil, fmt.Errorf("edit %d: search must not be empty (nothing was written)", i+1)
 		}
+		// Clean cannot unify relative and absolute paths, symlinks or hard
+		// links. Keep the first spelling for preview and write, and chain all
+		// blocks targeting that same file after checking each supplied path.
+		var rerr error
+		if _, known := after[e.Path]; !known && len(edits) > 1 {
+			var info os.FileInfo
+			info, rerr = os.Stat(e.Path)
+			if rerr == nil {
+				for path, previous := range files {
+					if os.SameFile(info, previous) {
+						e.Path = path
+						break
+					}
+				}
+				files[e.Path] = info
+			}
+		}
 		cur, seen := after[e.Path]
 		if !seen {
-			data, rerr := readRegularFile(e.Path)
+			var data []byte
+			if rerr == nil {
+				data, rerr = readRegularFile(e.Path)
+			}
 			if rerr != nil {
 				// Same recovery posture as editPlan: suggest near-matches but never
 				// silently patch a different file than the one named.
@@ -100,6 +121,9 @@ func planPatchSkipping(edits []PatchEdit) (order []string, before, after map[str
 			out, _, ok, hint := looseReplace(cur, e.Search, e.Replace)
 			if !ok {
 				if cur != before[e.Path] && strings.Count(before[e.Path], e.Search) == 1 {
+					if path := filepath.Clean(edits[i].Path); path != e.Path {
+						return nil, nil, nil, nil, fmt.Errorf("edit %d: %s and %s are the same file. An earlier edit changed this text. Keep both edits in one batch and search only for the distinct fragment each changes, or match the second search against the first replacement (nothing was written)", i+1, path, e.Path)
+					}
 					// The text IS in the file — an earlier block of this batch
 					// rewrote it. "Re-read the file" would show it unchanged and
 					// the model would resend the same batch.
@@ -141,6 +165,13 @@ func ApplyPatch(edits []PatchEdit) (string, error) {
 		}
 	}
 	res := fmt.Sprintf("applied %d edit(s) across %d file(s): %s", len(edits)-len(skipped), len(order), strings.Join(order, ", "))
+	// Only the first spelling of each file is a key in after.
+	for _, e := range edits {
+		if _, ok := after[filepath.Clean(e.Path)]; !ok {
+			res += " (multiple paths refer to the same file; edits were combined in order)"
+			break
+		}
+	}
 	if len(skipped) > 0 {
 		res += fmt.Sprintf(" (skipped edit(s) %s: search and replace were identical — nothing to change there)", joinInts(skipped))
 	}

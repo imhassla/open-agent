@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -77,6 +78,7 @@ func (a *Agent) snapshotEditTargets(tc llm.ToolCall) []fileSnap {
 		}
 	}
 	var snaps []fileSnap
+	var captured []os.FileInfo
 	seen := map[string]bool{}
 	for _, p := range paths {
 		if p == "" {
@@ -92,7 +94,12 @@ func (a *Agent) snapshotEditTargets(tc llm.ToolCall) []fileSnap {
 		case err != nil:
 			snaps = append(snaps, fileSnap{path: p})
 		case fi.Mode().IsRegular() && fi.Size() <= maxSnapshotFile:
+			// Match patch planning: report one diff per underlying file.
+			if slices.ContainsFunc(captured, func(prev os.FileInfo) bool { return os.SameFile(fi, prev) }) {
+				continue
+			}
 			if b, rerr := os.ReadFile(p); rerr == nil {
+				captured = append(captured, fi)
 				snaps = append(snaps, fileSnap{path: p, before: string(b), existed: true})
 			}
 		}
