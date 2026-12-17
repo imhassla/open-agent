@@ -405,8 +405,8 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 		// Budget gate: on exhaustion return the best partial result, never (nil,error).
 		if !bud.Step() {
 			_, reason := bud.Exhausted()
-			if reason == "max_steps" { // never past a money cap: that report is written within reportReserve
-				if r := a.finalReport(ctx, opts, reason, step); r != nil {
+			if reason == "max_steps" {
+				if r := a.finalReport(ctx, bud, opts, reason, step); r != nil {
 					return r, nil
 				}
 			}
@@ -422,11 +422,7 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 		}
 		if a.WrapUp && step > 1 {
 			if rem, bounded := bud.CostHeadroom(); bounded && rem < reportReserve*(rem+bud.CostUSD()) {
-				o := opts
-				if price := llm.OutputPricePerToken(a.Model); price > 0 {
-					o.MaxTokens = min(o.MaxTokens, int(max(rem/price, 16)))
-				}
-				if r := a.finalReport(ctx, o, "max_cost", step); r != nil {
+				if r := a.finalReport(ctx, bud, opts, "max_cost", step); r != nil {
 					return r, nil
 				}
 			}
@@ -726,6 +722,12 @@ func completionBudget(bud *budget.Budget, model string, limit int) (int, string)
 	if over, reason := bud.Exhausted(); over {
 		return 0, reason
 	}
+	return completionHeadroom(bud, model, limit)
+}
+
+// The final report can run one call past the step cap. The remaining token
+// and cost limits still apply, including those inherited from a parent.
+func completionHeadroom(bud *budget.Budget, model string, limit int) (int, string) {
 	if tokens, bounded := bud.TokenHeadroom(); bounded {
 		if tokens == 0 {
 			return 0, "max_tokens"

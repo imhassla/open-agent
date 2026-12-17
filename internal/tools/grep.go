@@ -81,6 +81,16 @@ func Grep(ctx context.Context, pattern, root string, max int) (string, error) {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		// Opening a FIFO can block indefinitely before the next context
+		// check. Follow file symlinks only when their targets are regular.
+		if d.Type()&os.ModeSymlink != 0 {
+			info, err := os.Stat(p)
+			if err != nil || !info.Mode().IsRegular() {
+				return nil
+			}
+		} else if !d.Type().IsRegular() {
+			return nil
+		}
 		f, err := os.Open(p)
 		if err != nil {
 			return nil

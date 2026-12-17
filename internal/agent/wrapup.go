@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/imhassla/open-agent/internal/budget"
 	"github.com/imhassla/open-agent/internal/event"
 	"github.com/imhassla/open-agent/internal/llm"
 )
@@ -33,7 +34,7 @@ const reportReserve = 0.15
 // cap is crossed) or "max_cost" when the cost cap is about to be reached
 // (reportReserve). nil when WrapUp is off or the call yields no text (the
 // caller then goes on or salvages a partial as before).
-func (a *Agent) finalReport(ctx context.Context, opts llm.ChatOptions, reason string, step int) *Result {
+func (a *Agent) finalReport(ctx context.Context, bud *budget.Budget, opts llm.ChatOptions, reason string, step int) *Result {
 	if !a.WrapUp || ctx.Err() != nil {
 		return nil
 	}
@@ -42,26 +43,19 @@ func (a *Agent) finalReport(ctx context.Context, opts llm.ChatOptions, reason st
 	default:
 		return nil
 	}
+	limit, stop := completionHeadroom(bud, a.Model, opts.MaxTokens)
+	if stop != "" {
+		return a.partial(stop, step)
+	}
+	opts.MaxTokens = limit
 	a.msgs = append(a.msgs, llm.Message{Role: "user", Content: finalReportNote})
 	a.emit(event.Event{Kind: "task", TaskID: a.Label, Model: a.Model, Text: "final-report"})
 	resp, elapsed, err := a.chat(ctx, opts)
 	if err != nil || resp == nil {
+		a.chargeCutOff(resp, bud, step+1, elapsed)
 		return nil
 	}
-	cost := resp.Usage.Cost
-	if cost == 0 {
-		cost = llm.CostUSD(a.Model, resp.Usage.PromptTokens, resp.Usage.CompletionTokens)
-	}
-	a.TotalCost += cost
-	a.TotalTokens += resp.Usage.EffectiveTotal()
-	a.TotalCachedTokens += resp.Usage.CachedTokens()
-	if a.Budget != nil {
-		a.Budget.ChargeUsage(resp.Usage.PromptTokens, resp.Usage.CompletionTokens, resp.Usage.TotalTokens, cost)
-	}
-	a.emit(event.Event{Kind: "step", TaskID: a.Label, Model: a.Model, Step: step + 1, Tokens: resp.Usage.EffectiveTotal(),
-		PromptTokens: resp.Usage.PromptTokens, CompletionTokens: resp.Usage.CompletionTokens,
-		CachedTokens: resp.Usage.CachedTokens(), Cost: cost, Provider: resp.Provider,
-		ElapsedMS: elapsed.Milliseconds()})
+	a.chargeUsage(resp, bud, step+1, elapsed)
 
 	msg := resp.Message
 	msg.Role = "assistant"

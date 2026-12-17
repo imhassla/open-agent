@@ -772,6 +772,7 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 	}
 
 	done, malformed := false, false
+	var chunk streamChunk
 	sc := bufio.NewScanner(stream)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	for sc.Scan() {
@@ -789,7 +790,10 @@ func (c *Client) readStream(stream io.Reader, body []byte, opt ChatOptions, onTe
 			done = true
 			break
 		}
-		var chunk streamChunk
+		// Reuse the choice storage within this stream. Unmarshal leaves
+		// omitted fields untouched, so reset both the elements and header.
+		clear(chunk.Choices)
+		chunk = streamChunk{Choices: chunk.Choices[:0]}
 		if json.Unmarshal(payload, &chunk) != nil {
 			// Dropping even one delta can leave valid but wrong tool arguments.
 			malformed = true

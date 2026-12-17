@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -103,6 +104,21 @@ func newCheckpointStore() *checkpointStore {
 func (s *checkpointStore) git(args ...string) (string, error) {
 	full := append([]string{"--git-dir=" + s.gitDir, "--work-tree=" + s.workTree}, args...)
 	cmd := exec.Command("git", full...)
+	// Git hooks export repository-local variables. Even with --git-dir,
+	// those can make a snapshot stage into the user's index or write its
+	// objects outside the shadow repository. Keep global Git preferences.
+	cmd.Env = slices.DeleteFunc(os.Environ(), func(entry string) bool {
+		key, _, _ := strings.Cut(entry, "=")
+		switch key {
+		case "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_COMMON_DIR",
+			"GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+			"GIT_NAMESPACE", "GIT_QUARANTINE_PATH", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE",
+			"GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS", "GIT_PREFIX",
+			"GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT":
+			return true
+		}
+		return false
+	})
 	// Own process group: a Ctrl-C meant for the session must not kill a
 	// snapshot or a /rewind checkout halfway.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -168,7 +184,21 @@ func nestedGitBelow(root string) bool {
 	found := false
 	seen := 0
 	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-		if err != nil || !d.IsDir() {
+		if err != nil {
+			return nil
+		}
+		// Submodules and linked worktrees use a .git file. The root's
+		// own metadata is never part of the shadow work tree.
+		if p != root && d.Name() == ".git" {
+			if filepath.Dir(p) != root {
+				found = true
+				return filepath.SkipAll
+			}
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+		}
+		if !d.IsDir() {
 			return nil
 		}
 		if seen++; seen > 4000 {
@@ -177,12 +207,6 @@ func nestedGitBelow(root string) bool {
 		n := d.Name()
 		if p != root && (n == "node_modules" || n == "vendor" || n == ".venv" || n == "venv" || n == "target" || n == "dist") {
 			return filepath.SkipDir
-		}
-		// The project's OWN .git at the root is expected (shadow-git uses a separate
-		// git-dir); only a .git in a SUBDIRECTORY is a nested repo/submodule.
-		if n == ".git" && filepath.Dir(p) != root {
-			found = true
-			return filepath.SkipAll
 		}
 		return nil
 	})
