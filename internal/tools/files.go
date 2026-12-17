@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -438,6 +439,9 @@ func outlineAfter(s []byte, after int) string {
 // numbering and a header carrying the total line count so the caller can page.
 // start<=0 defaults to 1; end<=0 or past EOF defaults to the last line.
 func ReadFileLines(path string, start, end int) (string, error) {
+	if end > 0 && start > end {
+		return "", fmt.Errorf("read_file: start=%d exceeds end=%d; use a 1-based inclusive range", start, end)
+	}
 	f, size, err := openRegularFile(path, nil)
 	if err != nil && os.IsNotExist(err) {
 		if matches := resolveNear(path); len(matches) == 1 {
@@ -466,11 +470,22 @@ func ReadFileLines(path string, start, end int) (string, error) {
 		return fmt.Sprintf("# %s has %d lines; start %d is past EOF", path, total, start), nil
 	}
 	var b strings.Builder
+	// Reserve the expected page once. The range and the number of
+	// digits can be large, so bound the estimate before multiplying.
+	b.Grow(min(rangeMaxChars, min(len(data), rangeMaxChars)+7*min(end-start+1, rangeMaxChars)) + len(path) + 64)
+	var digits [20]byte
 	fmt.Fprintf(&b, "# %s (lines %d-%d of %d)\n", path, start, end, total)
 	for i := start; i <= end; i++ {
 		line, rest, _ := bytes.Cut(data, []byte("\n"))
 		data = rest
-		fmt.Fprintf(&b, "%6d\t%s\n", i, line)
+		number := strconv.AppendInt(digits[:0], int64(i), 10)
+		if len(number) < 6 {
+			b.WriteString("      "[:6-len(number)])
+		}
+		b.Write(number)
+		b.WriteByte('\t')
+		b.Write(line)
+		b.WriteByte('\n')
 		// A range read is bounded too: start=1 on a huge file must not dump the
 		// whole file into the context. The marker names the exact resume line.
 		if b.Len() > rangeMaxChars && i < end {
@@ -499,20 +514,23 @@ func readWindow(r io.Reader, size int64, start, end int) ([]byte, int, error) {
 				for ; line < start; line++ {
 					block = block[bytes.IndexByte(block, '\n')+1:]
 				}
-				for len(block) > 0 {
-					i := bytes.IndexByte(block, '\n')
+				// Copy the selected span once per block, including the
+				// complete line that crosses the output limit.
+				take := 0
+				for take < len(block) {
+					i := bytes.IndexByte(block[take:], '\n')
 					if i < 0 {
-						data = append(data, block...)
+						take = len(block)
 						break
 					}
-					data = append(data, block[:i+1]...)
-					block = block[i+1:]
-					if line == end || len(data) >= rangeMaxChars {
+					take += i + 1
+					if line == end || len(data)+take >= rangeMaxChars {
 						done = true
 						break
 					}
 					line++
 				}
+				data = append(data, block[:take]...)
 			}
 		}
 		if err == io.EOF {

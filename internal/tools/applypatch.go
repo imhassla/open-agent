@@ -53,6 +53,9 @@ func planPatchSkipping(edits []PatchEdit) (order []string, before, after map[str
 	before = map[string]string{}
 	after = map[string]string{}
 	files := make(map[string]os.FileInfo)
+	// An exact search can be created and consumed entirely within a
+	// batch. Remember it even if the original disk text never had it.
+	consumed := make(map[string][]string)
 	for i, e := range edits {
 		if e.Path == "" {
 			return nil, nil, nil, nil, fmt.Errorf("edit %d: path must not be empty (nothing was written)", i+1)
@@ -121,14 +124,14 @@ func planPatchSkipping(edits []PatchEdit) (order []string, before, after map[str
 		case n == 0:
 			// A previous block consumed an exact match. Loose recovery
 			// here could silently retarget the edit to another line.
-			if cur != before[e.Path] && strings.Contains(before[e.Path], e.Search) {
+			removed := slices.ContainsFunc(consumed[e.Path], func(text string) bool {
+				return strings.Contains(text, e.Search)
+			})
+			if removed || (cur != before[e.Path] && strings.Contains(before[e.Path], e.Search)) {
 				if path := filepath.Clean(edits[i].Path); path != e.Path {
 					return nil, nil, nil, nil, fmt.Errorf("edit %d: %s and %s are the same file. An earlier edit changed this text. Keep both edits in one batch and search only for the distinct fragment each changes, or match the second search against the first replacement (nothing was written)", i+1, path, e.Path)
 				}
-				// The text IS in the file — an earlier block of this batch
-				// rewrote it. "Re-read the file" would show it unchanged and
-				// the model would resend the same batch.
-				return nil, nil, nil, nil, fmt.Errorf("edit %d: search text not found in %s as an earlier edit of this same batch leaves it — the text IS in the file, but that earlier block already changed those lines: "+
+				return nil, nil, nil, nil, fmt.Errorf("edit %d: search text not found in %s as an earlier edit of this same batch leaves it: "+
 					"merge the overlapping blocks into one, or write this search against the text as the earlier block leaves it (nothing was written)", i+1, e.Path)
 			}
 			out, _, ok, hint := looseReplace(cur, e.Search, e.Replace)
@@ -142,6 +145,9 @@ func planPatchSkipping(edits []PatchEdit) (order []string, before, after map[str
 			continue
 		case ambiguity != "":
 			return nil, nil, nil, nil, fmt.Errorf("edit %d: search text occurs %s in %s; add surrounding context to make it unique (nothing was written)", i+1, ambiguity, e.Path)
+		}
+		if i+1 < len(edits) {
+			consumed[e.Path] = append(consumed[e.Path], e.Search)
 		}
 		after[e.Path] = strings.Replace(cur, e.Search, e.Replace, 1)
 	}

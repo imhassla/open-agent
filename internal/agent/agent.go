@@ -1219,15 +1219,14 @@ func (a *Agent) dispatchCall(ctx context.Context, tc llm.ToolCall, run *toolRun)
 		}
 		if toolErr != "" {
 			fail("todo_write "+toolErr, toolErr)
-			out, _ := a.noteRepeat("todo_write", tc.Function.Arguments, toolErr)
-			return reply(out)
+			return reply(a.guardResult("todo_write", tc.Function.Arguments, toolErr))
 		}
 		a.todoMu.Lock()
 		a.todos = items
 		a.todoMu.Unlock()
 		rendered := renderTodos(items)
 		run.note, run.output = fmt.Sprintf("todo_write ok %d items", len(items)), rendered
-		out, _ := a.noteRepeat("todo_write", tc.Function.Arguments, rendered)
+		out := a.guardResult("todo_write", tc.Function.Arguments, rendered)
 		// LoadHistory restores the last successful plan from the result.
 		// Keep the loop guard, but never replace a plan with its suppression stub.
 		if !strings.HasPrefix(out, rendered) {

@@ -969,6 +969,12 @@ func (s *session) beginTurn() func() {
 // turn routes one user message: resolve intent (pin or classify) → converse (ask/code)
 // or orchestrate. A per-turn Ctrl-C aborts just this turn.
 func (s *session) turn(line string) {
+	s.turnWithRole(line, "")
+}
+
+// A slash command can select a worker for this turn only. Keep the session
+// pin intact while the worker runs and saves the dialog.
+func (s *session) turnWithRole(line string, explicit orchestrator.Role) {
 	s.traceUser(line)
 	ctx, done := s.turnContext()
 	defer done()
@@ -977,6 +983,10 @@ func (s *session) turn(line string) {
 		return
 	}
 	defer s.beginTurn()()
+	if explicit != "" {
+		s.converse(ctx, explicit, line)
+		return
+	}
 	// "continue" after a cut-short /research resumes the research, not a code turn.
 	if len(s.carry) > 0 && s.carryRole != s.pin && reContinue.MatchString(line) {
 		s.converse(ctx, s.carryRole, line)
@@ -1928,7 +1938,7 @@ func (s *session) slash(line string) bool {
 	case "/code":
 		if arg != "" {
 			s.checkpointTurn()
-			s.turn(arg)
+			s.turnWithRole(arg, orchestrator.RoleCode)
 		} else if s.pin != orchestrator.RoleCode {
 			s.pin = orchestrator.RoleCode
 			fmt.Println("intent: code")
@@ -1986,6 +1996,7 @@ func (s *session) slash(line string) bool {
 func printSessionHelp(editor, live bool) {
 	fmt.Print(`commands:
   (just type)               a code turn: the agent works in this directory
+  /code [task]              run one coding task, or switch to code mode without a task
   /ask <question>           side question outside the project: no dialog context, not added to it;
                             works while a turn runs (the answer prints when ready)
   /research <question>      research (web + this directory, read-only); report saved to ./reports
