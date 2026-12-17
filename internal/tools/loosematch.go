@@ -141,9 +141,15 @@ func looseReplace(content, old, repl string) (out, note string, ok bool, hint st
 			return "", "", false, "line numbers do not match the file; read the range again and copy the exact text"
 		}
 		crlf := strings.HasPrefix(content[end:], "\r\n") || strings.Contains(content[start:end], "\r\n")
-		// A numbered CRLF range from read_file retains the final CR.
+		// A single unterminated last line has no ending of its own.
+		// Extend it using the separator immediately before it.
+		if end == len(content) && len(oldLines) == 1 {
+			crlf = strings.HasSuffix(content[:start], "\r\n")
+		}
+		// A numbered CRLF replacement from read_file can retain the
+		// final CR even when the search text has been normalized.
 		// Its line ending is already present in the untouched suffix.
-		if first > 0 && !oldEnding && strings.HasSuffix(old, "\r") && strings.HasPrefix(content[end:], "\r\n") {
+		if first > 0 && !oldEnding && strings.HasPrefix(content[end:], "\r\n") {
 			replBody = strings.TrimSuffix(replBody, "\r")
 		}
 		if eatEnding {

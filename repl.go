@@ -671,17 +671,26 @@ func (s *session) compactHistory() {
 			s.history = agent.WithSkillReminder(trimTranscript(s.history, historyBudget-len(reminder)), reminder)
 		}()
 	}
-	// A single pair can't be summarized usefully — bound it with the drop loop.
-	if len(s.history) <= 2 {
-		s.dropOldestToBudget()
+	// If dropping reloadable bodies suffices, keep every conversation turn
+	// verbatim and avoid sending the older exchanges to the summarizer.
+	limit := historyBudget - len(reminder)
+	conversation := 0
+	for _, m := range s.history {
+		if m.Name != "skill_context" {
+			conversation += len(m.Content)
+		}
+	}
+	if conversation <= limit || len(s.history) <= 2 {
+		s.history = trimTranscript(s.history, limit)
 		return
 	}
+	const summaryHeader = "[Summary of earlier conversation]\n"
 	// Split at a complete turn before summarizing. Otherwise the reply to
 	// the last summarized question can fall outside both the summary and
 	// the retained tail. Include turns too large for the tail in the summary.
 	// Count up to six conversational messages. Reloadable skill bodies
 	// can be trimmed separately and must not displace the latest request.
-	cut, remaining, messages := len(s.history), historyBudget-len(reminder), 6
+	cut, remaining, messages := len(s.history), limit, 6
 	for i := len(s.history) - 1; i > 0 && messages > 0; i-- {
 		m := s.history[i]
 		if m.Name == "skill_context" {
@@ -693,6 +702,12 @@ func (s *session) compactHistory() {
 		}
 		messages--
 		if m.Role == "user" && m.Name == "" {
+			// The last exchange fits, but even the summary header would
+			// crowd it out. The summary would be discarded immediately.
+			if cut == len(s.history) && remaining <= len(summaryHeader) {
+				s.history = trimTranscript(s.history, limit)
+				return
+			}
 			cut = i
 		}
 	}
@@ -711,7 +726,7 @@ func (s *session) compactHistory() {
 		return
 	}
 	rebuilt := make([]llm.Message, 0, len(tail)+1)
-	rebuilt = append(rebuilt, llm.Message{Role: "user", Content: "[Summary of earlier conversation]\n" + summary})
+	rebuilt = append(rebuilt, llm.Message{Role: "user", Content: summaryHeader + summary})
 	rebuilt = append(rebuilt, tail...)
 	// Use the same whole-turn trimming as the fallback. If the summary
 	// crowds out the last exchange, the newer instructions take priority.

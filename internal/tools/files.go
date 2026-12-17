@@ -9,7 +9,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -405,12 +404,63 @@ func ReadFile(path string, maxChars int) (string, error) {
 		note, shown, len(shown), totalBytes, shownLines, totalLines, shownLines+1, outline), nil
 }
 
-// declRe matches a top-level declaration line in common languages.
-var declRe = regexp.MustCompile(`^((func(tion)?|type(def)?|var|const|class|def|async def|interface|struct|enum|impl|fn|pub|export|module|package)\b|#{1,3} )`)
+// outlineKeyword checks the first token only. An ASCII regexp word boundary
+// splits valid identifiers such as class名 and function$helper.
+func outlineKeyword(line []byte, nested bool) bool {
+	if len(line) == 0 {
+		return false
+	}
+	if line[0] == '#' && !nested {
+		i := 1
+		for i < len(line) && i < 3 && line[i] == '#' {
+			i++
+		}
+		return i < len(line) && (line[i] == ' ' || line[i] == '\t')
+	}
+	if line[0] < 'a' || line[0] > 'z' {
+		return false
+	}
+	if nested && line[0] != 'a' && line[0] != 'c' && line[0] != 'd' && line[0] != 'f' && line[0] != 'p' {
+		return false
+	}
+	i := 1
+	for i < len(line) && line[i] >= 'a' && line[i] <= 'z' {
+		if i >= len("interface") {
+			return false
+		}
+		i++
+	}
+	space := i < len(line) && (line[i] == ' ' || line[i] == '\t')
+	if i < len(line) && !space {
+		c := line[i]
+		if c >= utf8.RuneSelf || c == '_' || c == '$' || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			return false
+		}
+	}
+	switch string(line[:i]) {
+	case "async":
+		if !space {
+			return false
+		}
+		body := bytes.TrimLeft(line[i:], " \t")
+		return followedBySpace(body, "def") || followedBySpace(body, "function")
+	case "pub":
+		if !nested {
+			return true
+		}
+		body := bytes.TrimPrefix(line[i:], []byte("(crate)"))
+		return len(body) > 0 && (body[0] == ' ' || body[0] == '\t') && followedBySpace(bytes.TrimLeft(body, " \t"), "fn")
+	case "def", "fn", "class":
+		return !nested || space
+	case "func", "function", "type", "typedef", "var", "const", "interface", "struct", "enum", "impl", "export", "module", "package":
+		return !nested
+	}
+	return false
+}
 
-// nestedDeclRe matches an indented method/class (Python classes, Rust impls):
-// without it a class-based module's outline was empty past the cut.
-var nestedDeclRe = regexp.MustCompile(`^(def|async def|class|fn|pub fn|pub\(crate\) fn) `)
+func followedBySpace(line []byte, word string) bool {
+	return len(line) > len(word) && string(line[:len(word)]) == word && (line[len(word)] == ' ' || line[len(word)] == '\t')
+}
 
 // Count the entire file but only examine the first fragment of a long line.
 // Selected declarations must not retain the reader's reusable buffer.
@@ -451,23 +501,24 @@ func scanOutline(r io.Reader, after int) (string, int, int64, error) {
 			if number <= after || len(line) == 0 {
 				continue
 			}
-			if line[0] == ' ' || line[0] == '\t' {
-				// Check the 1–8 byte indent separately to simplify the hot regex.
-				body := bytes.TrimLeft(line, " \t")
-				if len(line)-len(body) > 8 || !nestedDeclRe.Match(body) {
-					continue
-				}
+			// Skip punctuation and comments before scanning the token.
+			c := line[0]
+			if c != ' ' && c != '\t' && c != '#' && (c < 'a' || c > 'z') {
+				continue
+			}
+			indent := 0
+			for indent < len(line) && indent <= 8 && (line[indent] == ' ' || line[indent] == '\t') {
+				indent++
+			}
+			if indent > 8 || !outlineKeyword(line[indent:], indent > 0) {
+				continue
+			}
+			if indent > 0 {
 				if len(top)+len(nested) < budget {
 					nested = append(nested, declaration{number, bytes.Clone(line[:min(len(line), preview)])})
 				}
-			} else {
-				// Only lowercase keywords and Markdown headings can match.
-				if (line[0] != '#' && (line[0] < 'a' || line[0] > 'z')) || !declRe.Match(line) {
-					continue
-				}
-				if len(top) < budget {
-					top = append(top, declaration{number, bytes.Clone(line[:min(len(line), preview)])})
-				}
+			} else if len(top) < budget {
+				top = append(top, declaration{number, bytes.Clone(line[:min(len(line), preview)])})
 			}
 			total++
 		}

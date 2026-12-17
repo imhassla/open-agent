@@ -477,11 +477,16 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 			a.chargeCutOff(resp, bud, step, elapsed)
 			var ae *llm.APIError
 			switch {
+			case ctx.Err() != nil:
+				return a.interruptedStream(ctx.Err(), resp, step), nil
 			case errors.As(err, &ae) && ae.Kind == llm.ErrContextLength:
 				// Context overflow: compact older turns and retry once. If it still
 				// overflows (or compaction fails), salvage the best partial answer
 				// rather than discarding all work.
 				cerr := a.compact(ctx, bud)
+				if ctx.Err() != nil {
+					return a.interruptedStream(ctx.Err(), nil, step), nil
+				}
 				callOpts.MaxTokens, stop = completionBudget(bud, a.Model, opts.MaxTokens)
 				if stop != "" {
 					return a.partial(stop, step), nil
@@ -492,6 +497,9 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 				resp, elapsed, err = a.chat(ctx, callOpts)
 				if err != nil {
 					a.chargeCutOff(resp, bud, step, elapsed)
+					if ctx.Err() != nil {
+						return a.interruptedStream(ctx.Err(), resp, step), nil
+					}
 					return a.partial("context_length", step), nil
 				}
 			case errors.As(err, &ae) && poisonedToolCall(ae) && a.poisonNudges < 1 && a.dropLastToolExchange():
@@ -504,18 +512,6 @@ func (a *Agent) Send(ctx context.Context, userInput string) (*Result, error) {
 				a.poisonNudges++
 				a.msgs = append(a.msgs, llm.Message{Role: "user", Content: "(your previous tool call was rejected by the provider as invalid or too large, and has been removed — retry with SMALL incremental edits: create or modify large files in parts, at most ~150 lines per tool call)"})
 				continue
-			case ctx.Err() != nil:
-				// The CALLER's context ended: Ctrl-C ("interrupted") or the run's
-				// deadline ("timeout"). Salvage the best partial instead of
-				// discarding the whole turn — otherwise the interrupted work never
-				// enters the transcript and the next "continue" turn has no context
-				// to act on. Only the caller's context counts: the HTTP client's own
-				// timeout also unwraps to DeadlineExceeded, and a hung provider is a
-				// failure to report, not the user pressing Ctrl-C.
-				if errors.Is(ctx.Err(), context.Canceled) {
-					return a.partial("interrupted", step), nil
-				}
-				return a.partial("timeout", step), nil
 			default:
 				return nil, fmt.Errorf("step %d: %w", step, err)
 			}
@@ -909,6 +905,22 @@ func (a *Agent) partial(reason string, steps int) *Result {
 		// it has already been written to StreamOut — don't let the caller reprint it.
 		AnswerStreamed: fromAssistant && a.Streaming,
 	}
+}
+
+// interruptedStream handles caller cancellation or deadline expiry only.
+// Provider timeouts can also unwrap to DeadlineExceeded and remain errors.
+// Preserve visible output for continuation without replaying unfinished tools
+// or private reasoning from the cut-off response.
+func (a *Agent) interruptedStream(cause error, resp *llm.Response, step int) *Result {
+	if resp != nil {
+		if text := stripThink(resp.Message.Content); text != "" {
+			a.msgs = append(a.msgs, llm.Message{Role: "assistant", Content: text})
+		}
+	}
+	if errors.Is(cause, context.Canceled) {
+		return a.partial("interrupted", step)
+	}
+	return a.partial("timeout", step)
 }
 
 // bestPartialAnswer returns the best salvageable text and whether it came from an
