@@ -676,14 +676,31 @@ func (s *session) compactHistory() {
 		s.dropOldestToBudget()
 		return
 	}
-	// Summarize everything before a recent tail; ALWAYS leave ≥1 message to
-	// summarize (head) even when the whole history is only a few big messages.
-	tailN := 6
-	if tailN > len(s.history)-1 {
-		tailN = len(s.history) - 1
+	// Split at a complete turn before summarizing. Otherwise the reply to
+	// the last summarized question can fall outside both the summary and
+	// the retained tail. Include turns too large for the tail in the summary.
+	// Count up to six conversational messages. Reloadable skill bodies
+	// can be trimmed separately and must not displace the latest request.
+	cut, remaining, messages := len(s.history), historyBudget-len(reminder), 6
+	for i := len(s.history) - 1; i > 0 && messages > 0; i-- {
+		m := s.history[i]
+		if m.Name == "skill_context" {
+			continue
+		}
+		remaining -= len(m.Content)
+		if remaining < 0 {
+			break
+		}
+		messages--
+		if m.Role == "user" && m.Name == "" {
+			cut = i
+		}
 	}
-	head := s.history[:len(s.history)-tailN]
-	tail := append([]llm.Message(nil), s.history[len(s.history)-tailN:]...)
+	if cut == len(s.history) && remaining >= 0 && messages > 0 {
+		s.dropOldestToBudget()
+		return
+	}
+	head, tail := s.history[:cut], s.history[cut:]
 
 	summary, tokens, cost, err := s.summarize(head)
 	// The API call happened regardless of the result — charge it always.
@@ -696,11 +713,6 @@ func (s *session) compactHistory() {
 	rebuilt := make([]llm.Message, 0, len(tail)+1)
 	rebuilt = append(rebuilt, llm.Message{Role: "user", Content: "[Summary of earlier conversation]\n" + summary})
 	rebuilt = append(rebuilt, tail...)
-	// The six-message tail can start with a reply whose question went
-	// into the summary. Only keep complete turns after the summary.
-	for len(rebuilt) > 1 && rebuilt[1].Role == "assistant" {
-		rebuilt = append(rebuilt[:1], rebuilt[2:]...)
-	}
 	// Use the same whole-turn trimming as the fallback. If the summary
 	// crowds out the last exchange, the newer instructions take priority.
 	s.history = trimTranscript(rebuilt, historyBudget)

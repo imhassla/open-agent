@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -347,7 +348,7 @@ func ReadFile(path string, maxChars int) (string, error) {
 	if maxChars <= 0 {
 		maxChars = readFileDefaultChars
 	}
-	data, err := readRegularFile(path)
+	f, size, err := openRegularFile(path, nil)
 	note := ""
 	if err != nil && os.IsNotExist(err) {
 		switch matches := resolveNear(path); len(matches) {
@@ -357,7 +358,7 @@ func ReadFile(path string, maxChars int) (string, error) {
 			// Unambiguous: serve the resolved file (flagged) instead of burning a
 			// model round-trip on the ENOENT.
 			note = fmt.Sprintf("# note: %s not found; reading %s instead\n", path, matches[0])
-			data, err = readRegularFile(matches[0])
+			f, size, err = openRegularFile(matches[0], nil)
 		default:
 			return "", fmt.Errorf("%s", notFoundHint(path, matches))
 		}
@@ -366,45 +367,54 @@ func ReadFile(path string, maxChars int) (string, error) {
 		return "", err
 	}
 	// The note stays outside the truncation math so the resume line is exact.
-	s := data
+	defer f.Close()
+	var prefix bytes.Buffer
+	prefix.Grow(int(min(max(size, 0), int64(maxChars), 8<<20)) + bytes.MinRead)
+	// One lookahead byte distinguishes a complete last line from a partial one.
+	if _, err := prefix.ReadFrom(io.LimitReader(f, min(int64(maxChars), math.MaxInt64-1)+1)); err != nil {
+		return "", err
+	}
+	s := prefix.Bytes()
 	if len(s) <= maxChars {
 		return note + string(s), nil
 	}
 	shown := s[:maxChars]
-	totalLines := bytes.Count(s, []byte("\n"))
-	if s[len(s)-1] != '\n' {
-		totalLines++
+	cut := bytes.LastIndexByte(s, '\n')
+	partial := cut < 0
+	shownLines := 1
+	if !partial {
+		shown = s[:cut]
+		shownLines += bytes.Count(shown, []byte("\n"))
 	}
-	// Cut at the last complete line, even when the first line is empty.
-	if i := bytes.LastIndexByte(shown, '\n'); i >= 0 {
-		shown = shown[:i]
-	} else if s[maxChars] != '\n' {
+	outline, totalLines, totalBytes, err := scanOutline(io.MultiReader(bytes.NewReader(s), f), shownLines)
+	if err != nil {
+		return "", err
+	}
+	if partial {
 		// Line ranges cannot resume mid-line. Keep a valid UTF-8 prefix and
 		// point back to the first line so the rest of it isn't skipped.
 		for len(shown) > 0 && !utf8.RuneStart(s[len(shown)]) {
 			shown = shown[:len(shown)-1]
 		}
 		return fmt.Sprintf("%s%s\n…[truncated: %d of %d bytes (partial line 1 of %d). Read the full line with read_file end=1 start=1]%s",
-			note, shown, len(shown), len(s), totalLines, outlineAfter(s, 1)), nil
-	} else if totalLines == 1 {
+			note, shown, len(shown), totalBytes, totalLines, outline), nil
+	} else if totalLines == shownLines {
 		return note + string(shown) + "\n…[truncated: only the final newline was omitted]", nil
 	}
-	shownLines := bytes.Count(shown, []byte("\n")) + 1
 	return fmt.Sprintf("%s%s\n…[truncated: %d of %d chars (lines 1-%d of %d). Read only the part you need with read_file start/end; to page on, start=%d]%s",
-		note, shown, len(shown), len(s), shownLines, totalLines, shownLines+1, outlineAfter(s, shownLines)), nil
+		note, shown, len(shown), totalBytes, shownLines, totalLines, shownLines+1, outline), nil
 }
 
 // declRe matches a top-level declaration line in common languages.
-var declRe = regexp.MustCompile(`^(func|type|var|const|class|def|async def|interface|struct|enum|impl|fn|pub |export |module|package|#{1,3} )`)
+var declRe = regexp.MustCompile(`^((func(tion)?|type(def)?|var|const|class|def|async def|interface|struct|enum|impl|fn|pub|export|module|package)\b|#{1,3} )`)
 
 // nestedDeclRe matches an indented method/class (Python classes, Rust impls):
 // without it a class-based module's outline was empty past the cut.
 var nestedDeclRe = regexp.MustCompile(`^(def|async def|class|fn|pub fn|pub\(crate\) fn) `)
 
-// outlineAfter lists the top-level declarations after line `after` (1-based)
-// with their line numbers — the map a truncated read gives the model instead
-// of the rest of the file.
-func outlineAfter(s []byte, after int) string {
+// Count the entire file but only examine the first fragment of a long line.
+// Selected declarations must not retain the reader's reusable buffer.
+func scanOutline(r io.Reader, after int) (string, int, int64, error) {
 	// Top-level declarations get the budget first, nested methods fill the
 	// rest: a 100-method class must not crowd out the declarations after it.
 	const budget = 60
@@ -416,33 +426,58 @@ func outlineAfter(s []byte, after int) string {
 	// could still appear in the outline. Avoid a slice for every line.
 	top, nested := make([]declaration, 0, budget), make([]declaration, 0, budget)
 	number, total := 0, 0
-	for line := range bytes.SplitSeq(s, []byte("\n")) {
-		number++
-		if number <= after || len(line) == 0 {
-			continue
+	// Carry at most the display limit plus one lookahead byte across reads.
+	const preview = 121
+	var size int64
+	buf := make([]byte, 64<<10)
+	pending := 0
+	for {
+		n, err := r.Read(buf[pending:])
+		size += int64(n)
+		if err != nil && err != io.EOF {
+			return "", 0, 0, err
 		}
-		if line[0] == ' ' || line[0] == '\t' {
-			// Check the 1–8 byte indent separately to simplify the hot regex.
-			body := bytes.TrimLeft(line, " \t")
-			if len(line)-len(body) > 8 || !nestedDeclRe.Match(body) {
+		block := buf[:pending+n]
+		for len(block) > 0 {
+			var line []byte
+			if i := bytes.IndexByte(block, '\n'); i >= 0 {
+				line, block = block[:i], block[i+1:]
+			} else if err == io.EOF {
+				line, block = block, nil
+			} else {
+				break
+			}
+			number++
+			if number <= after || len(line) == 0 {
 				continue
 			}
-			if len(top)+len(nested) < budget {
-				nested = append(nested, declaration{number, line})
+			if line[0] == ' ' || line[0] == '\t' {
+				// Check the 1–8 byte indent separately to simplify the hot regex.
+				body := bytes.TrimLeft(line, " \t")
+				if len(line)-len(body) > 8 || !nestedDeclRe.Match(body) {
+					continue
+				}
+				if len(top)+len(nested) < budget {
+					nested = append(nested, declaration{number, bytes.Clone(line[:min(len(line), preview)])})
+				}
+			} else {
+				// Only lowercase keywords and Markdown headings can match.
+				if (line[0] != '#' && (line[0] < 'a' || line[0] > 'z')) || !declRe.Match(line) {
+					continue
+				}
+				if len(top) < budget {
+					top = append(top, declaration{number, bytes.Clone(line[:min(len(line), preview)])})
+				}
 			}
-		} else {
-			// Only lowercase keywords and Markdown headings can match.
-			if (line[0] != '#' && (line[0] < 'a' || line[0] > 'z')) || !declRe.Match(line) {
-				continue
-			}
-			if len(top) < budget {
-				top = append(top, declaration{number, line})
-			}
+			total++
 		}
-		total++
+		if err == io.EOF {
+			break
+		}
+		pending = copy(buf[:preview], block)
 	}
 	if total == 0 {
-		return ""
+		return "", number, size, nil
 	}
 	pick := append(top, nested[:min(budget-len(top), len(nested))]...)
 	more := total - len(pick)
@@ -465,7 +500,7 @@ func outlineAfter(s []byte, after int) string {
 	if more > 0 {
 		fmt.Fprintf(&b, "\n  … %d more — grep -n for the one you need", more)
 	}
-	return "\nDeclarations further down (line: declaration):" + b.String()
+	return "\nDeclarations further down (line: declaration):" + b.String(), number, size, nil
 }
 
 // ReadFileLines returns lines [start,end] (1-based, inclusive) with cat -n style
@@ -662,6 +697,15 @@ func EditFile(path, oldStr, newStr string, replaceAll bool) (string, error) {
 	}
 	if note != "" {
 		note = "; " + note
+	}
+	// Report the bytes just written. Line-based grep strips the CR and
+	// cannot reliably verify a Windows edit for the worker.
+	if crlf := strings.Count(after, "\r\n"); crlf > 0 {
+		if crlf == strings.Count(after, "\n") && crlf == strings.Count(after, "\r") {
+			note += fmt.Sprintf("; wrote %d CRLF line endings", crlf)
+		} else {
+			note += "; mixed line endings (CRLF and unpaired CR or LF)"
+		}
 	}
 	return fmt.Sprintf("edited %s (%d replacement(s)%s)%s", path, n, note, whereChanged(before, after)), nil
 }

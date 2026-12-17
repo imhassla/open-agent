@@ -1696,12 +1696,16 @@ func (a *Agent) dropLastToolExchange() bool {
 	return false
 }
 
-// stripThink drops a leading <think>...</think> block emitted by reasoning models.
+// Only leading reasoning blocks are hidden. A literal closing tag in an
+// explanation must not erase the answer and trigger an empty-answer retry.
+// An unfinished leading block has no visible text yet.
 func stripThink(s string) string {
-	if i := strings.LastIndex(s, "</think>"); i != -1 {
-		return strings.TrimSpace(s[i+len("</think>"):])
+	s = strings.TrimSpace(s)
+	for strings.HasPrefix(s, "<think>") {
+		_, rest, _ := strings.Cut(s, "</think>")
+		s = strings.TrimSpace(rest)
 	}
-	return strings.TrimSpace(s)
+	return s
 }
 
 func truncate(s string, n int) string {

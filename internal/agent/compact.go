@@ -199,10 +199,5 @@ func (a *Agent) compact(ctx context.Context, bud *budget.Budget) error {
 // VisibleSummary removes leading reasoning blocks from a summary before
 // it becomes user context. An unfinished block has no visible answer.
 func VisibleSummary(content string) string {
-	summary := strings.TrimSpace(content)
-	for strings.HasPrefix(summary, "<think>") {
-		_, rest, _ := strings.Cut(summary, "</think>")
-		summary = strings.TrimSpace(rest)
-	}
-	return summary
+	return stripThink(content)
 }

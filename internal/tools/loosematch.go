@@ -141,6 +141,11 @@ func looseReplace(content, old, repl string) (out, note string, ok bool, hint st
 			return "", "", false, "line numbers do not match the file; read the range again and copy the exact text"
 		}
 		crlf := strings.HasPrefix(content[end:], "\r\n") || strings.Contains(content[start:end], "\r\n")
+		// A numbered CRLF range from read_file retains the final CR.
+		// Its line ending is already present in the untouched suffix.
+		if first > 0 && !oldEnding && strings.HasSuffix(old, "\r") && strings.HasPrefix(content[end:], "\r\n") {
+			replBody = strings.TrimSuffix(replBody, "\r")
+		}
 		if eatEnding {
 			if strings.HasPrefix(content[end:], "\r\n") {
 				end += 2
@@ -174,10 +179,33 @@ func looseReplace(content, old, repl string) (out, note string, ok bool, hint st
 	if len(hits) > 1 {
 		return "", "", false, fmt.Sprintf("ignoring indentation it matches %d places — add surrounding lines to make it unique", len(hits))
 	}
-	if first > 0 && oldLines[len(oldLines)-1] == "" {
-		return "", "", false, fmt.Sprintf("line-number prefixes were ignored. The search expected a blank line at line %d. Recheck lines %d-%d", first+len(oldLines)-1, first, first+len(oldLines)-1)
+	if first > 0 {
+		return "", "", false, numberedMismatch(content, first, oldLines)
 	}
 	return "", "", false, closestLineHint(content, oldLines)
+}
+
+// Report the first stale line in the requested range. A trailing blank
+// can be valid even when the lines above it have changed.
+func numberedMismatch(content string, first int, want []string) string {
+	for n := 1; n < first && content != ""; n++ {
+		_, content, _ = strings.Cut(content, "\n")
+	}
+	for i, expected := range want {
+		line, rest, _ := strings.Cut(content, "\n")
+		if content == "" || trimRightWS(line) != trimRightWS(expected) {
+			found := "EOF"
+			if content != "" {
+				found = strconv.Quote(clipBytes(strings.TrimSuffix(line, "\r"), 200))
+			}
+			if trimRightWS(expected) == "" {
+				return fmt.Sprintf("expected a blank line at line %d, found %s", first+i, found)
+			}
+			return fmt.Sprintf("expected %q at line %d, found %s", clipBytes(expected, 200), first+i, found)
+		}
+		content = rest
+	}
+	return ""
 }
 
 // closestLineHint points at the file line most similar to the search's first
