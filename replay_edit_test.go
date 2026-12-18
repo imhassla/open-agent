@@ -92,3 +92,35 @@ func TestReplayFirstEditGoReplaceFunc(t *testing.T) {
 		t.Errorf("missing first-edit line in %q", st.editSummary())
 	}
 }
+
+// TestReplayFirstEditAcrossStepRestart checks that a new worker restarting its
+// step counter at 1 still accumulates prior steps and cost before the edit.
+func TestReplayFirstEditAcrossStepRestart(t *testing.T) {
+	const trace = `{"Kind":"step","Step":1,"Model":"m","Cost":0.01}
+{"Kind":"toolres","Text":"read_file ok 20ch"}
+{"Kind":"step","Step":2,"Model":"m","Cost":0.02}
+{"Kind":"toolres","Text":"read_file ok 30ch"}
+{"Kind":"step","Step":1,"Model":"m","Cost":0.04}
+{"Kind":"toolres","Text":"edit_file ok 95ch"}
+`
+	var out strings.Builder
+	st := renderTrace(strings.NewReader(trace), &out, "test")
+	if st.firstEditTool != "edit_file" {
+		t.Fatalf("first edit = %+v, want edit_file", st)
+	}
+	if st.beforeEdit.calls != 2 {
+		t.Errorf("firstEditSteps = %d, want 2", st.beforeEdit.calls)
+	}
+	if diff := st.beforeEdit.cost - 0.03; diff > 1e-9 || diff < -1e-9 {
+		t.Errorf("firstEditCost = %v, want 0.03", st.beforeEdit.cost)
+	}
+	if st.total.calls != 3 {
+		t.Errorf("total steps = %d, want 3", st.total.calls)
+	}
+	if diff := st.total.cost - 0.07; diff > 1e-9 || diff < -1e-9 {
+		t.Errorf("total cost = %v, want 0.07", st.total.cost)
+	}
+	if !strings.Contains(st.editSummary(), "Before first explicit edit (edit_file) · steps 2 · ~$0.0300") {
+		t.Errorf("missing first-edit line in %q", st.editSummary())
+	}
+}

@@ -207,3 +207,33 @@ func TestWebSearchNonPositiveTotalFallsBack(t *testing.T) {
 		t.Errorf("budget tokens = %d, want 50", got)
 	}
 }
+
+func TestWebSearchFailedResultsAreTracedAndRetried(t *testing.T) {
+	em := &recEmitter{}
+	bud := budget.New(0, 0, 0, 0)
+	doer := &scriptDoer{fn: func(call int) (*llm.Response, error) {
+		switch call {
+		case 0:
+			return nil, context.DeadlineExceeded
+		case 1:
+			return &llm.Response{Message: llm.Message{Content: "  "}, Usage: llm.Usage{Cost: 0.002}}, nil
+		}
+		return &llm.Response{Message: llm.Message{Content: "answer"}, Usage: llm.Usage{Cost: 0.003}}, nil
+	}}
+	a := &Agent{Registry: CoreTools(), Emit: em}
+	RegisterWebSearch(a.Registry, doer, NewSearchCache(time.Minute), bud, em, "")
+	for i, args := range []string{`{}`, `{"query":"q"}`, `{"query":"q"}`, `{"query":"q"}`} {
+		got := a.dispatch(t.Context(), llm.ToolCall{Function: llm.FunctionCall{Name: "web_search", Arguments: args}})
+		e := em.events[len(em.events)-1]
+		wantErr := i < 3
+		if e.Kind != "toolres" || e.Tool.Err != wantErr || strings.Contains(e.Text, " ERROR:") != wantErr || strings.HasPrefix(got.Content, "ERROR:") != wantErr {
+			t.Errorf("call %d: trace %q, result %q", i, e.Text, got.Content)
+		}
+		if !wantErr && got.Content != "answer" {
+			t.Errorf("retry got %q, want answer", got.Content)
+		}
+	}
+	if doer.calls != 3 || bud.CostUSD() != 0.005 {
+		t.Errorf("calls=%d spend=%v, want 3 calls and both responses charged", doer.calls, bud.CostUSD())
+	}
+}

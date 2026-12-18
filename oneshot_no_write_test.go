@@ -67,3 +67,27 @@ func TestOneShotResumeApplyReminder(t *testing.T) {
 		})
 	}
 }
+
+func TestOneShotResumeSavedSkipApplyReminder(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	id, dir := ensureRunDir("paused")
+	data, err := json.Marshal(oneShotTranscript{
+		Role:              "code",
+		Goal:              "Inspect the project",
+		SkipApplyReminder: true,
+		Messages:          []llm.Message{{Role: "user", Content: "Inspect the project"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "transcript.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	model := &sessionSkillModel{}
+	d := &orchestrator.Deps{Client: model, Tlog: telemetry.Open("test.jsonl"), Rating: rating.Open("ratings.json")}
+	runOneShot(d, orchestrator.RoleCode, "", options{resume: id, jsonOut: true, noStream: true, maxSteps: 4, maxCostUSD: 2})
+	if len(model.seen) != 1 {
+		t.Errorf("got %d requests, want 1", len(model.seen))
+	}
+}

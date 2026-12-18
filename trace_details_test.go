@@ -42,3 +42,17 @@ func TestProviderSummaryParallelAndLegacy(t *testing.T) {
 		t.Fatal(sum)
 	}
 }
+
+func TestReplayShellFailure(t *testing.T) {
+	const trace = `{"Kind":"toolres","Text":"bash ok 44ch","Tool":{"Err":true,"Exit":7,"Output":"hidden"}}
+{"Kind":"toolres","Text":"bash ok 22ch","Tool":{"Err":true}}
+{"Kind":"toolres","Text":"bash ok 8ch"}
+{"Kind":"toolres","Text":"bash ERROR: timeout","Tool":{"Err":true}}
+`
+	var out strings.Builder
+	renderTrace(strings.NewReader(trace), &out, "test")
+	want := "    ✗ bash failed (exit 7)\n    ✗ bash failed\n      bash ok 8ch\n    ✗ bash ERROR: timeout\n"
+	if out.String() != want {
+		t.Errorf("replayed shell statuses %q, want %q", out.String(), want)
+	}
+}

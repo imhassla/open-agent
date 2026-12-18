@@ -79,7 +79,7 @@ func RegisterWebSearch(r *Registry, client llm.Doer, cache *SearchCache, bud *bu
 		Handler: func(ctx context.Context, a map[string]any) (string, error) {
 			q := strings.TrimSpace(argStr(a, "query"))
 			if q == "" {
-				return "ERROR: web_search needs a non-empty query", nil
+				return "", fmt.Errorf("web_search needs a non-empty query")
 			}
 			if hit, ok := cache.get(q); ok {
 				return hit, nil // served from the run cache — no repeat billing
@@ -89,7 +89,7 @@ func RegisterWebSearch(r *Registry, client llm.Doer, cache *SearchCache, bud *bu
 				{Role: "user", Content: q},
 			}, llm.ChatOptions{Model: llm.WebSearchModel, MaxTokens: 700})
 			if err != nil {
-				return "ERROR: web_search failed: " + err.Error(), nil
+				return "", fmt.Errorf("web_search failed: %w", err)
 			}
 			chargeWebSearch(bud, em, resp.Usage, taskID)
 			var b strings.Builder
@@ -108,6 +108,11 @@ func RegisterWebSearch(r *Registry, client llm.Doer, cache *SearchCache, bud *bu
 				}
 			}
 			out := b.String()
+			// An empty response still costs money, but caching it would
+			// prevent retries from reaching the provider. Keep citation-only results.
+			if out == "" {
+				return "", fmt.Errorf("web_search returned no answer or sources")
+			}
 			cache.put(q, out)
 			return out, nil
 		},

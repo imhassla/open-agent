@@ -597,10 +597,18 @@ func ReadFileLines(path string, start, end int) (string, error) {
 	b.Grow(min(rangeMaxChars, min(len(data), rangeMaxChars)+7*min(end-start+1, rangeMaxChars)) + len(path) + 64)
 	var digits [20]byte
 	fmt.Fprintf(&b, "# %s (lines %d-%d of %d)\n", path, start, end, total)
+	headerLen := b.Len()
 	for i := start; i <= end; i++ {
 		line, rest, _ := bytes.Cut(data, []byte("\n"))
 		data = rest
 		number := strconv.AppendInt(digits[:0], int64(i), 10)
+		// Never split the first requested line. Defer later lines that would
+		// overflow the page, even if they are the last in the requested range.
+		if i > start && b.Len()+max(6, len(number))+2+len(line) > rangeMaxChars {
+			header := fmt.Sprintf("# %s (lines %d-%d of %d)\n", path, start, i-1, total)
+			resume := fmt.Sprintf("…[range truncated at line %d of requested %d-%d. Continue with start=%d]", i-1, start, end, i)
+			return header + b.String()[headerLen:] + resume, nil
+		}
 		if len(number) < 6 {
 			b.WriteString("      "[:6-len(number)])
 		}
@@ -608,18 +616,12 @@ func ReadFileLines(path string, start, end int) (string, error) {
 		b.WriteByte('\t')
 		b.Write(line)
 		b.WriteByte('\n')
-		// A range read is bounded too: start=1 on a huge file must not dump the
-		// whole file into the context. The marker names the exact resume line.
-		if b.Len() > rangeMaxChars && i < end {
-			fmt.Fprintf(&b, "…[range truncated at line %d of requested %d-%d. Continue with start=%d]", i, start, end, i+1)
-			break
-		}
 	}
 	return strings.TrimRight(b.String(), "\n"), nil
 }
 
 // readWindow counts every line for the header, but only buffers the requested
-// window. Keep the complete line crossing the output limit for exact paging.
+// window. Only the first requested line may exceed the page budget.
 func readWindow(r io.Reader, size int64, start, end int) ([]byte, int, error) {
 	buf := make([]byte, min(max(size, 512), 64<<10))
 	var data []byte
@@ -636,13 +638,16 @@ func readWindow(r io.Reader, size int64, start, end int) ([]byte, int, error) {
 				for ; line < start; line++ {
 					block = block[bytes.IndexByte(block, '\n')+1:]
 				}
-				// Copy the selected span once per block, including the
-				// complete line that crosses the output limit.
+				// Copy the selected span once per block. Once a later line
+				// crosses the budget, its prefix is enough to defer it.
 				take := 0
 				for take < len(block) {
 					i := bytes.IndexByte(block[take:], '\n')
 					if i < 0 {
 						take = len(block)
+						if line > start && len(data)+take >= rangeMaxChars {
+							done = true
+						}
 						break
 					}
 					take += i + 1

@@ -1213,8 +1213,8 @@ const sessionMaxCost = 2.0
 // repetition loop, narration without action, a full context, an API error).
 const autoContinueNoLimit = math.MaxInt32
 
-// maxIdleRounds is how many unproductive rounds in a row (no edit applied,
-// most tool calls failed) a nolim chain takes before it waits for the user.
+// maxIdleRounds limits consecutive rounds that hit loop guards or mostly
+// failed their tool calls without applying an edit.
 const maxIdleRounds = 3
 
 // autoContinueLine is the user line recorded for a round the session started
@@ -1273,6 +1273,10 @@ func (s *session) shouldAutoContinue(ctx context.Context, role orchestrator.Role
 		case res.StopReason == "interrupted", res.StopReason == "max_cost", res.StopReason == "max_tokens",
 			res.StopReason == "wall_clock", res.StopReason == "timeout":
 			return false
+		case res.StopReason == "no_action", res.StopReason == "repetition", strings.HasPrefix(res.StopReason, "stuck:"):
+			// A loop can have zero tool errors (e.g. identical successful
+			// reads). Only edits made this round reset the idle counter.
+			productive = res.EditsApplied > 0
 		}
 	}
 	if productive {

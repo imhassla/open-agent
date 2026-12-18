@@ -248,13 +248,13 @@ func scanEvents(path string) runStats {
 }
 
 // traceEvent decodes a trace line without materializing the large ToolDetail
-// payload. It embeds event.Event so all its fields are promoted, while the
-// explicit Tool struct{} field shadows Event.Tool at the same JSON key: the
-// shallower field wins in encoding/json, so "tool" decodes into an empty
-// struct and is discarded instead of allocating the big detail.
+// payload. Shadow Event.Tool to keep only status fields for replay.
 type traceEvent struct {
 	event.Event
-	Tool struct{}
+	Tool struct {
+		Err  bool
+		Exit int
+	}
 }
 
 // scanEventsSkipped aggregates a run's events.jsonl trace and also reports how
@@ -461,7 +461,15 @@ func renderTrace(r io.Reader, w io.Writer, path string) runStats {
 			st.observeEdit(e.Event)
 			// Errors are the interesting part of a trace; successful results are
 			// one quiet line so the timeline stays scannable.
-			if strings.Contains(e.Text, " ERROR: ") {
+			// A completed shell tool can still have a nonzero command exit.
+			// The size summary alone says "bash ok" in those traces.
+			if e.Tool.Err && strings.HasPrefix(e.Text, "bash ok ") {
+				if e.Tool.Exit != 0 {
+					fmt.Fprintf(w, "    ✗ bash failed (exit %d)\n", e.Tool.Exit)
+				} else {
+					fmt.Fprintln(w, "    ✗ bash failed")
+				}
+			} else if e.Tool.Err || strings.Contains(e.Text, " ERROR: ") {
 				fmt.Fprintf(w, "    ✗ %s\n", e.Text)
 			} else {
 				fmt.Fprintf(w, "      %s\n", e.Text)
