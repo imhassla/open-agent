@@ -1,8 +1,12 @@
 package main
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/imhassla/open-agent/internal/llm"
 	"github.com/imhassla/open-agent/internal/orchestrator"
 	"github.com/imhassla/open-agent/internal/rating"
 	"github.com/imhassla/open-agent/internal/telemetry"
@@ -26,6 +30,37 @@ func TestOneShotExplicitNoWrite(t *testing.T) {
 			model := &sessionSkillModel{}
 			d := &orchestrator.Deps{Client: model, Tlog: telemetry.Open("test.jsonl"), Rating: rating.Open("ratings.json")}
 			runOneShot(d, orchestrator.RoleCode, tc.task, options{jsonOut: true, noStream: true, maxSteps: 4, maxCostUSD: 2})
+			if len(model.seen) != tc.calls {
+				t.Errorf("got %d requests, want %d", len(model.seen), tc.calls)
+			}
+		})
+	}
+}
+
+func TestOneShotResumeApplyReminder(t *testing.T) {
+	for _, tc := range []struct {
+		goal, followup string
+		calls          int
+	}{
+		{"Inspect. Do not modify files.", "", 1},
+		{"Inspect. Do not modify files.", "Now fix the bug.", 2},
+		{"Fix the bug.", "", 2},
+		{"Fix the bug.", "Do not modify files.", 1},
+	} {
+		t.Run(tc.goal+"/"+tc.followup, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			t.Setenv("HOME", t.TempDir())
+			id, dir := ensureRunDir("paused")
+			data, err := json.Marshal(oneShotTranscript{Role: "code", Goal: tc.goal, Messages: []llm.Message{{Role: "user", Content: tc.goal}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "transcript.json"), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			model := &sessionSkillModel{}
+			d := &orchestrator.Deps{Client: model, Tlog: telemetry.Open("test.jsonl"), Rating: rating.Open("ratings.json")}
+			runOneShot(d, orchestrator.RoleCode, tc.followup, options{resume: id, jsonOut: true, noStream: true, maxSteps: 4, maxCostUSD: 2})
 			if len(model.seen) != tc.calls {
 				t.Errorf("got %d requests, want %d", len(model.seen), tc.calls)
 			}

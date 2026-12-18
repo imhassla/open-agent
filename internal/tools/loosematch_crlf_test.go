@@ -31,6 +31,23 @@ func TestEditFileLooseCRLF(t *testing.T) {
 	}
 }
 
+func TestLooseCRLFCopiedWithoutGutter(t *testing.T) {
+	// A worker can strip the read_file gutter and trailing spaces while
+	// retaining the final CR. The file's CRLF still follows the match.
+	const old, repl = "old\r", "new\r"
+	const want = "new\r\ntail\r\n"
+	p := writeTemp(t, "old  \r\ntail\r\n")
+	if _, got, err := EditFilePreview(p, old, repl, false); err != nil || got != want {
+		t.Errorf("preview %q, %v, want %q", got, err, want)
+	}
+	if _, err := ApplyPatch([]PatchEdit{{Path: p, Search: old, Replace: repl}}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(p); err != nil || string(got) != want {
+		t.Errorf("disk %q, %v, want %q", got, err, want)
+	}
+}
+
 func TestApplyPatchLooseCRLF(t *testing.T) {
 	t.Chdir(t.TempDir())
 	const p = "a.txt"

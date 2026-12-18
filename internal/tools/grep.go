@@ -209,7 +209,20 @@ func grepRequestsCR(pattern string) bool {
 	}
 	var hasCR func(*syntax.Regexp) bool
 	hasCR = func(r *syntax.Regexp) bool {
-		return (r.Op == syntax.OpLiteral && slices.Contains(r.Rune, '\r')) || slices.ContainsFunc(r.Sub, hasCR)
+		switch r.Op {
+		case syntax.OpLiteral:
+			return slices.Contains(r.Rune, '\r')
+		case syntax.OpCharClass:
+			// The parser also folds alternatives like \r|x into classes.
+			// Only count standalone CR entries, not ranges like those in \s.
+			for i := 0; i < len(r.Rune); i += 2 {
+				if r.Rune[i] == '\r' && r.Rune[i+1] == '\r' {
+					return true
+				}
+			}
+			return false
+		}
+		return slices.ContainsFunc(r.Sub, hasCR)
 	}
 	return hasCR(expr)
 }

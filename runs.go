@@ -544,11 +544,12 @@ func (st editProgress) editSummary() string {
 // oneShotTranscript is a cut-short one-shot run's full conversation, saved as
 // transcript.json in its run dir for `<verb> --resume <run-id>`.
 type oneShotTranscript struct {
-	Role     string        `json:"role"`
-	Goal     string        `json:"goal"` // the original task, so a resume records what the run is about
-	Model    string        `json:"model"`
-	Reason   string        `json:"reason,omitempty"` // why the run stopped (agent.ContinuationNoteFor)
-	Messages []llm.Message `json:"messages"`
+	SkipApplyReminder bool          `json:"skip_apply_reminder,omitempty"`
+	Role              string        `json:"role"`
+	Goal              string        `json:"goal"` // the original task, so a resume records what the run is about
+	Model             string        `json:"model"`
+	Reason            string        `json:"reason,omitempty"` // why the run stopped (agent.ContinuationNoteFor)
+	Messages          []llm.Message `json:"messages"`
 }
 
 func saveOneShotTranscript(runDir string, role orchestrator.Role, goal, reason string, ag *agent.Agent) error {
@@ -556,7 +557,10 @@ func saveOneShotTranscript(runDir string, role orchestrator.Role, goal, reason s
 	if len(msgs) == 0 {
 		return errors.New("nothing to carry")
 	}
-	data, err := json.Marshal(oneShotTranscript{Role: string(role), Goal: goal, Model: ag.Model, Reason: reason, Messages: msgs})
+	data, err := json.Marshal(oneShotTranscript{
+		Role: string(role), Goal: goal, Model: ag.Model, Reason: reason, Messages: msgs,
+		SkipApplyReminder: role == orchestrator.RoleCode && !ag.RequireApply,
+	})
 	if err != nil {
 		return err
 	}

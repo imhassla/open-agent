@@ -128,6 +128,9 @@ func TestOneShotTranscriptRoundTrip(t *testing.T) {
 	if err != nil || tr.Role != "code" || tr.Goal != "survey" || tr.Reason != res.StopReason || !hasToolResult(tr.Messages, "c1") {
 		t.Fatalf("round trip: %v %+v", err, tr.Role)
 	}
+	if !tr.SkipApplyReminder {
+		t.Fatal("lost the disabled apply reminder on resume")
+	}
 	if _, err := loadOneShotTranscript("../etc"); err == nil {
 		t.Fatal("path-like run ids must be rejected")
 	}

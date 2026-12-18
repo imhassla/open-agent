@@ -146,10 +146,9 @@ func looseReplace(content, old, repl string) (out, note string, ok bool, hint st
 		if end == len(content) && len(oldLines) == 1 {
 			crlf = strings.HasSuffix(content[:start], "\r\n")
 		}
-		// A numbered CRLF replacement from read_file can retain the
-		// final CR even when the search text has been normalized.
-		// Its line ending is already present in the untouched suffix.
-		if first > 0 && !oldEnding && strings.HasPrefix(content[end:], "\r\n") {
+		// A read_file copy can retain the final CR even after the worker
+		// strips the gutter. The untouched suffix already contains CRLF.
+		if !oldEnding && (first > 0 || strings.HasSuffix(old, "\r")) && strings.HasPrefix(content[end:], "\r\n") {
 			replBody = strings.TrimSuffix(replBody, "\r")
 		}
 		matched := content[start:end]

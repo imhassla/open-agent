@@ -349,6 +349,7 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 	// Validated before anything is created: a rejected resume spends nothing.
 	var carry *oneShotTranscript
 	modelOverride := opts.model
+	skipApplyReminder := endsWithNoWrite(task)
 	goal := task // what the run is about: telemetry, router outcome, run dir
 	if opts.resume != "" {
 		c, cerr := loadOneShotTranscript(opts.resume)
@@ -369,6 +370,9 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 		carry = &c
 		goal = c.Goal
 		if strings.TrimSpace(task) == "" {
+			// A bare resume inherits the last instruction. Older transcripts
+			// have only the goal. A new task sets its own reminder policy.
+			skipApplyReminder = c.SkipApplyReminder || endsWithNoWrite(c.Goal)
 			task = "Continue the task."
 		} else if goal != "" {
 			goal += " — " + task
@@ -419,7 +423,7 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 		// One-shot code runs are scripted (often --json): a worker that only
 		// DESCRIBES a change must be nudged to apply it, exactly like DAG code
 		// tasks — a prose 'success' with zero edits was observed in the field.
-		RequireApply:  role == orchestrator.RoleCode && !endsWithNoWrite(task),
+		RequireApply:  role == orchestrator.RoleCode && !skipApplyReminder,
 		ProgressNotes: pres.Interactive(),
 		GuardRecovery: pres != nil, // a person watches; --json callers retry another model instead
 	})

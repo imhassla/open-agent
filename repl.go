@@ -688,7 +688,7 @@ func (s *session) compactHistory() {
 	const summaryHeader = "[Summary of earlier conversation]\n"
 	// Split at a complete turn before summarizing. Otherwise the reply to
 	// the last summarized question can fall outside both the summary and
-	// the retained tail. Include turns too large for the tail in the summary.
+	// the retained tail.
 	// Count up to six conversational messages. Reloadable skill bodies
 	// can be trimmed separately and must not displace the latest request.
 	cut, remaining, messages := len(s.history), limit, 6
@@ -699,6 +699,13 @@ func (s *session) compactHistory() {
 		}
 		remaining -= len(m.Content)
 		if remaining < 0 {
+			if cut == len(s.history) && reminder == "" {
+				// Even the latest turn alone overflows. Keep its boundaries
+				// in ordinary chat. Active workflows still need the summary
+				// so rejected oversized input cannot crowd out continuation.
+				s.history = trimTranscript(s.history, limit)
+				return
+			}
 			break
 		}
 		messages--

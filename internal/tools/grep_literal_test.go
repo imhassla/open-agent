@@ -16,6 +16,12 @@ func TestGrepExplicitCR(t *testing.T) {
 		lines   []int
 	}{
 		{`\r$`, []int{1, 3, 4}},
+		{`[\r\n]$`, []int{1, 3, 4}},
+		{`[\t\x0d]$`, []int{1, 3, 4}},
+		{`(?:\r|o)$`, []int{1, 2, 3, 4}},
+		{`\s$`, nil},
+		{`[^\r]$`, []int{1, 2, 4, 5}},
+		{`[\\r]$`, nil},
 		{`one\x0d`, []int{1}},
 		{"\r", []int{1, 3, 4}},
 		{"^one$", []int{1}},
