@@ -102,6 +102,24 @@ func GitLog(root string, n int) (string, error) {
 	return strings.TrimRight(b.String(), "\n"), nil
 }
 
+// GitDirtyPaths preserves the exact repo-relative names from Git's NUL-separated
+// status. The human-readable GitStatus listing cannot round-trip embedded newlines.
+func GitDirtyPaths(root string) (map[string]bool, error) {
+	top, err := repoTop(root)
+	if err != nil {
+		return nil, err
+	}
+	st, err := repoStatus(context.Background(), top)
+	if err != nil {
+		return nil, err
+	}
+	paths := make(map[string]bool, len(st))
+	for p := range st {
+		paths[p] = true
+	}
+	return paths, nil
+}
+
 // GitStatus lists changed files (staging+worktree status codes), or "clean".
 func GitStatus(root string) (string, error) {
 	top, err := repoTop(root)

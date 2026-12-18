@@ -54,3 +54,46 @@ func TestRemoveScratchFiles(t *testing.T) {
 		}
 	}
 }
+
+func TestRemoveScratchFilesFromSubdirectory(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+	t.Chdir(t.TempDir())
+	if err := exec.Command("git", "init", "-q").Run(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll("sub/sub", 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir("sub")
+	if err := os.WriteFile(".gitignore", []byte("scratch-ignored.md\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	const path = "sub/scratch-note.md"
+	if err := os.WriteFile(path, []byte("preexisting"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	before := dirtySet(".")
+	if err := os.WriteFile("scratch-note.md", []byte("new"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"../scratch-outside.md", "scratch-ignored.md"} {
+		if err := os.WriteFile(name, []byte("keep"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	changed := append(changedSince(before, dirtySet(".")), "sub/scratch-ignored.md")
+	removed := removeScratchFiles("inspect", changed)
+	for _, name := range []string{"../scratch-outside.md", "scratch-ignored.md"} {
+		if _, err := os.Stat(name); err != nil {
+			t.Errorf("lost %s: %v", name, err)
+		}
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "preexisting" {
+		t.Errorf("preexisting file lost, %v", err)
+	}
+	if _, err := os.Stat("scratch-note.md"); !os.IsNotExist(err) || len(removed) != 1 || removed[0] != path {
+		t.Errorf("expected new scratch file removed, got %v, %v", removed, err)
+	}
+}

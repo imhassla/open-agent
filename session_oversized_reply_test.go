@@ -13,7 +13,7 @@ func TestSessionKeepsOversizedReply(t *testing.T) {
 	const tail = "last visible line\n\n(note: the user interrupted this turn before it finished)"
 	reply := "first visible line\n" + strings.Repeat("界", historyBudget) + tail
 	s := &session{}
-	s.foldHistory(request, reply)
+	s.foldHistory(request, reply, 0)
 	st, ok := loadSession()
 	if !ok || len(st.History) != 2 || st.History[0].Content != request || st.History[1].Role != "assistant" || historyChars(st.History) > historyBudget {
 		t.Fatalf("lost exchange or exceeded limit: %d messages, %d bytes", len(st.History), historyChars(st.History))

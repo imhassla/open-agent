@@ -18,7 +18,7 @@ func TestSessionCompactionKeepsLatestFittingTurn(t *testing.T) {
 	}
 	const request = "Stop. No changes. Review only."
 	answer := strings.Repeat("x", historyBudget-len(request)-1)
-	s.foldHistory(request, answer)
+	s.foldHistory(request, answer, 0)
 	st, ok := loadSession()
 	if !ok || len(st.History) != 2 || st.History[0].Content != request || st.History[1].Content != answer {
 		t.Fatalf("lost latest exchange during compaction, saved %d messages (%d bytes)", len(st.History), historyChars(st.History))
@@ -38,7 +38,7 @@ func TestSessionCompactionKeepsOversizedFollowup(t *testing.T) {
 		} else {
 			request += paste + "Do not edit."
 		}
-		s.foldHistory(request, reply)
+		s.foldHistory(request, reply, 0)
 		st, ok := loadSession()
 		if !ok || len(st.History) != 2 || historyChars(st.History) > historyBudget || d.calls != 0 {
 			t.Errorf("oversized reply=%v: saved %d messages, %d summary calls", oversizedReply, len(st.History), d.calls)

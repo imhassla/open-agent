@@ -24,19 +24,38 @@ var reScratchFile = regexp.MustCompile(`(?i)(^scratch[-_.]|[-_.]scratch([-_.]|$)
 // code gate. Returns the removed paths.
 func removeScratchFiles(goal string, changed []string) []string {
 	var removed []string
+	var prefix string
+	havePrefix := false
 	low := strings.ToLower(goal)
 	for _, p := range changed {
 		base := filepath.Base(p)
 		if !reScratchFile.MatchString(base) || strings.Contains(low, strings.ToLower(base)) {
 			continue
 		}
-		if fi, err := os.Lstat(p); err != nil || !fi.Mode().IsRegular() {
+		// Git status paths are repo-relative even when invoked below the
+		// root. Only clean up inside the current working directory.
+		if !havePrefix {
+			out, err := exec.Command("git", "rev-parse", "--show-prefix").Output()
+			if err != nil {
+				return removed
+			}
+			prefix = strings.TrimSuffix(string(out), "\n")
+			havePrefix = true
+		}
+		local, ok := strings.CutPrefix(p, prefix)
+		if !ok || !filepath.IsLocal(local) {
 			continue
 		}
-		if exec.Command("git", "ls-files", "--error-unmatch", "--", p).Run() == nil {
-			continue // tracked: never delete
+		if fi, err := os.Lstat(local); err != nil || !fi.Mode().IsRegular() {
+			continue
 		}
-		if os.Remove(p) == nil {
+		// Require a positive, exact untracked match. A failed Git query
+		// cannot establish that a file is safe to remove.
+		out, err := exec.Command("git", "--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--", local).Output()
+		if err != nil || string(out) != p+"\x00" {
+			continue
+		}
+		if os.Remove(local) == nil {
 			removed = append(removed, p)
 		}
 	}

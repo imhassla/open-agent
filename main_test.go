@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -155,8 +158,8 @@ func TestParseArgsVersionAndJSON(t *testing.T) {
 // files_changed: the envelope reports paths NEWLY dirty since the run started —
 // pre-existing dirt is excluded, spaces in paths survive, nil (no repo) stays nil.
 func TestChangedSince(t *testing.T) {
-	before := parseDirty("?? old.txt\n M kept.go")
-	after := parseDirty("?? old.txt\n M kept.go\n?? new file.py\nM  edited.go")
+	before := map[string]bool{"old.txt": true, "kept.go": true}
+	after := map[string]bool{"old.txt": true, "kept.go": true, "new file.py": true, "edited.go": true}
 	got := changedSince(before, after)
 	if !reflect.DeepEqual(got, []string{"edited.go", "new file.py"}) {
 		t.Errorf("changedSince = %v, want [edited.go, new file.py]", got)
@@ -164,7 +167,7 @@ func TestChangedSince(t *testing.T) {
 	if changedSince(nil, after) != nil || changedSince(before, nil) != nil {
 		t.Error("nil (not a repo) must propagate as nil, not an empty diff")
 	}
-	if len(changedSince(parseDirty("clean"), parseDirty("clean"))) != 0 {
+	if len(changedSince(map[string]bool{}, map[string]bool{})) != 0 {
 		t.Error("clean → clean must diff to empty")
 	}
 }
@@ -361,4 +364,24 @@ func TestRestoreSettings(t *testing.T) {
 		t.Fatalf("role verb must win; model restored; manual kept: pin=%q model=%q manual=%v", s2.pin, s2.model, s2.manual)
 	}
 	s.restoreSettings(nil, "") // older session files have no settings
+}
+
+func TestDirtySetExactPaths(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+	dir := t.TempDir()
+	if out, err := exec.Command("git", "init", "-q", dir).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v: %s", err, out)
+	}
+	before := dirtySet(dir)
+	want := []string{"first\n?? scratch-note.md", "last\n", "план работы.txt"}
+	for _, name := range want {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := changedSince(before, dirtySet(dir)); !reflect.DeepEqual(got, want) {
+		t.Fatalf("files_changed = %q, want %q", got, want)
+	}
 }

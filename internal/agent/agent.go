@@ -1180,7 +1180,9 @@ func (a *Agent) dispatchSafely(ctx context.Context, tc llm.ToolCall, run *toolRu
 		if p := recover(); p != nil {
 			text := fmt.Sprintf("ERROR: the %s tool crashed (%v) — a bug in the tool, not in your call; get the result another way", tc.Function.Name, p)
 			run.err, run.note, run.output = true, tc.Function.Name+" crashed", text
-			msg = llm.Message{Role: "tool", ToolCallID: tc.ID, Name: tc.Function.Name, Content: text}
+			// Keep the full panic in the trace, but bound retries like other tool failures.
+			msg = llm.Message{Role: "tool", ToolCallID: tc.ID, Name: tc.Function.Name,
+				Content: a.guardResult(tc.Function.Name, tc.Function.Arguments, text)}
 		}
 	}()
 	return a.dispatchCall(ctx, tc, run)

@@ -22,6 +22,19 @@ func TestGrepPreviewLateMatch(t *testing.T) {
 	}
 }
 
+func TestGrepPreviewKeepsFittingMatchAfterUTF8(t *testing.T) {
+	t.Chdir(t.TempDir())
+	// Only one byte of preceding context fits, less than a single rune.
+	match := strings.Repeat("a", grepLineMax-2) + "!"
+	mustWrite(t, "line", strings.Repeat("界", 200)+match+"tail\n")
+	for _, pattern := range []string{match, "a+!"} {
+		got, err := Grep(t.Context(), pattern, "line", 1)
+		if err != nil || !strings.Contains(got, match) || !utf8.ValidString(got) {
+			t.Errorf("missing end of match or invalid UTF-8: %q, %v", got, err)
+		}
+	}
+}
+
 func TestGrepRootErrors(t *testing.T) {
 	dir := t.TempDir()
 	if got, err := Grep(t.Context(), "foo", filepath.Join(dir, "missing"), 1); !errors.Is(err, os.ErrNotExist) {

@@ -157,3 +157,30 @@ func TestInteractivePlanBudget(t *testing.T) {
 		})
 	}
 }
+
+func TestSessionSummaryRespectsMessageCap(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		charge, want float64
+	}{
+		{"exhausted", 2, 2},
+		{"overspent", 2.1, 2.1},
+		{"room", 0.25, 0.5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			t.Setenv("HOME", t.TempDir())
+			d := &orchestrator.Deps{Client: &spendModel{tokens: 100, cost: tc.charge}, Tlog: telemetry.Open("log.jsonl")}
+			s := &session{deps: d, opts: options{noStream: true}, history: bigHistory(11), cost: 3}
+			request := strings.Repeat("x", 4200)
+			s.converse(t.Context(), orchestrator.RoleCode, request)
+			st, ok := loadSession()
+			if !ok || historyChars(st.History) > historyBudget || len(st.History) < 2 || st.History[len(st.History)-2].Content != request {
+				t.Fatal("expected persisted, bounded history containing the last turn")
+			}
+			if st.Cost != 3+tc.want || s.cost != st.Cost {
+				t.Errorf("spent $%v on the turn including compaction, want $%v", st.Cost-3, tc.want)
+			}
+		})
+	}
+}

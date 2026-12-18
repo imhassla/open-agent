@@ -628,7 +628,7 @@ func runSession(deps *orchestrator.Deps, opts options, seed string, pin orchestr
 // the full history isn't re-sent (and re-billed) to every ephemeral worker.
 const historyBudget = 48000 // ~12k tokens of transcript; well under any model's window
 
-func (s *session) foldHistory(user, assistant string, skillContext ...llm.Message) {
+func (s *session) foldHistory(user, assistant string, spent float64, skillContext ...llm.Message) {
 	s.history = append(s.history, llm.Message{Role: "user", Content: user})
 	s.history = append(s.history, skillContext...)
 	s.history = append(s.history, llm.Message{Role: "assistant", Content: assistant})
@@ -636,7 +636,13 @@ func (s *session) foldHistory(user, assistant string, skillContext ...llm.Messag
 	// early compaction of instruction bodies and conversation turns.
 	s.history = agent.WithSkillReminder(s.history, agent.WorkflowContext(s.history))
 	if historyChars(s.history) > historyBudget {
-		s.compactHistory()
+		// Never start another paid call after the message has spent its
+		// allowance. Keep the latest turns with the local fallback.
+		if cap := s.messageCap(); cap > 0 && spent >= cap {
+			s.dropOldestToBudget()
+		} else {
+			s.compactHistory()
+		}
 	}
 	s.reconcileSkillMounts()
 	// Persist after every turn so the dialog survives a restart/update and can be
@@ -1447,7 +1453,7 @@ func (s *session) converseRound(ctx context.Context, role orchestrator.Role, lin
 		// Record the interrupted/failed turn in the transcript so a follow-up
 		// ("continue…") has context. Without this the turn vanished and the next
 		// message hit a worker with no memory of it — producing a do-nothing stub.
-		s.foldHistory(line, fmt.Sprintf("(this turn did not complete: %s — its work above may be partial)", truncate(rerr.Error(), 120)), w.SkillHistory()...)
+		s.foldHistory(line, fmt.Sprintf("(this turn did not complete: %s — its work above may be partial)", truncate(rerr.Error(), 120)), s.messageSpent(chainStart), w.SkillHistory()...)
 		if s.autoContinueRounds() == autoContinueNoLimit && s.shouldAutoContinue(ctx, role, nil, len(w.ToolErrors), round, s.messageSpent(chainStart)) {
 			s.render.Printf("%s", s.dim(fmt.Sprintf("(nolim: the round failed — trying again, round %d; Ctrl-C stops it)", round+2)))
 			return true
@@ -1497,7 +1503,7 @@ func (s *session) converseRound(ctx context.Context, role orchestrator.Role, lin
 			answer += fmt.Sprintf("\n\n(note: this turn stopped early (%s); its work may be incomplete)", reason)
 		}
 	}
-	s.foldHistory(line, answer, w.SkillHistory()...)
+	s.foldHistory(line, answer, s.messageSpent(chainStart), w.SkillHistory()...)
 	// Re-check after the fold: compacting the history charges the session,
 	// and a round whose remaining cap is spent would run unbounded (a budget
 	// of <= 0 means no cap). Esc during the fold stops here too.
@@ -1541,7 +1547,7 @@ func (s *session) orchestrate(ctx context.Context, line string) {
 		s.render.Resume()
 		s.render.Printf("%s", s.dim("(planning interrupted)"))
 		charge()
-		s.foldHistory(line, "(note: the user interrupted planning before any task ran)")
+		s.foldHistory(line, "(note: the user interrupted planning before any task ran)", bud.CostUSD())
 		return
 	}
 	if err != nil {
@@ -1550,7 +1556,7 @@ func (s *session) orchestrate(ctx context.Context, line string) {
 		reminder, reminderErr := agent.RememberSkillInstruction(request.WorkflowContext, line)
 		err = errors.Join(err, reminderErr)
 		fmt.Fprintln(os.Stderr, err)
-		s.foldHistory(line, fmt.Sprintf("(planning failed: %v)", err), agent.WithSkillReminder(nil, reminder)...)
+		s.foldHistory(line, fmt.Sprintf("(planning failed: %v)", err), bud.CostUSD(), agent.WithSkillReminder(nil, reminder)...)
 		return
 	}
 	s.lastRun = runID
@@ -1564,7 +1570,7 @@ func (s *session) orchestrate(ctx context.Context, line string) {
 		case approveReject:
 			fmt.Fprintln(os.Stderr, "(skipped)")
 			charge()
-			s.foldHistory(line, "(plan skipped by the user)", planningSkillHistory(plan, s.history)...)
+			s.foldHistory(line, "(plan skipped by the user)", bud.CostUSD(), planningSkillHistory(plan, s.history)...)
 			return
 		case approveAuto:
 			s.manual = false // hands-off for the rest of the session
@@ -1600,7 +1606,7 @@ func (s *session) orchestrate(ctx context.Context, line string) {
 		folded = "(orchestrated run produced no terminal output)"
 	}
 	charge()
-	s.foldHistory(line, folded, planningSkillHistory(plan, s.history)...)
+	s.foldHistory(line, folded, bud.CostUSD(), planningSkillHistory(plan, s.history)...)
 }
 
 // dialogContext renders the last few user/assistant messages (skill blocks

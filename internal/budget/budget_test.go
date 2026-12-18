@@ -89,6 +89,35 @@ func TestTokenHeadroom(t *testing.T) {
 	}
 }
 
+// CostHeadroom: unbounded chain → (0,false); a bounded dimension reports its
+// remainder (never negative); the TIGHTEST cap across the parent chain wins.
+func TestCostHeadroom(t *testing.T) {
+	if _, bounded := New(0, 0, 0, 0).CostHeadroom(); bounded {
+		t.Error("no cost cap anywhere → bounded=false")
+	}
+
+	// Tighter parent: child unbounded, parent capped at $1.00 with $0.40 spent.
+	parent := New(0, 0, 1.0, 0)
+	child := parent.Child(0, 0, 0, 0)
+	child.Charge(0, 0.4)
+	if hr, bounded := child.CostHeadroom(); !bounded || math.Abs(hr-0.6) > 1e-9 {
+		t.Errorf("child headroom via parent = %v,%v, want 0.6,true", hr, bounded)
+	}
+
+	// Tighter child: child capped at $0.25, parent remainder is $0.60.
+	tight := parent.Child(0, 0, 0.25, 0)
+	if hr, bounded := tight.CostHeadroom(); !bounded || math.Abs(hr-0.25) > 1e-9 {
+		t.Errorf("tight child headroom = %v,%v, want 0.25,true (child cap < parent remainder)", hr, bounded)
+	}
+
+	// Overspent: headroom floors at 0, never negative.
+	over := New(0, 0, 0.5, 0)
+	over.Charge(0, 0.75)
+	if hr, bounded := over.CostHeadroom(); !bounded || hr != 0 {
+		t.Errorf("overspent headroom = %v,%v, want 0,true (never negative)", hr, bounded)
+	}
+}
+
 // TestBudgetPressure: 0 when unbounded; ~load/cap on a bounded dimension; the max
 // over the parent chain. (Pressure is the uncalled #17 downshift scaffold.)
 func TestBudgetPressure(t *testing.T) {

@@ -574,27 +574,11 @@ type resultEnvelope struct {
 // dirtySet snapshots which paths git reports as changed in root (nil when root is
 // not a git repo — callers then skip the files_changed diff entirely).
 func dirtySet(root string) map[string]bool {
-	st, err := tools.GitStatus(root)
+	paths, err := tools.GitDirtyPaths(root)
 	if err != nil {
 		return nil
 	}
-	return parseDirty(st)
-}
-
-// parseDirty parses tools.GitStatus output ("XY path" lines, or "clean") into a
-// path set. The two status chars + separating space are positional (a path may
-// contain spaces), so the path is everything from byte 3 on.
-func parseDirty(st string) map[string]bool {
-	set := map[string]bool{}
-	if st == "clean" || st == "" {
-		return set
-	}
-	for _, ln := range strings.Split(st, "\n") {
-		if len(ln) > 3 {
-			set[ln[3:]] = true
-		}
-	}
-	return set
+	return paths
 }
 
 // changedSince lists paths dirty in after but not in before, sorted — i.e. what

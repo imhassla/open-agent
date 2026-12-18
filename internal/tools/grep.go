@@ -440,8 +440,10 @@ func grepPreview(raw []byte, first, end int) string {
 	if end > grepLineMax {
 		// Reserve up to a quarter of the preview for leading context.
 		start := min(first, max(first-grepLineMax/4, end-grepLineMax))
-		for start > 0 && start < len(raw) && !utf8.RuneStart(raw[start]) {
-			start--
+		// Drop a partial context rune. Backing up can push the end of
+		// an otherwise fitting match past the preview limit.
+		for start < first && !utf8.RuneStart(raw[start]) {
+			start++
 		}
 		if start > 0 {
 			prefix = "…"

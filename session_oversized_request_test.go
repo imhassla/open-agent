@@ -12,7 +12,7 @@ func TestSessionKeepsOversizedRequest(t *testing.T) {
 	const note = "(note: the user interrupted planning before any task ran)"
 	for _, reply := range []string{note, "start of reply" + strings.Repeat("界", historyBudget) + note} {
 		s := &session{}
-		s.foldHistory("Review only.\n"+strings.Repeat("🧪", historyBudget)+"\nDo not write.", reply)
+		s.foldHistory("Review only.\n"+strings.Repeat("🧪", historyBudget)+"\nDo not write.", reply, 0)
 		st, ok := loadSession()
 		if !ok || len(st.History) != 2 || historyChars(st.History) > historyBudget {
 			t.Fatalf("saved %d messages, %d bytes", len(st.History), historyChars(st.History))
@@ -34,7 +34,7 @@ func TestSessionNearLimitRequestKeepsInterruption(t *testing.T) {
 	const head, tail = "Inspect.", "No edits."
 	for _, reply := range []string{note, "Partial result" + strings.Repeat("界", historyBudget) + note} {
 		s := &session{}
-		s.foldHistory(head+strings.Repeat("x", historyBudget-40-len(head)-len(tail))+tail, reply)
+		s.foldHistory(head+strings.Repeat("x", historyBudget-40-len(head)-len(tail))+tail, reply, 0)
 		st, ok := loadSession()
 		if !ok || len(st.History) != 2 || historyChars(st.History) > historyBudget {
 			t.Fatalf("saved %d messages, %d bytes", len(st.History), historyChars(st.History))
