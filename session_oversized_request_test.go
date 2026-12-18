@@ -26,3 +26,23 @@ func TestSessionKeepsOversizedRequest(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionNearLimitRequestKeepsInterruption(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	const note = "(note: the user interrupted this turn before it finished)"
+	const head, tail = "Inspect.", "No edits."
+	for _, reply := range []string{note, "Partial result" + strings.Repeat("界", historyBudget) + note} {
+		s := &session{}
+		s.foldHistory(head+strings.Repeat("x", historyBudget-40-len(head)-len(tail))+tail, reply)
+		st, ok := loadSession()
+		if !ok || len(st.History) != 2 || historyChars(st.History) > historyBudget {
+			t.Fatalf("saved %d messages, %d bytes", len(st.History), historyChars(st.History))
+		}
+		q, a := st.History[0].Content, st.History[1].Content
+		if !strings.HasPrefix(q, head) || !strings.HasSuffix(q, tail) || !strings.HasSuffix(a, note) ||
+			(reply == note && a != note) || (reply != note && !strings.HasPrefix(a, "Partial result")) {
+			t.Errorf("lost request or interruption marker, saved reply %.150q", a)
+		}
+	}
+}

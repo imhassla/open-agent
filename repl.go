@@ -768,18 +768,22 @@ func trimTranscript(history []llm.Message, limit int) []llm.Message {
 			history = append(history[:body], history[body+1:]...)
 			continue
 		}
-		// Keep a fitting request intact. For a very large paste, reserve
-		// up to half the budget for the reply, including interruption notes.
+		// Preserve both ends of a large paste and leave room for the
+		// reply, including interruption notes.
 		if len(history) == 2 && history[0].Role == "user" && history[1].Role == "assistant" {
 			const requestGap = "\n[... middle of request omitted ...]\n"
 			const replyGap = "\n[... middle of reply omitted ...]\n"
 			if limit >= 2*(len(requestGap)+utf8.UTFMax) {
 				request, reply := history[0].Content, history[1].Content
-				if len(request)+len(replyGap) >= limit {
-					request = trimMiddle(request, limit-min(len(reply), limit/2), requestGap)
+				reserve := min(len(reply), limit/2)
+				if len(request)+len(replyGap) < limit {
+					// A near-limit request may leave room for the gap but
+					// only a few bytes of the interruption note. Reserve
+					// 128 bytes per reply boundary, or the whole short reply.
+					reserve = min(reserve, len(replyGap)+2*128)
 				}
-				history[0].Content = request
-				history[1].Content = trimMiddle(reply, limit-len(request), replyGap)
+				history[0].Content = trimMiddle(request, limit-reserve, requestGap)
+				history[1].Content = trimMiddle(reply, limit-len(history[0].Content), replyGap)
 				return history
 			}
 		}

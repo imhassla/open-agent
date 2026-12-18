@@ -369,8 +369,8 @@ func ReadFile(path string, maxChars int) (string, error) {
 	defer f.Close()
 	var prefix bytes.Buffer
 	prefix.Grow(int(min(max(size, 0), int64(maxChars), 8<<20)) + bytes.MinRead)
-	// One lookahead byte distinguishes a complete last line from a partial one.
-	if _, err := prefix.ReadFrom(io.LimitReader(f, min(int64(maxChars), math.MaxInt64-1)+1)); err != nil {
+	// Look ahead by one line ending (LF or CRLF) to detect a complete line.
+	if _, err := prefix.ReadFrom(io.LimitReader(f, min(int64(maxChars), math.MaxInt64-2)+2)); err != nil {
 		return "", err
 	}
 	s := prefix.Bytes()
@@ -378,7 +378,10 @@ func ReadFile(path string, maxChars int) (string, error) {
 		return note + string(s), nil
 	}
 	shown := s[:maxChars]
-	cut := bytes.LastIndexByte(s, '\n')
+	cut := bytes.LastIndexByte(s[:maxChars+1], '\n')
+	if bytes.HasPrefix(s[maxChars:], []byte("\r\n")) {
+		cut = maxChars
+	}
 	partial := cut < 0
 	shownLines := 1
 	if !partial {

@@ -17,6 +17,11 @@ func TestReadFileResumeBoundary(t *testing.T) {
 		{"partial rune", "ab界c\ntail", "ab", 4, 1},
 		{"empty first line", "\nabcdef", "", 3, 2},
 		{"complete first line", "abc\ntail", "abc", 3, 2},
+		{"complete CRLF first line", "abc\r\ntail", "abc", 3, 2},
+		{"complete CRLF second line", "a\r\nbc\r\ntail", "a\r\nbc", 5, 3},
+		{"only final CRLF omitted", "abc\r\n", "abc", 3, 0},
+		{"bare CR is data", "abc\rtail", "abc", 3, 1},
+		{"extra byte before LF", "abcd\ntail", "abc", 3, 1},
 		{"only final newline omitted", "abc\n", "abc", 3, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

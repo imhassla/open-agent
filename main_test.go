@@ -97,6 +97,35 @@ func TestParseArgsRejectsBadValues(t *testing.T) {
 	}
 }
 
+// Budget flags must reject non-finite, negative, and amounts outside the range of the budget ledger.
+func TestParseArgsBudgetBounds(t *testing.T) {
+	for _, tc := range []struct {
+		flag, value string
+	}{
+		{"--max-cost", "NaN"},
+		{"--max-cost", "+Inf"},
+		{"--max-cost", "-Inf"},
+		{"--max-cost", "-1"},
+		{"--max-cost", "1e-12"},
+		{"--max-cost", "1e-999"},
+		{"--max-cost", "0x1p-2000"},
+		{"--max-cost", "1e20"},
+		{"--steps", "-1"},
+		{"--max-tokens", "-1"},
+		{"--deadline", "-2s"},
+		{"--deadline", "0.1ns"},
+	} {
+		if _, _, err := parseArgs([]string{"code", tc.flag, tc.value, "task"}); err == nil {
+			t.Errorf("%s %s: want error, got nil", tc.flag, tc.value)
+		}
+	}
+	for _, value := range []string{"2", "0", "0.00", "0e-99", "0x0p+9", "1e-9"} {
+		if _, _, err := parseArgs([]string{"code", "--max-cost", value, "task"}); err != nil {
+			t.Errorf("--max-cost %s: unexpected error: %v", value, err)
+		}
+	}
+}
+
 // "--" ends flag parsing: everything after is positional, even dash-prefixed.
 func TestParseArgsDashDash(t *testing.T) {
 	o, pos, err := parseArgs([]string{"ask", "--", "--not-a-flag", "text"})

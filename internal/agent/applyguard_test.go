@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/imhassla/open-agent/internal/llm"
@@ -92,5 +93,31 @@ func TestApplyGuardConditionalGoFmt(t *testing.T) {
 	}
 	if res := run(false); res.Applied {
 		t.Error("go_fmt(write=false) is read-only and must NOT count as applied")
+	}
+}
+
+func TestNoopEditStreakAcrossGoFmt(t *testing.T) {
+	for _, write := range []bool{false, true} {
+		t.Chdir(t.TempDir())
+		if err := os.WriteFile("x.go", []byte("package x\nvar X=1\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		a := &Agent{Registry: CoreTools(), MaxSteps: 8, Client: &scriptDoer{fn: func(step int) (*llm.Response, error) {
+			switch step {
+			case 0, 1, 3:
+				return editCall("edit", "edit_file", `{"path":"x.go","old_string":"X","new_string":"X"}`), nil
+			case 2:
+				return goFmtCall("x.go", write)(0)
+			default:
+				return &llm.Response{Message: llm.Message{Role: "assistant", Content: "done"}}, nil
+			}
+		}}}
+		res, err := a.Run(t.Context(), "edit x.go")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Applied != write || res.Stopped == write || (!write && (res.Steps != 4 || !strings.Contains(res.StopReason, "no-op"))) {
+			t.Errorf("go_fmt(write=%t) should reset the no-op streak only on write, got %+v", write, res)
+		}
 	}
 }

@@ -1321,7 +1321,7 @@ func (a *Agent) dispatchCall(ctx context.Context, tc llm.ToolCall, run *toolRun)
 	if note := scriptEditVerify(scripted); note != "" {
 		res += note
 	}
-	if tool.Applies {
+	if tool.Applies && (tool.AppliesWhen == nil || tool.AppliesWhen(args)) {
 		// A real mutation landed: the no-op streak (consecutive by intent) is over.
 		a.repeatMu.Lock()
 		a.noopEdits = 0

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"os/signal"
@@ -739,7 +740,7 @@ func parseArgs(args []string) (options, []string, error) {
 		case "--steps":
 			var v string
 			if v, err = next(&i, "--steps"); err == nil {
-				if o.maxSteps, err = strconv.Atoi(v); err != nil {
+				if o.maxSteps, err = strconv.Atoi(v); err != nil || o.maxSteps < 0 {
 					err = fmt.Errorf("invalid value %q for --steps", v)
 				}
 			}
@@ -755,7 +756,7 @@ func parseArgs(args []string) (options, []string, error) {
 		case "--max-tokens":
 			var v string
 			if v, err = next(&i, "--max-tokens"); err == nil {
-				if o.maxTokens, err = strconv.Atoi(v); err != nil {
+				if o.maxTokens, err = strconv.Atoi(v); err != nil || o.maxTokens < 0 {
 					err = fmt.Errorf("invalid value %q for --max-tokens", v)
 				}
 			}
@@ -776,15 +777,15 @@ func parseArgs(args []string) (options, []string, error) {
 		case "--max-cost":
 			var v string
 			if v, err = next(&i, "--max-cost"); err == nil {
-				if o.maxCostUSD, err = strconv.ParseFloat(v, 64); err != nil {
-					err = fmt.Errorf("invalid value %q for --max-cost", v)
+				if o.maxCostUSD, err = strconv.ParseFloat(v, 64); err != nil || !validCostLimit(v, o.maxCostUSD) {
+					err = fmt.Errorf("invalid value %q for --max-cost (want 0 or a positive amount representable in nanodollars)", v)
 				}
 				o.maxCostSet = true
 			}
 		case "--deadline":
 			var v string
 			if v, err = next(&i, "--deadline"); err == nil {
-				if o.deadline, err = time.ParseDuration(v); err != nil {
+				if o.deadline, err = time.ParseDuration(v); err != nil || o.deadline < 0 || (o.deadline == 0 && strings.ContainsAny(v, "123456789")) {
 					err = fmt.Errorf("invalid value %q for --deadline (e.g. 10m, 1h30m)", v)
 				}
 			}
@@ -800,6 +801,23 @@ func parseArgs(args []string) (options, []string, error) {
 		}
 	}
 	return o, positional, nil
+}
+
+// Only an explicit zero may disable the cap. ParseFloat can silently
+// underflow to zero, and the ledger stores rounded, signed nanodollars.
+func validCostLimit(raw string, usd float64) bool {
+	if usd == 0 {
+		exponents := "eE"
+		if strings.ContainsAny(raw, "xX") {
+			exponents = "pP"
+		}
+		if i := strings.IndexAny(raw, exponents); i >= 0 {
+			raw = raw[:i]
+		}
+		return !strings.ContainsAny(raw, "123456789abcdefABCDEF")
+	}
+	nanos := math.Round(usd * 1e9)
+	return nanos >= 1 && nanos < 1<<63
 }
 
 // buildVersion reports the binary's version from the embedded build info: the
