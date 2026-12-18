@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"path/filepath"
 	"regexp"
+	"regexp/syntax"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -195,6 +196,24 @@ const (
 	grepTotalMax = 32 << 10
 )
 
+// A normal line search strips the CR in CRLF. If a pattern explicitly
+// requests a carriage return, also allow it to match that byte. Inspect
+// parsed literals so escaped backslashes and wildcards keep their meaning.
+func grepRequestsCR(pattern string) bool {
+	if !strings.ContainsAny(pattern, "\r\\") {
+		return false
+	}
+	expr, err := syntax.Parse(pattern, syntax.Perl)
+	if err != nil {
+		return false
+	}
+	var hasCR func(*syntax.Regexp) bool
+	hasCR = func(r *syntax.Regexp) bool {
+		return (r.Op == syntax.OpLiteral && slices.Contains(r.Rune, '\r')) || slices.ContainsFunc(r.Sub, hasCR)
+	}
+	return hasCR(expr)
+}
+
 // Grep walks root and returns up to max "path:line:text" matches of the regex,
 // skipping VCS/dependency noise directories. A binary file (a NUL byte in its
 // first 8 KB: a pcap, a core dump) is reported as matching, not dumped; long
@@ -210,6 +229,12 @@ func Grep(ctx context.Context, pattern, root string, max int) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("invalid regex: %w", err)
 	}
+
+	// Only optimize plain text. LiteralPrefix may also report an anchored
+	// regexp as complete. Invalid input bytes match RuneError in regexps.
+	exact := regexp.QuoteMeta(pattern) == pattern && !strings.ContainsRune(pattern, utf8.RuneError)
+	needle := []byte(pattern)
+	requestsCR := grepRequestsCR(pattern)
 
 	var b strings.Builder
 	var skipped []string
@@ -273,15 +298,36 @@ func Grep(ctx context.Context, pattern, root string, max int) (string, error) {
 				}
 				continue
 			}
-			loc := re.FindIndex(raw)
-			if loc == nil {
-				continue
+			line := raw
+			if len(raw) > 0 && raw[len(raw)-1] == '\r' {
+				line = raw[:len(raw)-1]
+			}
+			var first, end int
+			if exact {
+				if requestsCR {
+					line = raw
+				}
+				first = bytes.Index(line, needle)
+				if first < 0 {
+					continue
+				}
+				end = first + len(needle)
+			} else {
+				loc := re.FindIndex(line)
+				if loc == nil && requestsCR && len(raw) != len(line) {
+					line = raw
+					loc = re.FindIndex(line)
+				}
+				if loc == nil {
+					continue
+				}
+				first, end = loc[0], loc[1]
 			}
 			if binary {
 				fmt.Fprintf(&b, "%s: binary file matches (first at line %d; use strings/xxd/tshark to look inside)\n", p, ln)
 			} else {
-				line := grepPreview(raw, loc[0], loc[1])
-				fmt.Fprintf(&b, "%s:%d:%s\n", p, ln, line)
+				preview := grepPreview(line, first, end)
+				fmt.Fprintf(&b, "%s:%d:%s\n", p, ln, preview)
 			}
 			if b.Len() > matchLimit {
 				capped = true
@@ -344,9 +390,6 @@ func grepLine(ctx context.Context, br *bufio.Reader, scratch *bytes.Buffer) ([]b
 		case nil:
 			part = part[:len(part)-1]
 			if scratch.Len() == 0 && !oversized {
-				if len(part) > 0 && part[len(part)-1] == '\r' {
-					part = part[:len(part)-1]
-				}
 				return part, false, nil
 			}
 		case io.EOF:
@@ -368,7 +411,7 @@ func grepLine(ctx context.Context, br *bufio.Reader, scratch *bytes.Buffer) ([]b
 			part = scratch.Bytes()
 		}
 		if err != bufio.ErrBufferFull {
-			return bytes.TrimSuffix(part, []byte("\r")), oversized, nil
+			return part, oversized, nil
 		}
 	}
 }

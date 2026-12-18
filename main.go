@@ -317,6 +317,22 @@ func main() {
 	}
 }
 
+// endsWithNoWrite suppresses only the scripted apply reminder. It is
+// not a permissions check. Match a complete final sentence so a scoped
+// exception ("do not edit files in vendor") keeps the usual apply guard.
+func endsWithNoWrite(task string) bool {
+	task = strings.TrimRight(strings.TrimSpace(task), ".!")
+	last := strings.TrimSpace(task[strings.LastIndexAny(task, ".!?\n")+1:])
+	switch strings.ToLower(last) {
+	case "do not edit files", "do not edit any files", "do not modify files", "do not modify any files",
+		"leave files unchanged", "leave all files unchanged",
+		"не меняй файлы", "не изменяй файлы", "не редактируй файлы", "файлы не меняй",
+		"оставь файлы без изменений", "файлы должны остаться без изменений":
+		return true
+	}
+	return false
+}
+
 // runOneShot keeps the back-compat `open-agent code|ask "<prompt>"` path: a
 // single-role worker, run once, answer to stdout. (The interactive session is the
 // primary surface now; this preserves scripted/CI usage.)
@@ -403,7 +419,7 @@ func runOneShot(deps *orchestrator.Deps, role orchestrator.Role, task string, op
 		// One-shot code runs are scripted (often --json): a worker that only
 		// DESCRIBES a change must be nudged to apply it, exactly like DAG code
 		// tasks — a prose 'success' with zero edits was observed in the field.
-		RequireApply:  role == orchestrator.RoleCode,
+		RequireApply:  role == orchestrator.RoleCode && !endsWithNoWrite(task),
 		ProgressNotes: pres.Interactive(),
 		GuardRecovery: pres != nil, // a person watches; --json callers retry another model instead
 	})

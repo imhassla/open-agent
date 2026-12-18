@@ -181,7 +181,7 @@ func looseReplace(content, old, repl string) (out, note string, ok bool, hint st
 		line := strings.Count(content[:h[0]], "\n") + 1
 		exact := content[h[0]:h[1]]
 		if len(exact) > 2000 {
-			exact = exact[:2000] + "\n…"
+			exact = clipBytes(exact, 2000) + "\n…"
 		}
 		return "", "", false, fmt.Sprintf("the same lines exist at line %d with DIFFERENT indentation — copy them exactly as they are in the file:\n%s", line, exact)
 	}
@@ -253,32 +253,46 @@ func closestLineHint(content string, oldLines []string) string {
 	if len(want) == 0 {
 		return ""
 	}
-	set := make(map[string]bool, len(want))
-	for _, w := range want {
-		set[w] = true
+	// Count each word at most as often as it occurs in the search.
+	// Reset counts lazily by line number, without allocating per line.
+	type frequency struct{ limit, line, seen int }
+	freq := make([]frequency, len(want))
+	words := make(map[string]*frequency, len(want))
+	for i, w := range want {
+		if words[w] == nil {
+			words[w] = &freq[i]
+		}
+		words[w].limit++
 	}
 	best, bestLine, bestText := 0.0, 0, ""
-	for i, l := range strings.Split(content, "\n") {
-		got := strings.Fields(l)
-		if len(got) == 0 {
-			continue
-		}
-		common := 0
-		for _, w := range got {
-			if set[w] {
+	line := 0
+	for l := range strings.SplitSeq(content, "\n") {
+		line++
+		common, count := 0, 0
+		for w := range strings.FieldsSeq(l) {
+			count++
+			f := words[w]
+			if f == nil {
+				continue
+			}
+			if f.line != line {
+				f.line, f.seen = line, 0
+			}
+			if f.seen < f.limit {
 				common++
+				f.seen++
 			}
 		}
-		score := float64(common) / float64(max(len(got), len(want)))
+		score := float64(common) / float64(max(count, len(want)))
 		if score > best {
-			best, bestLine, bestText = score, i+1, strings.TrimSpace(l)
+			best, bestLine, bestText = score, line, strings.TrimSpace(l)
 		}
 	}
 	if best < 0.5 {
 		return ""
 	}
 	if len(bestText) > 200 {
-		bestText = bestText[:200] + "…"
+		bestText = clipBytes(bestText, 200) + "…"
 	}
 	return fmt.Sprintf("closest line is %d: %s", bestLine, bestText)
 }

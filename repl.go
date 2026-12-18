@@ -761,22 +761,18 @@ func trimTranscript(history []llm.Message, limit int) []llm.Message {
 			history = append(history[:body], history[body+1:]...)
 			continue
 		}
-		// Dropping the last pair would erase the session, including any
-		// interruption note. Keep the request intact and both ends of the
-		// answer when only the answer is too long.
+		// Keep a fitting request intact. For a very large paste, reserve
+		// up to half the budget for the reply, including interruption notes.
 		if len(history) == 2 && history[0].Role == "user" && history[1].Role == "assistant" {
-			const gap = "\n[... middle of reply omitted ...]\n"
-			available := limit - len(history[0].Content) - len(gap)
-			if available > 0 {
-				reply := history[1].Content
-				left, right := available/2, len(reply)-(available-available/2)
-				for left > 0 && !utf8.RuneStart(reply[left]) {
-					left--
+			const requestGap = "\n[... middle of request omitted ...]\n"
+			const replyGap = "\n[... middle of reply omitted ...]\n"
+			if limit >= 2*(len(requestGap)+utf8.UTFMax) {
+				request, reply := history[0].Content, history[1].Content
+				if len(request)+len(replyGap) >= limit {
+					request = trimMiddle(request, limit-min(len(reply), limit/2), requestGap)
 				}
-				for right < len(reply) && !utf8.RuneStart(reply[right]) {
-					right++
-				}
-				history[1].Content = reply[:left] + gap + reply[right:]
+				history[0].Content = request
+				history[1].Content = trimMiddle(reply, limit-len(request), replyGap)
 				return history
 			}
 		}
@@ -795,6 +791,22 @@ func trimTranscript(history []llm.Message, limit int) []llm.Message {
 		history = append(history[:start], history[end:]...)
 	}
 	return history
+}
+
+// trimMiddle keeps both boundaries within a byte budget larger than gap.
+func trimMiddle(text string, limit int, gap string) string {
+	if len(text) <= limit {
+		return text
+	}
+	available := limit - len(gap)
+	left, right := available/2, len(text)-(available-available/2)
+	for left > 0 && !utf8.RuneStart(text[left]) {
+		left--
+	}
+	for right < len(text) && !utf8.RuneStart(text[right]) {
+		right++
+	}
+	return text[:left] + gap + text[right:]
 }
 
 // summarize compresses the given messages into a dense note via the cheap model

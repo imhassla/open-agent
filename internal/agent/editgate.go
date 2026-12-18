@@ -40,35 +40,40 @@ func GateEdits(reg *Registry, approve ApproveFunc) {
 		t.Handler = func(ctx context.Context, args map[string]any) (string, error) {
 			mu.Lock()
 			defer mu.Unlock()
-			if nm == "apply_patch" {
-				// Multi-file: preview EVERY touched file as one concatenated diff so
-				// the user approves the whole batch (matching its all-or-nothing apply).
-				path, diff, err := previewPatch(args)
-				if err != nil {
-					return "", err
-				}
-				if diff == "" {
-					return orig(ctx, args) // nothing would change → apply silently, no prompt
-				}
-				if approve(path, diff) {
-					return orig(ctx, args)
-				}
+			// A queued edit may have been canceled while another tool
+			// owned the console. Check again after preview and approval.
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			path, diff, err := editApprovalDiff(nm, args)
+			if err != nil {
+				return "", err
+			}
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			if diff != "" && !approve(path, diff) {
 				return rejectMsg(path), nil
 			}
-			path, before, after, isNew, err := previewEdit(nm, args)
-			if err != nil {
-				return "", err // surfaced as "ERROR: ..." by dispatch; no prompt
+			if err := ctx.Err(); err != nil {
+				return "", err
 			}
-			if before == after && !isNew {
-				return orig(ctx, args) // identical-content write to an EXISTING file → apply silently, no prompt
-			}
-			if approve(path, tools.UnifiedDiff(path, before, after, isNew)) {
-				return orig(ctx, args) // APPLY: exactly the un-gated code path
-			}
-			return rejectMsg(path), nil // REJECT: disk untouched, model-facing feedback
+			return orig(ctx, args)
 		}
 		reg.Register(t) // overwrites by name; order unchanged → tool-schema prefix stable
 	}
+}
+
+// editApprovalDiff returns an empty diff for unchanged existing files.
+func editApprovalDiff(name string, args map[string]any) (string, string, error) {
+	if name == "apply_patch" {
+		return previewPatch(args)
+	}
+	path, before, after, isNew, err := previewEdit(name, args)
+	if err != nil || (before == after && !isNew) {
+		return path, "", err
+	}
+	return path, tools.UnifiedDiff(path, before, after, isNew), nil
 }
 
 // previewPatch renders an apply_patch call as one concatenated unified diff over
